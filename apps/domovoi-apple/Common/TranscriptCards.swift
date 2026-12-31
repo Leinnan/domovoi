@@ -81,7 +81,7 @@ struct PlanItemCard: View {
         }
         .padding(Space.m)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .cardSurface(tint: Tint.plan)
+        .cardSurface()
         .opacity(item.superseded ? 0.55 : 1)
         .alert("Save Plan to Workspace", isPresented: $saving) {
             TextField("plans/<name>.md", text: $savePath)
@@ -215,7 +215,7 @@ struct TodoCard: View {
                         .lineLimit(isOpen ? 3 : 1)
                     Spacer(minLength: Space.s)
                     if !isOpen, !item.progress.isEmpty {
-                        Text(item.progress).font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(1)
+                        Text(item.progress).font(TypeRole.note).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
                 .font(TypeRole.cardTitle)
@@ -269,38 +269,51 @@ struct NoticeRow: View {
     var onLayoutChange: (() -> Void)? = nil
 
     var body: some View {
+        if let mark = item.mark, !mark.undoRevision.isEmpty {
+            HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+                notice
+                Button("Undo") { actions.send(.bots(action: .undoMemory(id: mark.undoBot, revision: mark.undoRevision))) }
+                    .font(TypeRole.note)
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Undo the tidied memory")
+            }
+        } else {
+            notice
+        }
+    }
+
+    @ViewBuilder
+    private var notice: some View {
         if let notice = item.notice {
             let warning = notice.tone == "warning"
             VStack(alignment: .leading, spacing: Space.s) {
                 // The title says "Warning" too, so color alone doesn't tell.
                 Label(item.title, systemImage: warning ? "exclamationmark.triangle.fill" : "info.circle")
-                    .font(TypeRole.rowTitle)
+                    .font(TypeRole.step)
                     .foregroundStyle(warning ? AnyShapeStyle(Tint.caution) : AnyShapeStyle(.secondary))
                 if !item.blocks.isEmpty {
                     MarkdownBlocks(preparedSegments: preparedSegments, blockCount: item.blocks.count, onLayoutChange: onLayoutChange)
                 }
                 if item.truncated {
                     Button { actions.send(.expandItem(id: item.id)) } label: { Text("Show All").tapTarget() }
-                        .font(TypeRole.meta)
+                        .font(TypeRole.note)
                         .buttonStyle(.borderless)
                 }
             }
             .padding(Space.m)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .cardSurface(tint: warning ? Tint.caution : nil)
+            .cardSurface()
         } else if item.text.isEmpty {
-            // A card like the notices that open, its icon in the same place
-            // (past the chevron column they have).
+            // A line like the notices that open, its icon in the same place.
             HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                 Image(systemName: "info.circle").font(IconRole.row).iconColumn().accessibilityHidden(true)
                 Text(item.title)
             }
-            .font(TypeRole.rowTitle)
+            .font(TypeRole.step)
             .foregroundStyle(.secondary)
             .padding(.leading, Space.disclosureIndent)
-            .padding(Space.m)
+            .stepRow()
             .frame(maxWidth: .infinity, alignment: .leading)
-            .cardSurface()
             .accessibilityElement(children: .combine)
         } else {
             Collapsible(title: item.title, icon: "info.circle", status: item.status, startCollapsed: item.collapsed, onLayoutChange: onLayoutChange) {

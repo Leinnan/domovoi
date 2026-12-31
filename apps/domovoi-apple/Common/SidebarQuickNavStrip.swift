@@ -10,16 +10,26 @@ struct SidebarQuickNavStrip: View {
     let openPullRequests: () -> Void
     var openPalette: (() -> Void)? = nil
     var openTerminals: (() -> Void)? = nil
+    var openBots: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: Space.tight) {
             if let openTerminals {
                 stripButton(
                     title: "Terminals",
-                    shortTitle: "Terminals",
+                    shortTitle: "Shells",
                     icon: "terminal",
                     active: activeRoute == "host-terminals",
                     action: openTerminals
+                )
+            }
+            if let openBots {
+                stripButton(
+                    title: "Bots",
+                    shortTitle: "Bots",
+                    icon: "person.2",
+                    active: activeRoute == "bots",
+                    action: openBots
                 )
             }
             stripButton(
@@ -64,7 +74,7 @@ struct SidebarQuickNavStrip: View {
             .font(chipFont)
             .foregroundStyle(active ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
             .frame(maxWidth: .infinity)
-            .padding(.horizontal, Space.s)
+            .padding(.horizontal, chipHorizontalPadding)
             .padding(.vertical, chipVerticalPadding)
             .background {
                 RoundedRectangle(cornerRadius: Radius.chip, style: .continuous)
@@ -99,6 +109,14 @@ struct SidebarQuickNavStrip: View {
         .caption.weight(.medium)
         #else
         .footnote.weight(.medium)
+        #endif
+    }
+
+    private var chipHorizontalPadding: CGFloat {
+        #if os(macOS)
+        Space.tight
+        #else
+        Space.s
         #endif
     }
 

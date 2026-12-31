@@ -319,7 +319,7 @@ None: the last three are closed above.
 ### Failures that predated this work, both now resolved
 
 - The workspace's test targets did not build: `apps/server/tests/rpc_calls.rs`
-  and `apps/domovoi-core/tests/client_replay.rs` include
+  and `crates/domovoi-core/tests/client_replay.rs` include
   `fixtures/native/antigravity-plan.md`, which commit `5e58ea6` referenced but
   never added. The fixture is restored here (a two-section plan whose diagrams
   the tests pin by title and kind), and both tests pass with it:

@@ -15,7 +15,9 @@ enum Screen: Hashable {
     case relatedPullRequest(String)
     case projectWork
     case integrations
+    case limits
     case usage
+    case bots
     case settings
     case notificationSettings
     case serverHub(String)
@@ -24,6 +26,7 @@ enum Screen: Hashable {
     case browseFolders
     case serverSettings
     case serverProjects
+    case serverTags
     case archivedThreads
     case providers
     case models
@@ -124,6 +127,9 @@ struct MainStack: View {
             core.update(shown ? .openHostTerminals : .closeHostTerminals)
         }
         .onReceive(IOSSnapshots.navigate) { screens in path = screens }
+        .modifier(BotSheets(core: core))
+        .environment(\.openProviders) { open(.providers) }
+        .environment(\.openLimits) { open(.limits) }
         .sheet(isPresented: Binding(
             get: { core.view.palette != nil },
             // Only a palette still open: a quick ⌘K twice must not have the
@@ -133,7 +139,7 @@ struct MainStack: View {
             let thread = paletteArtifactThread
             paletteArtifactThread = nil
             if let thread, path.last == .thread(thread), core.view.threadId == thread,
-               core.view.thread?.artifactPresence == .present {
+               core.view.page?.artifactPresence == .present {
                 core.update(.showPanel(tab: "artifacts"))
             }
         }) {
@@ -150,7 +156,7 @@ struct MainStack: View {
         .onAppear {
             if path.isEmpty, core.view.route == "thread", let id = core.view.sidebar.selectedThreadId { path = [.thread(id)] }
         }
-        .onChange(of: core.view.sidebar.selectedThreadId) { _, id in
+        .onChange(of: core.view.sidebarSelectedThreadId) { _, id in
             // Selected outside the stack: show it.
             guard let id, core.view.route == "thread", !path.contains(.thread(id)) else { return }
             path = [.thread(id)]
@@ -180,7 +186,7 @@ struct MainStack: View {
             }
         }
         // The core selects a project the server just made.
-        .onChange(of: core.view.sidebar.selectedProjectId) { _, id in
+        .onChange(of: core.view.sidebarSelectedProjectId) { _, id in
             guard awaitingProject, id != nil else { return }
             awaitingProject = false
             path = [.newThread]
@@ -208,6 +214,8 @@ struct MainStack: View {
         let id = item.id
         if id.hasPrefix("thread:") {
             core.update(.runPaletteItem(id: id))
+            // A bot that never spoke has no thread yet; its chat shows once it does.
+            if id.hasPrefix("thread:bot:") { return }
             path = [.thread(String(id.dropFirst("thread:".count)))]
             return
         }
@@ -226,14 +234,14 @@ struct MainStack: View {
         }
         let screens: [String: Screen] = [
             "action:diff": .diff, "action:terminal": .terminal, "action:files": .files, "action:git": .git,
-            "action:issues": .issues, "action:pull-requests": .pullRequests, "action:usage": .usage, "action:scheduled-tasks": .scheduledTasks,
+            "action:issues": .issues, "action:pull-requests": .pullRequests, "action:limits": .limits, "action:usage": .usage, "action:bots": .bots, "action:scheduled-tasks": .scheduledTasks,
         ]
-        if id == "action:git", core.view.panel.gitTab == .absent {
+        if id == "action:git", core.view.panelChrome.gitTab == .absent {
             core.update(.closePalette)
             return
         }
         if id == "action:artifacts" {
-            guard core.view.thread?.artifactPresence == .present else {
+            guard core.view.page?.artifactPresence == .present else {
                 core.update(.closePalette)
                 return
             }
@@ -319,7 +327,9 @@ struct MainStack: View {
             ProjectWorkScreen(core: core, open: open)
         case .integrations:
             ProjectIntegrationPanel(core: core)
-        case .usage: UsageScreen(core: core)
+        case .limits: LimitsScreen(core: core, openUsage: { open(.usage) })
+        case .usage: UsageScreen(core: core, openLimits: { open(.limits) })
+        case .bots: BotsPage(core: core, openThread: { open(.thread($0)) })
         case .settings: SettingsScreen(core: core)
         case .notificationSettings: NotificationSettingsScreen(core: core)
         case .serverHub(let id): ServerHubScreen(core: core, environmentId: id, open: open)
@@ -330,6 +340,7 @@ struct MainStack: View {
         case .browseFolders: FolderBrowserScreen(core: core, open: open, expectProject: { awaitingProject = true })
         case .serverSettings: ServerSettingsScreen(core: core)
         case .serverProjects: ServerProjectsScreen(core: core)
+        case .serverTags: ServerTagsScreen(core: core)
         case .archivedThreads: ArchivedThreadsScreen(core: core)
         case .providers: ProvidersScreen(core: core, openTerminals: { open(.hostTerminals) })
         case .models: ModelsSettingsScreen(core: core)

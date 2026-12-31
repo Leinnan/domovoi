@@ -182,6 +182,10 @@ pub struct Prefs {
     pub sidebar_width: f32,
     pub panel_width: f32,
     pub show_sidebar: bool,
+    /// A finished turn's work stays open instead of folding under "Worked for…".
+    pub keep_work_open: bool,
+    /// The conversation takes a wider column.
+    pub wide_column: bool,
     /// Where the window was when it was last moved or sized (`None`: never, so the default size).
     pub window: Option<WindowFrame>,
 }
@@ -196,6 +200,8 @@ impl Default for Prefs {
             sidebar_width: SIDEBAR_DEFAULT,
             panel_width: PANEL_DEFAULT,
             show_sidebar: true,
+            keep_work_open: false,
+            wide_column: false,
             window: None,
         }
     }
@@ -246,6 +252,8 @@ impl Prefs {
                     prefs.panel_width = number(prefs.panel_width, PANEL_MIN, PANEL_MAX)
                 }
                 "show_sidebar" => prefs.show_sidebar = value == "true",
+                "keep_work_open" => prefs.keep_work_open = value == "true",
+                "wide_column" => prefs.wide_column = value == "true",
                 "window" => prefs.window = WindowFrame::parse(value),
                 _ => {}
             }
@@ -255,7 +263,7 @@ impl Prefs {
 
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "appearance = {}\ntheme_look = {}\nglass_backdrop = {}\ntext_size = {}\nsidebar_width = {}\npanel_width = {}\nshow_sidebar = {}\n",
+            "appearance = {}\ntheme_look = {}\nglass_backdrop = {}\ntext_size = {}\nsidebar_width = {}\npanel_width = {}\nshow_sidebar = {}\nkeep_work_open = {}\nwide_column = {}\n",
             self.appearance.name(),
             self.theme_look.name(),
             self.glass_backdrop.name(),
@@ -263,6 +271,8 @@ impl Prefs {
             self.sidebar_width.round(),
             self.panel_width.round(),
             self.show_sidebar,
+            self.keep_work_open,
+            self.wide_column,
         );
         if let Some(w) = self.window {
             text.push_str(&format!(
@@ -324,6 +334,8 @@ mod tests {
             sidebar_width: 300.0,
             panel_width: 500.0,
             show_sidebar: false,
+            keep_work_open: true,
+            wide_column: true,
             window,
         };
         assert_eq!(Prefs::parse(&prefs.serialize()), prefs);

@@ -7,13 +7,16 @@
 
 pub mod agents;
 pub mod import;
+pub mod oauth;
 mod rpc;
 
 pub use rpc::register;
 
+use crate::mcp::forward;
 use domovoi_model::typed::{
-    AgentToolSettings, McpServerEntry, McpServerRemoveInput, McpServerSaveInput, McpTransport,
-    ProjectId, SkillSwitchInput, ThreadToolOverrides, mcp_server_name_refusal,
+    AgentToolSettings, McpAuthState, McpServerEntry, McpServerRemoveInput, McpServerSaveInput,
+    McpTransport, McpVariable, ProjectId, SkillSwitchInput, ThreadToolOverrides,
+    mcp_server_name_refusal,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -175,6 +178,12 @@ pub fn save(userdata: &Path, input: McpServerSaveInput) -> Result<AgentToolSetti
     if let Some(transport) = &mut server.transport {
         checked(transport)?;
     }
+    server.oauth_client_id = server
+        .oauth_client_id
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty());
+    // A sign-in stays with the name, the place and the app it was made for.
+    let mut keeps_sign_in = false;
     let saved = update(userdata, |settings| {
         let servers = servers_of(settings, project);
         if previous != name && servers.contains_key(&name) {
@@ -183,9 +192,13 @@ pub fn save(userdata: &Path, input: McpServerSaveInput) -> Result<AgentToolSetti
         let before = servers.remove(&previous);
         let kept = secrets(userdata, project, &previous);
         let same_place = before
-            .and_then(|entry| entry.transport)
+            .as_ref()
+            .and_then(|entry| entry.transport.as_ref())
             .zip(server.transport.as_ref())
-            .is_some_and(|(old, new)| destination(&old) == destination(new));
+            .is_some_and(|(old, new)| destination(old) == destination(new));
+        keeps_sign_in = previous == name
+            && same_place
+            && before.is_some_and(|before| before.oauth_client_id == server.oauth_client_id);
         let mut values = Values::new();
         for variable in server.transport.iter_mut().flat_map(|t| t.variables_mut()) {
             let sent = std::mem::take(&mut variable.value);
@@ -225,6 +238,9 @@ pub fn save(userdata: &Path, input: McpServerSaveInput) -> Result<AgentToolSetti
     if previous != name {
         forget(userdata, project, &previous);
     }
+    if !keeps_sign_in {
+        oauth::forget(&oauth::Key::new(userdata, project, &previous));
+    }
     Ok(saved)
 }
 
@@ -237,6 +253,7 @@ pub fn remove(userdata: &Path, input: &McpServerRemoveInput) -> Result<AgentTool
             .ok_or_else(|| format!("There is no server called {}.", input.name))
     })?;
     forget(userdata, project, &input.name);
+    oauth::forget(&oauth::Key::new(userdata, project, &input.name));
     Ok(saved)
 }
 
@@ -277,6 +294,7 @@ pub fn forget_project(userdata: &Path, project: &ProjectId) {
     };
     for name in own.mcp_servers.keys() {
         forget(userdata, Some(project), name);
+        oauth::forget(&oauth::Key::new(userdata, Some(project), name));
     }
     if let Err(e) = update(userdata, |settings| {
         settings.projects.remove(project);
@@ -395,11 +413,67 @@ pub struct ThreadTools {
     pub fingerprint: String,
 }
 
-/// The tools of a thread of `project` with its own switches.
+fn has_authorization(headers: &[McpVariable]) -> bool {
+    headers
+        .iter()
+        .any(|header| header.name.eq_ignore_ascii_case("authorization"))
+}
+
+fn pairs(headers: &[McpVariable]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|header| (header.name.clone(), header.value.clone()))
+        .collect()
+}
+
+/// A signed-in server is reached through Domovoi's own address, which sends
+/// it the token; the agent gets neither that nor the server's headers.
+fn through(
+    key: oauth::Key,
+    name: &str,
+    transport: McpTransport,
+    thread_id: &str,
+) -> Result<McpTransport, String> {
+    let McpTransport::Http { url, headers } = &transport else {
+        return Ok(transport);
+    };
+    if has_authorization(headers) {
+        return Ok(transport);
+    }
+    match oauth::state(&key, url) {
+        Some(McpAuthState::Expired) => Err(format!(
+            "The MCP server {name} was left out: sign in to it again in Tools."
+        )),
+        Some(McpAuthState::SignedIn) => {
+            let upstream = forward::Upstream {
+                url: url.clone(),
+                headers: pairs(headers),
+                repair: false,
+                sign_in: Some(key),
+            };
+            let Some((url, token)) = forward::route_for(thread_id, upstream) else {
+                return Ok(transport);
+            };
+            keep_out_of_logs(&token);
+            Ok(McpTransport::Http {
+                url,
+                headers: vec![McpVariable {
+                    name: "Authorization".into(),
+                    value: format!("Bearer {token}"),
+                    ..McpVariable::default()
+                }],
+            })
+        }
+        _ => Ok(transport),
+    }
+}
+
+/// The tools of the thread `thread_id` of `project`, with its own switches.
 pub fn resolve(
     userdata: &Path,
     project: Option<&ProjectId>,
     thread: Option<&ThreadToolOverrides>,
+    thread_id: &str,
 ) -> ThreadTools {
     let settings = match settings(userdata) {
         Ok(settings) => settings,
@@ -418,12 +492,19 @@ pub fn resolve(
         if !switch.enabled {
             continue;
         }
-        let values = secrets(userdata, project.filter(|_| in_project), &name);
-        match filled(transport, &values, &environment) {
+        let scope = project.filter(|_| in_project);
+        let values = secrets(userdata, scope, &name);
+        let reached = filled(transport, &values, &environment)
+            .map_err(|missing| {
+                format!("The MCP server {name} was left out: {missing} has no value.")
+            })
+            .and_then(|transport| {
+                let key = oauth::Key::new(userdata, scope, &name);
+                through(key, &name, transport, thread_id)
+            });
+        match reached {
             Ok(transport) => tools.servers.push(ResolvedServer { name, transport }),
-            Err(missing) => tools.problems.push(format!(
-                "The MCP server {name} was left out: {missing} has no value."
-            )),
+            Err(problem) => tools.problems.push(problem),
         }
     }
     tools.disabled_skills = skills
@@ -568,6 +649,7 @@ mod tests {
     fn http(url: &str, value: &str, saved: bool) -> McpServerEntry {
         McpServerEntry {
             enabled: true,
+            oauth_client_id: None,
             transport: Some(McpTransport::Http {
                 url: url.into(),
                 headers: vec![McpVariable {
@@ -605,7 +687,7 @@ mod tests {
         // Renamed, and moved within its site: the value stays.
         let moved = http("https://a.example/v2", "", true);
         save(&dir, input("docs2", Some("docs"), moved)).unwrap();
-        let tools = resolve(&dir, None, None);
+        let tools = resolve(&dir, None, None, "t");
         assert_eq!(tools.servers[0].transport.variables()[0].value, secret);
         assert!(!format!("{tools:?}").contains("very-secret"));
         assert!(secrets(&dir, None, "docs").is_empty());
@@ -613,7 +695,7 @@ mod tests {
         let elsewhere = http("https://b.example/mcp", "", true);
         assert!(save(&dir, input("docs2", None, elsewhere)).is_err());
         assert_eq!(
-            resolve(&dir, None, None),
+            resolve(&dir, None, None, "t"),
             tools,
             "a refusal changes nothing"
         );
@@ -627,7 +709,7 @@ mod tests {
         )
         .unwrap();
         assert!(secrets(&dir, None, "docs2").is_empty());
-        assert_eq!(resolve(&dir, None, None), ThreadTools::default());
+        assert_eq!(resolve(&dir, None, None, "t"), ThreadTools::default());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -636,6 +718,7 @@ mod tests {
         let dir = temp();
         let stdio = |command: &str| McpServerEntry {
             enabled: true,
+            oauth_client_id: None,
             transport: Some(McpTransport::Stdio {
                 command: command.into(),
                 args: vec!["--home=${DOMOVOI_TEST_UNSET:-/h}".into()],
@@ -650,6 +733,7 @@ mod tests {
                 "one",
                 McpServerEntry {
                     enabled: false,
+                    oauth_client_id: None,
                     transport: None,
                 },
             ),
@@ -680,10 +764,10 @@ mod tests {
                 .map(|server| server.transport.summary())
                 .collect::<Vec<_>>()
         };
-        let everywhere = resolve(&dir, None, None);
+        let everywhere = resolve(&dir, None, None, "t");
         assert_eq!(commands(&everywhere), ["one --home=/h", "two --home=/h"]);
         assert_eq!(everywhere.disabled_skills, ["Review", "plan"]);
-        let here = resolve(&dir, Some(&project), None);
+        let here = resolve(&dir, Some(&project), None, "t");
         assert_eq!(commands(&here), ["other --home=/h"]);
         assert_eq!(here.disabled_skills, ["plan"]);
         let thread = ThreadToolOverrides {
@@ -692,13 +776,13 @@ mod tests {
                 .into(),
             skills: [("plan".to_owned(), true)].into(),
         };
-        let own = resolve(&dir, Some(&project), Some(&thread));
+        let own = resolve(&dir, Some(&project), Some(&thread), "t");
         assert_eq!(commands(&own), ["one --home=/h"]);
         assert!(own.disabled_skills.is_empty());
         assert_ne!(own.fingerprint, here.fingerprint);
 
         forget_project(&dir, &project);
-        assert_eq!(commands(&resolve(&dir, Some(&project), None)).len(), 2);
+        assert_eq!(commands(&resolve(&dir, Some(&project), None, "t")).len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -707,6 +791,7 @@ mod tests {
         let dir = temp();
         let server = McpServerEntry {
             enabled: true,
+            oauth_client_id: None,
             transport: Some(McpTransport::Stdio {
                 command: "run".into(),
                 args: vec![],
@@ -718,7 +803,7 @@ mod tests {
             }),
         };
         save(&dir, input("needs", None, server)).unwrap();
-        let tools = resolve(&dir, None, None);
+        let tools = resolve(&dir, None, None, "t");
         assert!(tools.servers.is_empty());
         assert!(tools.problems[0].contains("DOMOVOI_TEST_UNSET"));
         let _ = std::fs::remove_dir_all(dir);

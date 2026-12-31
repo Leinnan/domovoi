@@ -144,6 +144,15 @@ struct ServerHubScreen: View {
                             Label("Projects", systemImage: "folder")
                         }
                     }
+                    NavigationLink(value: Screen.serverTags) {
+                        LabeledContent {
+                            if isConnected && !settings.tags.isEmpty {
+                                Text("\(settings.tags.count)").foregroundStyle(.secondary)
+                            }
+                        } label: {
+                            Label("Tags", systemImage: "tag")
+                        }
+                    }
                     NavigationLink(value: Screen.scheduledTasks) {
                         LabeledContent {
                             if isConnected && !settings.scheduledTasks.isEmpty {
@@ -796,23 +805,10 @@ struct ProvidersScreen: View {
                     if !p.version.isEmpty { LabeledContent("Version", value: p.version) }
                     if !p.auth.isEmpty { LabeledContent("Account", value: p.auth) }
                     LabeledContent("Models", value: "\(p.modelCount)")
-                    if let limits = core.view.usage.limits.first(where: { $0.instanceId == p.instanceId }), !limits.windows.isEmpty {
-                        VStack(alignment: .leading, spacing: Space.s) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text("Limits")
-                                Spacer()
-                                if !limits.checked.isEmpty {
-                                    Text(limits.checked == "now" ? "Updated now" : "Updated \(limits.checked) ago")
-                                        .font(TypeRole.meta)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            LimitWindowsList(windows: limits.windows)
-                        }
-                        .padding(.vertical, Space.xxs)
-                    } else if !p.limits.isEmpty {
-                        LabeledContent("Limits", value: p.limits)
-                    }
+                    ProviderLimitsInlineRow(
+                        provider: p,
+                        limits: core.view.limits.providers.first(where: { $0.instanceId == p.instanceId })
+                    )
                     if !p.message.isEmpty { Text(p.message).font(TypeRole.meta).foregroundStyle(.secondary) }
                     ProviderSetupRows(provider: p, update: { core.update($0) }, edit: { editing = $0 }, openTerminal: openTerminals)
                 } header: {
@@ -1608,7 +1604,7 @@ struct AccessScreen: View {
 
     private var pairing: some View {
         VStack(spacing: Space.m) {
-            QRCodeView(text: remote.link)
+            MevQRCodeView(text: remote.link)
                 .frame(width: 200, height: 200)
                 .padding(Space.s)
                 .background(.white, in: RoundedRectangle(cornerRadius: Radius.chip))
@@ -1636,5 +1632,17 @@ struct AccessScreen: View {
         case "tablet": return "ipad"
         default: return "laptopcomputer"
         }
+    }
+}
+
+
+/// Tags on the server: definitions, default query and colour suggestions.
+struct ServerTagsScreen: View {
+    @ObservedObject var core: Core
+
+    var body: some View {
+        TagsSettingsView(core: core)
+            .navigationTitle("Tags")
+            .navigationBarTitleDisplayMode(.inline)
     }
 }

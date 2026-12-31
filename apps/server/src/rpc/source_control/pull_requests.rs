@@ -49,6 +49,9 @@ use crate::gh::lenient::{Fields, Loose, Rows, Scalar, rows};
 use crate::gh::{self, GhError, Var};
 use crate::rpc::Never;
 use crate::state::{AppState, ConnCtx};
+pub(crate) use domovoi_forge::pull_requests::{
+    ChangedFiles, ReviewCommentDraft, ReviewPosition, Supported,
+};
 use domovoi_model::typed::{
     AppThread, EventBody, PullRequestAction, PullRequestChecks, PullRequestLinkSource,
     PullRequestListProjectError, PullRequestListResult, PullRequestProviderSummary,
@@ -157,37 +160,6 @@ fn var(given: &Loose<Scalar>) -> Var<'_> {
 #[derive(Deserialize, Default)]
 struct NoFields {}
 
-// ---------------------------------------------------------------------------
-// Project routing
-// ---------------------------------------------------------------------------
-
-/// The project and the GitHub repository a pull request is read through:
-/// the project's own checkout of it, or another's, or (for github.com) none.
-#[derive(Clone, Debug)]
-pub struct Supported {
-    pub project_id: String,
-    pub title: String,
-    pub workspace_root: String,
-    pub repository: String,
-    pub host: String,
-    /// The driver the host is read through.
-    pub provider: Provider,
-}
-
-impl Supported {
-    pub fn cwd(&self) -> Option<&str> {
-        Some(self.workspace_root.as_str())
-    }
-
-    /// `(accountId, viewer)` of the account the host is read as.
-    async fn identity(&self) -> Result<(String, String), GhError> {
-        match self.provider {
-            Provider::GitHub => gh::identity(self.cwd(), &self.host).await,
-            Provider::GitLab => crate::glab::identity(self.cwd(), &self.host).await,
-        }
-    }
-}
-
 #[derive(Default)]
 struct Workspace {
     supported: Vec<Supported>,
@@ -230,7 +202,7 @@ async fn workspace_projects(
 ) -> Result<Workspace, Failure> {
     let projects = state
         .store
-        .list_projects()
+        .people_projects()
         .map_err(|_| Failure::operation("listProjects", "The project list could not be read."))?;
     let mut ws = Workspace::default();
     let mut seen = HashSet::new();
@@ -1389,21 +1361,6 @@ async fn diff_file_contents(
     .map_err(failed(&p, "diffFileContents"))
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ChangedFile {
-    pub path: String,
-    pub old_path: Option<String>,
-    pub change: &'static str,
-    pub patch: Option<String>,
-}
-
-#[derive(Serialize)]
-pub(super) struct ChangedFiles {
-    pub files: Vec<ChangedFile>,
-    pub truncated: bool,
-}
-
 async fn changed_files(p: Supported, r: PrRef, _: NoFields) -> Result<ChangedFiles, Failure> {
     let mut result = match p.provider {
         Provider::GitHub => github::changed_files(&p, r.number).await,
@@ -1950,31 +1907,6 @@ async fn reply_to_thread(p: Supported, r: PrRef, input: ThreadReplyInput) -> Res
     )
     .await
     .map_err(failed(&p, "replyToThread"))
-}
-
-/// A place in a diff (`PullRequestReviewPosition`): an `added` line by its
-/// new number, a `deleted` one by its old, a `context` line by the one of its `side`.
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ReviewPosition {
-    pub kind: Loose<String>,
-    pub new_line: Loose<u64>,
-    pub old_line: Loose<u64>,
-    pub side: Loose<String>,
-}
-
-/// A comment of a review being submitted (`PullRequestReviewCommentDraft`);
-/// with a `startPosition`, on the lines from there to `position`.
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ReviewCommentDraft {
-    /// Handed on to GitHub as it came.
-    pub path: Loose<Scalar>,
-    /// The name the file had before the change (GitLab resolves a place against both sides).
-    pub old_path: Loose<String>,
-    pub body: Loose<Scalar>,
-    pub position: Fields<ReviewPosition>,
-    pub start_position: Fields<ReviewPosition>,
 }
 
 /// `PullRequestSubmitReviewInput`, beside the reference.

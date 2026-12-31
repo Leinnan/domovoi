@@ -73,7 +73,15 @@ pub fn start(state: SharedState) {
 }
 
 async fn dispatch(state: &SharedState, command: Value) {
-    if let Err(e) = crate::rpc::shell::dispatch_command(&state.orchestrator, command).await {
+    let sent = if command["type"] == "message.dispatch" {
+        crate::claude_acp::background::send_json(&state.orchestrator, command).await
+    } else {
+        crate::rpc::shell::dispatch_command(&state.orchestrator, command)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    if let Err(e) = sent {
         tracing::info!("usage limit recovery: {e}");
     }
 }
@@ -114,13 +122,12 @@ pub async fn look(state: &SharedState) {
         let Some(reset_opt) = usage_limit_failure(&state.store, &tid, latest) else {
             continue;
         };
-        let reset_ms = reset_opt
-            .as_ref()
-            .and_then(|r| millis(r.as_str()));
+        let reset_ms = reset_opt.as_ref().and_then(|r| millis(r.as_str()));
         // Feed the rate-limit window into the global failover coordinator
         // (even when the provider omitted a reset time, using default backoff).
-        let primary_instance = t.model_selection.instance_id.as_str().to_owned();
-        let primary_model = t.model_selection.model.clone();
+        // The run's own: another account may have paid for it than the thread's.
+        let primary_instance = latest.provider_instance_id.as_str().to_owned();
+        let primary_model = latest.model_selection.model.clone();
         let still_limited = reset_ms.is_none_or(|ms| ms > now);
         if still_limited {
             crate::failover::global().mark_limited_for_model(

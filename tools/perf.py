@@ -59,7 +59,7 @@ BUILDS = [
     ("bench", "bench-thread", ["bench", "--no-run", "-p", "domovoi-model", "--bench", "thread"], ("thread", "bench"), BENCH_ARGS),
     ("bench", "bench-view", ["bench", "--no-run", "-p", "domovoi_core", "--bench", "view"], ("view", "bench"), BENCH_ARGS),
     ("memory", "core-memory", ["bench", "--no-run", "-p", "domovoi_core", "--bench", "core_memory"], ("core_memory", "bench"), []),
-    ("store", "server-unit", ["test", "--release", "--no-run", "-p", "domovoi-server", "--bin", "domovoi-server"], ("domovoi-server", "bin-test"), PERF_TEST_ARGS),
+    ("store", "server-unit", ["test", "--release", "--no-run", "-p", "domovoi-server", "--lib"], ("domovoi_server", "lib-test"), PERF_TEST_ARGS),
     ("load", "provider-turns", ["test", "--release", "--no-run", "-p", "domovoi-server", "--test", "provider_turns"], ("provider_turns", "test"), PERF_TEST_ARGS),
     ("remote", "remote-access", ["test", "--release", "--no-run", "-p", "domovoi-server", "--test", "remote_access"], ("remote_access", "test"), PERF_TEST_ARGS),
 ]
@@ -137,8 +137,8 @@ def cargo_executables(args):
             continue
         target = message["target"]
         kind = target["kind"][0]
-        if kind == "bin" and message["profile"]["test"]:
-            kind = "bin-test"
+        if kind in ("bin", "lib") and message["profile"]["test"]:
+            kind += "-test"
         found[(target["name"], kind)] = message["executable"]
     return found
 
@@ -190,6 +190,9 @@ def save(label, of=None):
     (kept / "runs").mkdir()
     for _, name, args, target, _ in BUILDS:
         print(f"perf: building {name}", flush=True)
+        # Before the server was a library (`perf-save --commit`), its unit tests were the binary's.
+        if name == "server-unit" and not (BUILD / "apps/server/src/lib.rs").exists():
+            args, target = [*args[:-1], "--bin", SERVER], (SERVER, "bin-test")
         found = cargo_executables(args)
         if target not in found:
             sys.exit(f"perf: `cargo {' '.join(args)}` built no {target}")

@@ -80,16 +80,18 @@ fn failure_of(all: &[Value]) -> String {
         .to_owned()
 }
 
-/// The scheduled task `nightly`, which continues thread `t1` on Codex.
-async fn schedule(ws: &mut Ws) {
-    let task = json!({ "id": "nightly", "title": "Nightly", "prompt": "hello from the schedule", "enabled": true, "projectId": "p1", "threadMode": "continue", "threadId": "t1",
-        "schedule": { "type": "interval", "everyMs": 7_200_000 }, "workspaceStrategy": { "type": "root" },
+/// Saves task `id`, which continues thread `t1` on Codex.
+async fn save_task(ws: &mut Ws, id: &str, schedule: Value) -> Value {
+    let task = json!({ "id": id, "title": "Nightly", "prompt": "hello from the schedule", "enabled": true, "projectId": "p1", "threadMode": "continue", "threadId": "t1",
+        "schedule": schedule, "workspaceStrategy": { "type": "root" },
         "modelSelection": { "instanceId": "codex", "model": "gpt-6-luna" }, "runtimeMode": "approval-required", "interactionMode": "default" });
     let r = call(ws, &fresh_id("task"), "scheduledTasks.upsert", task).await;
     assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    r["exit"]["value"]["task"].clone()
 }
 
-async fn run_schedule(ws: &mut Ws) {
+/// **Run now** in an app, for task `nightly`.
+async fn run_now(ws: &mut Ws) {
     let r = call(
         ws,
         &fresh_id("run"),
@@ -241,9 +243,10 @@ async fn a_chatgpt_plan_pays_only_for_what_settings_allow() {
     .await;
     assert_eq!(turns(&server), 1);
 
-    // What no one attends does not: a scheduled task's run of the same thread.
-    schedule(&mut ws).await;
-    run_schedule(&mut ws).await;
+    // What no one attends does not: a webhook's run of the same thread.
+    let task = save_task(&mut ws, "hook", json!({ "type": "webhook" })).await;
+    let path = task["webhook"]["path"].as_str().unwrap().to_owned();
+    assert_eq!(hook(&server, &path, "{}", None, "d1").await.0, 202);
     let all = until(&mut ws, "t1", "the schedule's refused run", |all| {
         run_status(all, 2).as_deref() == Some("failed")
     })
@@ -259,6 +262,16 @@ async fn a_chatgpt_plan_pays_only_for_what_settings_allow() {
         "no prompt of the schedule's reached Codex"
     );
 
+    // A task run by hand is attended: a person pressed the button.
+    let timer = json!({ "type": "interval", "everyMs": 7_200_000 });
+    save_task(&mut ws, "nightly", timer).await;
+    run_now(&mut ws).await;
+    until(&mut ws, "t1", "the run by hand", |all| {
+        run_status(all, 3).as_deref() == Some("completed")
+    })
+    .await;
+    assert_eq!(turns(&server), 2);
+
     // `never`: not a person's turn either.
     settings(&mut ws, json!({ "codexSubscriptionUse": "never" })).await;
     say(
@@ -269,7 +282,7 @@ async fn a_chatgpt_plan_pays_only_for_what_settings_allow() {
     )
     .await;
     let all = until(&mut ws, "t1", "the refused run", |all| {
-        run_status(all, 3).as_deref() == Some("failed")
+        run_status(all, 4).as_deref() == Some("failed")
     })
     .await;
     assert!(
@@ -277,16 +290,16 @@ async fn a_chatgpt_plan_pays_only_for_what_settings_allow() {
         "{}",
         failure_of(&all)
     );
-    assert_eq!(turns(&server), 1);
+    assert_eq!(turns(&server), 2);
 
     // `always`: the schedule runs too.
     settings(&mut ws, json!({ "codexSubscriptionUse": "always" })).await;
-    run_schedule(&mut ws).await;
+    assert_eq!(hook(&server, &path, "{}", None, "d2").await.0, 202);
     let all = until(&mut ws, "t1", "the schedule's run", |all| {
-        run_status(all, 4).as_deref() == Some("completed")
+        run_status(all, 5).as_deref() == Some("completed")
     })
     .await;
-    assert_eq!(turns(&server), 2);
+    assert_eq!(turns(&server), 3);
     let runs: Vec<Value> = all
         .iter()
         .filter(|e| e["type"] == "run.created")
@@ -294,7 +307,13 @@ async fn a_chatgpt_plan_pays_only_for_what_settings_allow() {
         .collect();
     assert_eq!(
         runs,
-        [json!(true), Value::Null, json!(true), Value::Null],
+        [
+            json!(true),
+            Value::Null,
+            json!(true),
+            json!(true),
+            Value::Null
+        ],
         "a run says whether someone is behind it: {runs:?}"
     );
 
@@ -303,12 +322,12 @@ async fn a_chatgpt_plan_pays_only_for_what_settings_allow() {
     let entry = check_codex(&mut ws).await;
     assert_eq!(entry["auth"]["type"], "apiKey", "{entry}");
     settings(&mut ws, json!({ "codexSubscriptionUse": "never" })).await;
-    run_schedule(&mut ws).await;
+    assert_eq!(hook(&server, &path, "{}", None, "d3").await.0, 202);
     until(&mut ws, "t1", "the schedule's run on a key", |all| {
-        run_status(all, 5).as_deref() == Some("completed")
+        run_status(all, 6).as_deref() == Some("completed")
     })
     .await;
-    assert_eq!(turns(&server), 3);
+    assert_eq!(turns(&server), 4);
 }
 
 /// Titles are written by `codex exec`, which runs on whoever is signed in:

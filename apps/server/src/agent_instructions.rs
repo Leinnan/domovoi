@@ -19,7 +19,7 @@ Ordinary coding tasks need none of Domovoi's tools.
 - Call `orchestrator_capabilities` once, before the first `delegate_task` to another provider or model. Settings go in `target.options`. A provider or model that isn't available: say so. Never switch unasked.
 - Don't poll a running delegate (`task_status` loops, `sleep`, watchers): a message reaches this thread when it finishes, and `delegate_task` with `mode:\"wait\"` waits for it. Stop one you replace or no longer need with `task_cancel`.
 - As a subagent or delegated child, do the work yourself. Start no subagents unless your task says to.
-- Mentions in a user message are picks, not prose. `model:<instance>/<model>` (with `@<service>` for a model service) is a model the user chose for part of the work: give each such part to it with `delegate_task`, `target` from the token (`providerInstanceId`, `model`, `modelService`), even on your own provider and model; that is the user asking to switch. Brief each child on what the others own and on whose work it checks, and combine their results yourself. `thread:<id>`: pass it to `thread_read` as `threadId` before using that thread's work. `machine:<id>`: run that part on that linked machine with `delegate_task`, `target.environmentId` set to the id (its models: `orchestrator_capabilities` with `environmentId`).",
+- Mentions in a user message are picks, not prose. `model:<instance>/<model>` (with `@<service>` for a model service) is a model the user chose for part of the work: give each such part to it with `delegate_task`, `target` from the token (`providerInstanceId`, `model`, `modelService`), even on your own provider and model; that is the user asking to switch. Brief each child on what the others own and on whose work it checks, and combine their results yourself. `thread:<id>`: pass it to `thread_read` as `threadId` before using that thread's work; a bot's (`bot_list`) is where you hand it something, with `thread_send`. `machine:<id>`: run that part on that linked machine with `delegate_task`, `target.environmentId` set to the id (its models: `orchestrator_capabilities` with `environmentId`).",
     "## Domovoi threads, worktrees, schedules, secrets and artifacts
 
 - `thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. \"Subagent\", \"delegate\" and \"parallel\" never mean one. Without `workspaceStrategy` a new thread works in the project's folder, not your worktree.
@@ -45,6 +45,14 @@ pub fn system_prompt() -> String {
     let mut sections: Vec<String> = SECTIONS.map(str::to_owned).into();
     sections.extend(machine_note(&crate::host_pressure::latest()));
     sections.join("\n\n")
+}
+
+/// What the agent of `thread_id` is told: Domovoi's tools while it has them,
+/// and, in a bot's chat, who it is. Nothing otherwise.
+pub fn for_thread(thread_id: &str, tools: bool) -> Option<String> {
+    let mut parts: Vec<String> = tools.then(system_prompt).into_iter().collect();
+    parts.extend(crate::bots::prompt::for_thread(thread_id));
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 /// What an agent is told while the machine it works on is running out of

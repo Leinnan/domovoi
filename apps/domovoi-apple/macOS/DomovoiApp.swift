@@ -21,12 +21,17 @@ struct DomovoiApp: App {
                     if url.scheme == "domovoi" { core.update(.openLink(link: url.absoluteString)) }
                 }
                 .task {
-                    network.start(online: { core.update(.networkStatus(online: $0)) }) { core.update(.networkChanged) }
+                    network.start(online: { core.update(.networkStatus(online: $0)) }) { _ in core.update(.networkChanged) }
                 }
-                // After sleep the old connection is usually dead: check at once.
+                // Close cleanly before sleep and probe/reconnect immediately on wake.
+                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
+                    core.update(.suspend)
+                }
                 .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
                     network.refresh()
+                    core.update(.resume)
                     core.update(.networkChanged)
+                    core.probeActiveSocket()
                 }
         }
         .handlesExternalEvents(matching: ["domovoi"])
@@ -78,9 +83,13 @@ struct DomovoiApp: App {
                     .keyboardShortcut("j")
                 Button("Show Changes") { core.update(.showPanel(tab: "diff")) }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
-                if core.view.thread?.artifactPresence == .present {
+                if core.view.page?.artifactPresence == .present {
                     Button("Show Artifacts") { core.update(.showPanel(tab: "artifacts")) }
                         .keyboardShortcut("a", modifiers: [.command, .shift])
+                }
+                if core.view.header?.bot != nil {
+                    Button("Show Bot") { core.update(.showPanel(tab: "bot")) }
+                        .keyboardShortcut("b", modifiers: [.command, .option])
                 }
                 Button("Show Terminal") {
                     TerminalFocus.requested = true
@@ -90,7 +99,7 @@ struct DomovoiApp: App {
                 Button("Show All Files") { core.update(.showPanel(tab: "files")) }
                     .keyboardShortcut("e", modifiers: [.command, .shift])
                 // ⇧⌘G is Find Previous, as everywhere on the Mac.
-                if core.view.panel.gitTab != .absent {
+                if core.view.panelChrome.gitTab != .absent {
                     Button("Show Git") { core.update(.showPanel(tab: "git")) }
                         .keyboardShortcut("g", modifiers: [.command, .option])
                 }
@@ -105,6 +114,13 @@ struct DomovoiApp: App {
                     .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
                     .disabled(!ThreadHistory.shared.canGoForward)
                 Divider()
+                Button("Previous Message") { MessageSteps.post(-1) }
+                    .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                    .disabled(core.view.header == nil)
+                Button("Next Message") { MessageSteps.post(1) }
+                    .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                    .disabled(core.view.header == nil)
+                Divider()
                 Button("Go to File…") { openPalette("files") }
                     .keyboardShortcut("p")
                 Button("Search in Project…") { openPalette("content") }
@@ -112,7 +128,9 @@ struct DomovoiApp: App {
                 Divider()
                 Button("Issues") { core.update(.showRoute(route: "issues")) }
                 Button("Pull Requests") { core.update(.showRoute(route: "pull-requests")) }
+                Button("Limits") { core.update(.showRoute(route: "limits")) }
                 Button("Usage") { core.update(.showRoute(route: "usage")) }
+                Button("Bots") { core.update(.showRoute(route: "bots")) }
                 Button("Terminals") { core.update(.showRoute(route: "host-terminals")) }
                 Divider()
                 RemoteAccessMenuItem()

@@ -1,6 +1,7 @@
 //! When a thread deserves the user's attention: the client posts a local
 //! notification, the server a push to devices whose app is closed.
 
+use super::message::MessageRole;
 use super::provider::RuntimeRequestKind;
 use super::pull_request::{
     PullRequestChecksState, PullRequestLinkSource, PullRequestReviewDecision, PullRequestState,
@@ -255,6 +256,24 @@ pub struct NoticeAbout<'a> {
 
 /// Richer classification for a thread moving from `previous` to `shell`'s
 /// current status. `previous` being `None` never notifies.
+/// Whether a reply is the token an agent answers when a turn has nothing worth
+/// the owner's attention: `NO_REPLY` alone, at most emphasized or punctuated.
+/// A sentence that mentions it is not.
+pub fn is_silence_reply(text: &str) -> bool {
+    text.trim()
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '`' | '*' | '_' | '.' | '!'))
+        == "NO_REPLY"
+}
+
+/// Whether the last thing a thread shows is its agent saying there is nothing
+/// to say: no notification, and nothing unread.
+pub fn ends_silently(shell: &ThreadShell) -> bool {
+    shell
+        .latest_visible_message
+        .as_ref()
+        .is_some_and(|m| m.role == MessageRole::Assistant && is_silence_reply(&m.text))
+}
+
 pub fn rich_notice(previous: Option<ShellStatus>, shell: &ThreadShell) -> Option<NoticeSpec> {
     let previous = previous?;
     let status = shell_status(shell);
@@ -288,7 +307,9 @@ pub fn rich_notice(previous: Option<ShellStatus>, shell: &ThreadShell) -> Option
             }
         }
         ShellStatus::Completed if previous == ShellStatus::Working => {
-            if shell.has_actionable_proposed_plan {
+            if ends_silently(shell) {
+                None
+            } else if shell.has_actionable_proposed_plan {
                 Some(NoticeSpec {
                     category: NoticeCategory::PlanReady,
                     body: "Plan ready",
@@ -358,7 +379,7 @@ pub fn notice(previous: Option<ShellStatus>, status: ShellStatus) -> Option<&'st
 
 /// What of a pull request a thread links a notification is made from: as
 /// the server last read it from its host.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestSeen {
     /// `host/repository#number`, lowercased.
     pub key: String,
@@ -541,6 +562,29 @@ mod tests {
             pull_request_notice_urgency("Pull request #8 merged"),
             NoticeUrgency::Passive
         );
+    }
+
+    #[test]
+    fn a_silence_reply_is_the_token_alone() {
+        for silent in [
+            "NO_REPLY",
+            "  NO_REPLY\n",
+            "`NO_REPLY`",
+            "**NO_REPLY**",
+            "NO_REPLY.",
+            "_NO_REPLY_",
+        ] {
+            assert!(is_silence_reply(silent), "{silent:?}");
+        }
+        for said in [
+            "",
+            "no_reply",
+            "NOREPLY",
+            "I answered NO_REPLY before.",
+            "NO_REPLY is the token",
+        ] {
+            assert!(!is_silence_reply(said), "{said:?}");
+        }
     }
 
     #[test]

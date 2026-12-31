@@ -107,6 +107,7 @@ pub async fn title(orch: &Orchestrator, thread_id: &str, request_id: &str, regen
         ),
         investigate: false,
         attended: attended(store, thread_id),
+        plan_allowed: false,
     };
     let outcome = |status: TitleRegenerationStatus, message: Option<String>| {
         Some(TitleRegenerationOutcome { status, message })
@@ -223,6 +224,7 @@ pub async fn branch(orch: &Orchestrator, thread_id: &str) {
         ),
         investigate: false,
         attended: attended(store, thread_id),
+        plan_allowed: false,
     };
     let fragment = match crate::text_gen::generate(req).await {
         Ok(a) => a.branch.as_deref().and_then(crate::text_gen::clean_branch),

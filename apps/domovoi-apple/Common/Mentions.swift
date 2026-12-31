@@ -6,6 +6,7 @@ extension MentionItemView {
     var symbol: String {
         switch kind {
         case "thread": "bubble.left.and.text.bubble.right"
+        case "bot": "person.crop.circle"
         case "machine": "desktopcomputer"
         case "model": "sparkles"
         case "directory": "folder"
@@ -19,6 +20,7 @@ extension MentionItemView {
         case "model": "Model \(label), \(detail)\(provider.isEmpty ? "" : ", \(provider)")"
         case "thread": "Thread \(label), \(detail)"
         case "machine": "Machine \(label)"
+        case "bot": "Bot \(label)"
         case "directory": "Folder \(label)"
         default: "File \(label)"
         }

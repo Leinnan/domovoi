@@ -36,20 +36,32 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 /// How long the account's name is waited for once the verdict is in.
 const SETTLE: Duration = Duration::from_secs(8);
 
+/// What work refused for a subscription says while nobody has chosen who may
+/// pay. A run that fails with it carries [`UNDECIDED_CODE`], and the clients ask.
+pub const SUBSCRIPTION_UNDECIDED: &str = "Claude Code is signed in with a claude.ai subscription, and you have not said yet whether Domovoi may use it. Choose under Settings (Claude subscription use), then send the message again.";
+/// The failure code of [`SUBSCRIPTION_UNDECIDED`].
+pub const UNDECIDED_CODE: &str = "claude_subscription_undecided";
 /// What a turn or a generation refused for a subscription says.
 pub const SUBSCRIPTION_REFUSED: &str = "Claude Code is signed in with a claude.ai subscription, which Domovoi does not use unless you allow it. Allow it under Settings (Claude subscription use), or use API billing: add an API key to the Claude provider's environment, or sign in with an Anthropic Console account. In a thread Claude has worked in, Continue in Claude Code goes on in a terminal instead.";
 /// The same, for work nobody is there for.
-pub const SUBSCRIPTION_UNATTENDED: &str = "Claude Code is signed in with a claude.ai subscription, which runs only the turns you send yourself. Scheduled and background work needs API billing (an API key or an Anthropic Console account), or Claude subscription use set to always.";
+pub const SUBSCRIPTION_UNATTENDED: &str = "Claude Code is signed in with a claude.ai subscription, which runs only the turns you send yourself. For scheduled and background work, choose a Claude account billed by use under Settings (Claude account for background work), or let the task use your plan (May use my Claude plan).";
 
 /// What work refused for a subscription says, under `claudeSubscriptionUse`
-/// as `setting` has it: where the turns a person sends do run, the refused
-/// work was not one of them.
-pub fn subscription_refusal(setting: &domovoi_model::typed::SubscriptionUse) -> &'static str {
-    if setting.allows(true) {
-        SUBSCRIPTION_UNATTENDED
-    } else {
-        SUBSCRIPTION_REFUSED
+/// as `setting` has it (none: not chosen yet): where the turns a person sends
+/// do run, the refused work was not one of them.
+pub fn subscription_refusal(
+    setting: Option<&domovoi_model::typed::SubscriptionUse>,
+) -> &'static str {
+    match setting {
+        None => SUBSCRIPTION_UNDECIDED,
+        Some(setting) if setting.allows(true) => SUBSCRIPTION_UNATTENDED,
+        Some(_) => SUBSCRIPTION_REFUSED,
     }
+}
+
+/// The code of a failure that says `message`, where clients act on it.
+pub fn failure_code(message: &str) -> Option<&'static str> {
+    (message == SUBSCRIPTION_UNDECIDED).then_some(UNDECIDED_CODE)
 }
 
 /// What the guard makes of the account.
@@ -83,18 +95,18 @@ pub struct Account {
 impl Account {
     /// Whether work of this kind may run now, and what to say if not.
     pub fn allows(&self, attended: bool) -> Result<(), String> {
-        self.allows_under(&super::subscription_use(), attended)
+        self.allows_under(super::chosen_subscription_use().as_ref(), attended)
     }
 
     /// [`Account::allows`] under `claudeSubscriptionUse` as `setting` has it.
     fn allows_under(
         &self,
-        setting: &domovoi_model::typed::SubscriptionUse,
+        setting: Option<&domovoi_model::typed::SubscriptionUse>,
         attended: bool,
     ) -> Result<(), String> {
         match self.verdict {
             Verdict::Allowed => Ok(()),
-            Verdict::Subscription if setting.allows(attended) => Ok(()),
+            Verdict::Subscription if setting.is_some_and(|s| s.allows(attended)) => Ok(()),
             Verdict::Subscription => Err(subscription_refusal(setting).to_owned()),
             Verdict::SignedOut => Err(signed_out_message(None)),
             Verdict::Unknown => Err("Domovoi could not tell which account Claude Code is signed in to, so it did not run. Refresh the provider's status and try again.".to_owned()),
@@ -464,16 +476,19 @@ pub async fn provider_entry(id: &str, force: bool) -> ServerProvider {
             Some(account.auth_type()),
             Some(&shown),
         ),
-        Verdict::SignedOut => {
-            crate::providers::auth(ServerProviderAuthStatus::Unauthenticated, None, None)
-        }
+        // A plan's token was set and held back: clients ask about that plan too.
+        Verdict::SignedOut => crate::providers::auth(
+            ServerProviderAuthStatus::Unauthenticated,
+            account.token_withheld.then_some("claude.ai"),
+            None,
+        ),
         _ => crate::providers::auth(ServerProviderAuthStatus::Unknown, None, None),
     };
     (v.status, v.message) = match account.verdict {
         Verdict::Allowed | Verdict::Subscription if allowed => (ServerProviderState::Ready, None),
         Verdict::Subscription => (
             ServerProviderState::Error,
-            Some(SUBSCRIPTION_REFUSED.to_owned()),
+            Some(subscription_refusal(super::chosen_subscription_use().as_ref()).to_owned()),
         ),
         Verdict::SignedOut if account.token_withheld => (
             ServerProviderState::Error,
@@ -503,7 +518,7 @@ mod tests {
     use super::*;
 
     fn init() -> Value {
-        json!({ "agentInfo": { "name": "@agentclientprotocol/claude-agent-acp", "version": "0.118.1" } })
+        json!({ "agentInfo": { "name": "@agentclientprotocol/claude-agent-acp", "version": "0.119.0" } })
     }
 
     #[test]
@@ -522,7 +537,7 @@ mod tests {
                 Verdict::Allowed,
                 "Anthropic API key (ANTHROPIC_API_KEY)",
                 "apiKey",
-                Some("0.118.1")
+                Some("0.119.0")
             )
         );
 
@@ -633,43 +648,50 @@ mod tests {
             verdict,
             ..Account::default()
         };
-        for setting in [Never, Attended, Always] {
+        for setting in [None, Some(&Never), Some(&Attended), Some(&Always)] {
             assert_eq!(
-                of(Verdict::Allowed).allows_under(&setting, false),
+                of(Verdict::Allowed).allows_under(setting, false),
                 Ok(()),
                 "API billing is never held back"
             );
             assert!(
                 of(Verdict::SignedOut)
-                    .allows_under(&setting, true)
+                    .allows_under(setting, true)
                     .unwrap_err()
                     .contains("Sign in from the provider")
             );
             assert!(
-                of(Verdict::Unknown).allows_under(&setting, true).is_err(),
+                of(Verdict::Unknown).allows_under(setting, true).is_err(),
                 "an account nobody could name runs nothing"
             );
         }
         let subscription = of(Verdict::Subscription);
         assert_eq!(
-            subscription.allows_under(&Never, true),
+            subscription.allows_under(None, true),
+            Err(SUBSCRIPTION_UNDECIDED.to_owned()),
+            "nobody chose yet: refused, and asked"
+        );
+        assert_eq!(failure_code(SUBSCRIPTION_UNDECIDED), Some(UNDECIDED_CODE));
+        assert_eq!(failure_code(SUBSCRIPTION_REFUSED), None);
+        assert_eq!(
+            subscription.allows_under(Some(&Never), true),
             Err(SUBSCRIPTION_REFUSED.to_owned())
         );
         assert_eq!(
-            subscription.allows_under(&Never, false),
+            subscription.allows_under(Some(&Never), false),
             Err(SUBSCRIPTION_REFUSED.to_owned()),
             "nothing runs on it, attended or not"
         );
         assert_eq!(
-            subscription.allows_under(&Attended, true),
+            subscription.allows_under(Some(&Attended), true),
             Ok(()),
             "a turn someone sent"
         );
         assert_eq!(
-            subscription.allows_under(&Attended, false),
+            subscription.allows_under(Some(&Attended), false),
             Err(SUBSCRIPTION_UNATTENDED.to_owned()),
             "not what nobody is there for"
         );
-        assert_eq!(subscription.allows_under(&Always, false), Ok(()));
+        assert_eq!(subscription.allows_under(Some(&Always), false), Ok(()));
     }
 }

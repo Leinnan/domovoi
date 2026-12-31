@@ -21,14 +21,28 @@ fn escaped(text: &str) -> String {
     result
 }
 
+/// Raven draws the tile behind inline code 3 px past the text on both sides
+/// without making room for it, nearly as much as a space is wide. A thin space
+/// on each side of the code keeps the tile off the words beside it.
+const CODE_ROOM: char = '\u{2009}';
+
+/// Text selected in a label, without the thin spaces around inline code.
+pub fn plain_selection(text: &str) -> String {
+    text.replace(CODE_ROOM, "")
+}
+
 fn inline(source: &str, runs: &[MarkdownRun], links: &mut Vec<Link>) -> String {
     if runs.is_empty() {
         return escaped(source);
     }
     let mut text = String::new();
     for run in runs {
+        let tile = run.code && !run.text.contains('`');
+        if tile {
+            text.push(CODE_ROOM);
+        }
         let start = text.len();
-        if run.code && !run.text.contains('`') {
+        if tile {
             let _ = write!(text, "`{}`", run.text);
         } else {
             if run.strike {
@@ -65,6 +79,9 @@ fn inline(source: &str, runs: &[MarkdownRun], links: &mut Vec<Link>) -> String {
             text.insert(start, '[');
             let _ = write!(text, "](domovoi-render:{})", links.len());
             links.push(target);
+        }
+        if tile {
+            text.push(CODE_ROOM);
         }
     }
     text
@@ -104,10 +121,12 @@ pub fn render(blocks: &[MarkdownBlock]) -> (String, Vec<Link>) {
         let content = inline(&block.text, &block.runs, &mut links);
         match block.kind.as_str() {
             "heading" => {
+                // Two levels down: Raven draws the first two at 28 and 22 px
+                // with a rule under them, for a document and not a reply.
                 let _ = writeln!(
                     text,
                     "{} {content}",
-                    "#".repeat(block.level.clamp(1, 6) as usize)
+                    "#".repeat((block.level + 2).clamp(3, 6) as usize)
                 );
             }
             "quote" => {
@@ -204,9 +223,33 @@ mod tests {
             ],
             ..Default::default()
         }]);
-        assert!(text.starts_with("## [**File**](domovoi-render:0)"));
+        assert!(text.starts_with("#### [**File**](domovoi-render:0)"));
         assert!(text.contains(r"\!\[loader\]"));
         assert_eq!(links, [Link::Workspace("src/main.rs".into())]);
+    }
+
+    #[test]
+    fn inline_code_has_room_for_its_tile() {
+        let run = |text: &str, code: bool, path: Option<&str>| MarkdownRun {
+            text: text.into(),
+            code,
+            workspace_link: path.map(Into::into),
+            ..Default::default()
+        };
+        let (text, _) = render(&[MarkdownBlock {
+            kind: "paragraph".into(),
+            runs: vec![
+                run("in ", false, None),
+                run("a.rs", true, Some("a.rs")),
+                run(" on disk", false, None),
+            ],
+            ..Default::default()
+        }]);
+        assert_eq!(
+            text,
+            "in \u{2009}[`a.rs`](domovoi-render:0)\u{2009} on disk\n"
+        );
+        assert_eq!(plain_selection("in \u{2009}a.rs\u{2009} on"), "in a.rs on");
     }
 
     #[test]

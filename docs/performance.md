@@ -44,8 +44,8 @@ more, before believing a change in it.
 |---|---|---|
 | `frames.*` | A recorded session's frames: decoding the client's, encoding and decoding the server's, as JSON and as MessagePack, and what zstd adds; the session's bytes in each encoding | `crates/domovoi-rpc/benches/frames.rs` |
 | `thread.typed_*` | The thread read model at 100/1000/5000 items: its shell, applying one event, one streamed token, decoding an event | `crates/domovoi-model/benches/thread.rs` |
-| `view.*` | The client core at 100/500/2000 items: a cold render, a warm `view()`, one streamed token, a socket frame through `update`, opening a thread from its snapshot frame | `apps/domovoi-core/benches/view.rs` |
-| `mem.core.*` | Live and peak heap bytes for 100/500/2000-row opens, a streamed reply, reconnect with resume, and ten thread switches | `apps/domovoi-core/benches/core_memory.rs` |
+| `view.*` | The client core at 100/500/2000 items: a cold render, a warm `view()`, one streamed token, a socket frame through `update`, opening a thread from its snapshot frame | `crates/domovoi-core/benches/view.rs` |
+| `mem.core.*` | Live and peak heap bytes for 100/500/2000-row opens, a streamed reply, reconnect with resume, and ten thread switches | `crates/domovoi-core/benches/core_memory.rs` |
 | `store.*`, `turn.*`, `command.*`, `launch.*`, `shell.*` | The server's store and turn code on a file-backed database: appending, flushing a streamed reply through `Turn`, command latency by thread size, resuming behind other threads' events, shell snapshots, bytes allocated by streamed deltas | `apps/server/src/perf_tests.rs` |
 | `thread.snapshot.*` | A thread's snapshot at 100/1000/5000 items: time to build and to encode, and its bytes on the wire | `perf_tests.rs` |
 | `turn.reply_20k.*` | A 20,000-character reply streamed through `Turn` over ten seconds: bytes sent to one subscriber, events, what the reply leaves in the database | `perf_tests.rs` |
@@ -392,6 +392,114 @@ supports them. Load earlier history to see artifacts from those rows.
 
 The benchmark covers the Rust core, including delta encoding. Native view
 objects, decoded images, and device RSS still need device profiles.
+
+### Client speed: each update builds what it changed (`1f842f0` → this branch)
+
+The plan: what an update costs a client follows what changed and what is on
+screen, not the length of the thread or the number of threads. Each stage is
+one commit. Times are the best median of alternating runs of two builds with
+one profile; the machine was busy throughout (load 20 to 80).
+
+**Raven's transcript.** `just raven-perf` drives the real widgets with no
+server: milliseconds of UI-thread work (update, layout, paint) an operation.
+The rows of a page are 80 as the server sends them; more once earlier
+messages are loaded.
+
+| 2,000 rows | before | only changed rows | rows near the view |
+|---|---:|---:|---:|
+| open | 55 | 48 | 2.3 |
+| leave | 14.6 | 12.1 | 1.1 |
+| one token | 4.75 | 1.30 | 0.63 |
+| one step | 5.6 | 1.9 | 1.1 |
+| live widgets | 100,351 | 100,351 | 7,817 |
+
+The last column is a run with other link settings than the first two (LTO
+off), so read it for its size. A token costs the same at 100, 500 and 2,000
+rows. At 100 rows the second column gained nothing.
+
+**The core's view.** What was named wide, and built and compared the whole
+view, now says how far it reaches: another thread at work (the thread list),
+the open thread's records (its page, panel and composer), a terminal's
+output (its screen). Anything else is still wide, so a case not thought of is
+slow and not wrong; the replay compares every such view with one built from
+nothing.
+
+| core, 2,000 rows open | before | after |
+|---|---:|---:|
+| another thread's state, 300 threads | 1,908 µs | 107 µs |
+| another thread's state, 1,000 threads | 2,052 µs | 188 µs |
+| a step of the open thread, 500 rows | 589 µs | 473 µs |
+| a step of the open thread, 2,000 rows | 1,739 µs | 1,822 µs (same) |
+| a streamed token | 12.0 µs | 11.7 µs (same) |
+
+Left as it was: a step builds its page again, which follows the length of
+what is loaded (off the UI thread; about 0.1 ms for a page of 80).
+
+**What crosses to the apps.** The thread list, the composer and the settings
+came whole whenever any of them changed. Now a row of the thread list crosses
+once and alone (the same row shows in several lists; lists name rows by id),
+the models the composer offers come only when they changed, and so do the two
+settings lists that follow threads at work. Every app rebuilds the same view
+from them, so no screen changed; `view_patch_conformance` writes the patches
+that the Swift and Kotlin tests apply.
+
+| one update, 300 threads listed | before | after |
+|---|---:|---:|
+| another thread's state | 17,138 B | 863 B |
+| a keystroke | 4,582 B | 772 B |
+| a step of a 2,000-row thread | 25,998 B | 25,998 B (its list of row ids) |
+
+Working out the thread list's patch costs the core about 20 µs more (300
+threads: 104 to 124 µs; 1,000: 184 to 203 µs). A keystroke costs it less: 72
+to 54 µs, and 1.39 to 1.00 ms with 600 more models offered.
+
+**Android.** The page's rows are grouped into the transcript's lines with the
+page, off the main thread; a token replaces one line. The list is one entry
+that asks for a key as it needs one, where it was an entry a row made again
+for every token. The frame around the screens and the thread screen read only
+the parts they show, and Compose compares the core's values by value.
+`RedrawTest` counts the composables whose body runs for an update:
+
+| redrawn by | before | after |
+|---|---|---|
+| a token in a reply of four paragraphs | 4 paragraphs | 1 paragraph |
+| another thread at work, a thread open | `ThreadScreen` | nothing |
+| another thread at work, the list open | `MainScaffold`, its row | its row |
+| a keystroke, the list open | `MainScaffold` | nothing |
+
+A socket's message goes to the core as its bytes, as on Apple. The release
+build carries a baseline profile (`app/src/main/baseline-prof.txt`), so the
+app's own code is compiled when it is installed.
+
+Measured and left alone: styling a text of 240 spans takes 20 µs, and reading
+a token's delta 3 to 8 µs (a whole view of 85 KB: 0.5 ms), so neither moved to
+a thread of its own. These are this Mac's times; a phone's are some times
+longer. Frame times on a phone are not measured yet.
+
+**iPhone and Mac.** The iPhone's thread screen and composer, and some of the
+Mac's panes, read the open thread whole: a new value for every token, so each
+was drawn again for each. They read `view.page` now, the thread without its
+rows, which is assigned only when the core sends the header again; the narrow
+values made from it are no longer compared for a token either. `just check`
+refuses a new read of the whole thread in a screen. The Mac's core and Swift
+shell against a scripted server, over TCP and over iroh: the main thread's
+longest stall while a 20,000-character reply streamed was 1.2 and 2.6 ms.
+Redraws on a real iPhone are not counted yet. The Mac transcript's comparison
+of its entries for a token is as it was: nothing measured asked for a change.
+
+**How often streamed text is sent.** Every 80 ms, where it was 120 ms and 250
+ms past 8 KB; past 32 KB it is still 250 ms, because the event log is written
+all of the text each time. Medians of three alternating runs of one build:
+
+| | 120/250 ms | 80 ms | 50 ms |
+|---|---:|---:|---:|
+| server CPU, a 14 s reply, 50 clients | 1.35 s | 1.85 s | 2.25 s |
+| server CPU, 1 client | 0.84 s | 1.20 s | 1.60 s |
+| sent to one client, 20,000 characters | 78 KB | 97 KB | 116 KB |
+| event log at its largest | 0.72 MB | 1.88 MB | 2.91 MB |
+
+50 ms was the aim, for at most 25% more CPU; it took 67%. 80 ms takes 37%
+more. What a finished reply leaves in the database is the same.
 
 ### What is left on the table
 

@@ -88,6 +88,7 @@ fun SideChatScreen(core: Core, nav: Navigator, onClose: () -> Unit) {
             send = core::update,
             openThread = { nav.show(Screen.Thread(it)) },
             openDiff = { nav.open(Screen.Diff) },
+            openProviders = { nav.open(Screen.Providers) },
             openArtifact = { artifactId, version, codeMode ->
                 core.update(Event.OpenArtifact(threadId, artifactId, version, dark))
                 if (codeMode) core.update(Event.SetArtifactViewMode("code"))
@@ -201,9 +202,9 @@ private fun SideChatComposer(core: Core, chat: SideChatView) {
             )
         }
         Surface(
-            color = if (planning) tints.planContainer.copy(alpha = 0.45f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = MaterialTheme.shapes.extraLarge,
-            border = BorderStroke(1.dp, if (planning) tints.plan.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
         ) {
             Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                 Box(Modifier.fillMaxWidth().padding(horizontal = Space.xs)) {

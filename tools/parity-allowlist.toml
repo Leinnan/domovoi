@@ -42,13 +42,13 @@ reason = "Superseded by SaveScheduled (the full editor); kept for the core's rep
 missing = ["ios", "android"]
 reason = "Phones and tablets open the diff, files and terminal as their own screens, not a side panel."
 
+[events.OpenTasksPanel]
+missing = ["android"]
+reason = "Android opens Tasks as a bottom sheet of its own, from the transcript and the header, without the core's side panel."
+
 [events.ClosePanel]
 missing = ["android", "desktop"]
 reason = "Used by iOS when dismissing transient panel sheets and by macOS for idempotent panel close; Android resets panel state on mobile thread switches, and Raven uses TogglePanel."
-
-[events.ShowRoute]
-missing = ["ios", "android"]
-reason = "Mobile navigation is a shell-owned stack (Screen.usage, Screen.PullRequests), not the core's route."
 
 [events.SyncPushPreferences]
 missing = ["macos", "android", "desktop"]
@@ -210,48 +210,42 @@ reason = "A reaction for the companion, which Raven does not draw."
 missing = ["desktop"]
 reason = "A reaction for the companion, which Raven does not draw."
 
-# ---- Hidden projects & project settings metadata (implemented on macOS & iOS first) ----
+[fields."BackgroundTaskView.completed_ms"]
+missing = ["*"]
+reason = "The core sorts finished tasks by it; clients show `duration_label`."
 
-[events.SetProjectHidden]
-missing = ["android", "desktop"]
-reason = "Hidden project toggling is wired on macOS and iOS; Android and Raven shells have not adopted it yet."
+[fields."ItemView.can_fork_here"]
+missing = ["desktop"]
+reason = "For the long-press and context menus of a reply; Raven's rows have no menu and fork from the turn end (`TurnEndView.can_fork`)."
 
-[events.SetProjectsHidden]
-missing = ["android", "desktop"]
-reason = "Bulk hidden project toggling is wired on macOS and iOS; Android and Raven shells have not adopted it yet."
+[fields."ConnectionView.same_device"]
+missing = ["ios", "android"]
+reason = "Local file actions (Finder, default app, terminal) are desktop actions; a phone never runs the server."
 
-[events.SetProjectPinned]
-missing = ["android", "desktop"]
-reason = "Project pinning in settings/sidebar is wired on macOS and iOS; Android and Raven shells have not adopted it yet."
+[fields."PanelPatch.chrome"]
+missing = ["desktop"]
+reason = "Patches cross the FFI only; the desktop app reads the view the core assembled."
 
-[events.SetShowHiddenProjects]
-missing = ["android", "desktop"]
-reason = "Show Hidden Projects sidebar toggle is wired on macOS and iOS; Android and Raven shells have not adopted it yet."
+[fields."FilesPanelPatch.tree"]
+missing = ["desktop"]
+reason = "Patches cross the FFI only; the desktop app reads the view the core assembled."
 
-[fields."SidebarView.hidden_projects"]
-missing = ["android", "desktop"]
-reason = "Used by macOS and iOS pickers and lookup helpers; Android and Raven shells have not adopted hidden projects yet."
+[fields."GitPanelPatch.frame"]
+missing = ["desktop"]
+reason = "Patches cross the FFI only; the desktop app reads the view the core assembled."
 
-[fields."SidebarView.show_hidden_projects"]
-missing = ["android", "desktop"]
-reason = "Used by macOS and iOS sidebar filter menus; Android and Raven shells have not adopted hidden projects yet."
+[fields."GitPanelPatch.diff_order"]
+missing = ["desktop"]
+reason = "Patches cross the FFI only; the desktop app reads the view the core assembled."
 
-[fields."SidebarView.hidden_project_count"]
-missing = ["android", "desktop"]
-reason = "Used by macOS and iOS sidebar filter menus; Android and Raven shells have not adopted hidden projects yet."
+[events.SavedSearchesLoaded]
+missing = ["*"]
+reason = "The store's answer to the core's own read of the saved searches; no client sends it."
 
-[fields."SidebarProjectView.last_active"]
-missing = ["android", "desktop"]
-reason = "Displayed in macOS and iOS project pickers; Android and Raven shells have not adopted it yet."
+[events.RecentsLoaded]
+missing = ["*"]
+reason = "The store's answer to the core's own read of the recent searches; no client sends it."
 
-[fields."SidebarProjectView.last_active_ms"]
-missing = ["android", "desktop"]
-reason = "Used to sort macOS and iOS project pickers; Android and Raven shells have not adopted it yet."
-
-[fields."ProjectSettingsView.last_active"]
-missing = ["android", "desktop"]
-reason = "Displayed in macOS and iOS project settings; Android and Raven shells have not adopted it yet."
-
-[fields."ProjectSettingsView.last_active_ms"]
-missing = ["android", "desktop"]
-reason = "Used to sort macOS and iOS project settings; Android and Raven shells have not adopted it yet."
+[fields."SidebarView.snoozed"]
+missing = ["android"]
+reason = "Android lists snoozed threads through `sections`; search results are `search_rows`."

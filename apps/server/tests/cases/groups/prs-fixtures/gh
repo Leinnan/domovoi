@@ -1,6 +1,6 @@
 #!/bin/bash
 # Stand-in for the GitHub CLI in the `prs-*` RPC groups: answers the commands
-# domovoi-server runs (`apps/server/src/gh.rs` and the pull request handlers) from
+# domovoi-server runs (`crates/domovoi-vcs/src/gh.rs` and the pull request handlers) from
 # the canned files in `$DIR/gh-data`, in the shapes the real `gh` prints.
 #
 # `$DIR/gh-data/rules` makes chosen commands misbehave. Each line is

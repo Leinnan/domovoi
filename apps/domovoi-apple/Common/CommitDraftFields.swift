@@ -6,6 +6,7 @@ import SwiftUI
 /// for each workspace; the fields load it again when it replaced theirs.
 struct CommitDraftFields: View {
     let commit: CommitDraftView
+    var compact: Bool = false
     let send: (Event) -> Void
     @State private var subject = ""
     @State private var description = ""
@@ -16,28 +17,62 @@ struct CommitDraftFields: View {
 
     var body: some View {
         Group {
-            // The prompts name the fields: a label beside them would push the
-            // text to the trailing edge on the Mac and not show on iOS.
-            TextField("Subject", text: $subject, prompt: Text("Subject"))
-                .labelsHidden()
-                .multilineTextAlignment(.leading)
-                .accessibilityLabel("Commit subject")
-                .onChange(of: subject) { _, text in
-                    if text != commit.commitSubject { send(.setCommitSubject(text: text)) }
+            if compact {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    HStack(spacing: Space.xs) {
+                        TextField("Subject", text: $subject, prompt: Text("Summary (required)"))
+                            .textFieldStyle(.roundedBorder)
+                            .labelsHidden()
+                            .multilineTextAlignment(.leading)
+                            .accessibilityLabel("Commit subject")
+                            .onChange(of: subject) { _, text in
+                                if text != commit.commitSubject { send(.setCommitSubject(text: text)) }
+                            }
+                            .disabled(commit.commitLocked)
+                        Text("\(subject.count)/72")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(subject.count > 72 ? Tint.caution : .secondary)
+                            .fixedSize()
+                            .help("Keep the subject within 72 characters; 50 reads best.")
+                    }
+                    TextField("Description", text: $description, prompt: Text("Description (optional)"), axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .lineLimit(2...5)
+                        .labelsHidden()
+                        .multilineTextAlignment(.leading)
+                        .accessibilityLabel("Commit description")
+                        .onChange(of: description) { _, text in
+                            if text != commit.commitDescription { send(.setCommitDescription(text: text)) }
+                        }
+                        .disabled(commit.commitLocked)
+                    if let error = commit.commitError {
+                        ErrorRow(error).font(TypeRole.meta)
+                    }
                 }
-                .disabled(commit.commitLocked)
-            TextField("Description", text: $description, prompt: Text("Description (optional)"), axis: .vertical)
-                .lineLimit(3...10)
-                .labelsHidden()
-                .multilineTextAlignment(.leading)
-                .accessibilityLabel("Commit description")
-                .onChange(of: description) { _, text in
-                    if text != commit.commitDescription { send(.setCommitDescription(text: text)) }
+            } else {
+                // The prompts name the fields: a label beside them would push the
+                // text to the trailing edge on the Mac and not show on iOS.
+                TextField("Subject", text: $subject, prompt: Text("Subject"))
+                    .labelsHidden()
+                    .multilineTextAlignment(.leading)
+                    .accessibilityLabel("Commit subject")
+                    .onChange(of: subject) { _, text in
+                        if text != commit.commitSubject { send(.setCommitSubject(text: text)) }
+                    }
+                    .disabled(commit.commitLocked)
+                TextField("Description", text: $description, prompt: Text("Description (optional)"), axis: .vertical)
+                    .lineLimit(3...10)
+                    .labelsHidden()
+                    .multilineTextAlignment(.leading)
+                    .accessibilityLabel("Commit description")
+                    .onChange(of: description) { _, text in
+                        if text != commit.commitDescription { send(.setCommitDescription(text: text)) }
+                    }
+                    .disabled(commit.commitLocked)
+                if commit.commitGenerateOffered { generate }
+                if let error = commit.commitError {
+                    ErrorRow(error).font(TypeRole.meta)
                 }
-                .disabled(commit.commitLocked)
-            if commit.commitGenerateOffered { generate }
-            if let error = commit.commitError {
-                ErrorRow(error).font(TypeRole.meta)
             }
         }
         .onAppear(perform: reload)

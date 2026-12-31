@@ -1,0 +1,171 @@
+Subject: markdown: room for the tile behind inline code, and no line breaks beside it
+
+The tile behind inline code is drawn 3 px past the code on both sides, but the
+flow made no room for it, so it ran under the characters beside it. Words were
+also wrapped one span at a time, so "(" could end a line and the code it opens
+start the next.
+
+The flow now keeps the tile's room before and after each run of code, and a word
+that ends its span with no space stays with what follows it (unless both are
+wider than a line). `test_glued_spans` covers the wrapping.
+
+Made on v0.3.0; the source part applies to v0.3.1 as well. Not sent upstream.
+Once Domovoi builds on a Raven with this, `CODE_ROOM` in
+apps/domovoi-raven/src/markdown.rs can go.
+
+diff --git a/src/widgets/markdown.c b/src/widgets/markdown.c
+index 5198b1b..630e604 100644
+--- a/src/widgets/markdown.c
++++ b/src/widgets/markdown.c
+@@ -1142,6 +1142,9 @@ static rvn_md_run_t* rvn_md_add_run(rvn_md_t* md) {
+ 	return run;
+ }
+ 
++/* How far the tile behind inline code reaches past the code, on each side. */
++#define RVN_MD_CODE_PAD 3.0f
++
+ /* Ends a line of a flow: gives the runs since `first` their height and their place across. */
+ static float rvn_md_end_line(rvn_md_layout_t* layout, uint32_t first, float x0, float y, float width, float pen, int align,
+ 	float min_height, float min_base, const float* bases, const float* heights) {
+@@ -1165,7 +1168,8 @@ static float rvn_md_end_line(rvn_md_layout_t* layout, uint32_t first, float x0,
+ 		run->line_h = height;
+ 		if (run->flags & RVN_MD_CODE) {
+ 			/* the tile behind a piece of code */
+-			rvn_md_add_box(md, RVN_MD_BOX_INLINE_CODE, run->x - 3.0f, y + leading * 0.5f - 1.0f, run->w + 6.0f, height - leading + 2.0f);
++			rvn_md_add_box(md, RVN_MD_BOX_INLINE_CODE, run->x - RVN_MD_CODE_PAD, y + leading * 0.5f - 1.0f,
++				run->w + RVN_MD_CODE_PAD * 2.0f, height - leading + 2.0f);
+ 		}
+ 	}
+ 	layout->widest = rvn_maxf(layout->widest, x0 + pen + shift);
+@@ -1174,6 +1178,30 @@ static float rvn_md_end_line(rvn_md_layout_t* layout, uint32_t first, float x0,
+ 
+ #define RVN_MD_LINE_RUNS 256
+ 
++/*
++ * Width of what has to stay on the line of a word that ends its span with no
++ * space after it: the spans that follow, up to the first space. "(" stays with
++ * the code it opens, and "," with what it follows.
++ */
++static float rvn_md_glued_width(rvn_md_layout_t* layout, uint32_t span, uint32_t end, float size, uint32_t forced) {
++	rvn_md_t* md = layout->md;
++	const char* text = md->text.data;
++	float width = 0.0f;
++	for (; span < end; span++) {
++		const rvn_md_span_t* next = &md->spans[span];
++		uint32_t style = ((next->flags & RVN_MD_BOLD) ? RVN_FONT_BOLD : 0u) | ((next->flags & RVN_MD_ITALIC) ? RVN_FONT_ITALIC : 0u) | forced;
++		uint32_t code = next->flags & RVN_MD_CODE, stop = next->start + next->length, at = next->start;
++		rvn_font_t* font = rvn_font_resolve(code ? layout->mono : rvn_font_variant(layout->font, style));
++		while (at < stop && text[at] != ' ') at++;
++		if (at > next->start) {
++			width += rvn_text_width(font, code ? size * 0.94f : size, text + next->start, (int)(at - next->start));
++			if (code) width += RVN_MD_CODE_PAD * 2.0f;
++		}
++		if (at < stop || (next->flags & RVN_MD_BREAK)) break;
++	}
++	return width;
++}
++
+ /*
+  * Lays spans out from (x0, y), wrapped on `width` (0: on one line). Returns
+  * the height it took.
+@@ -1198,6 +1226,7 @@ static float rvn_md_flow(rvn_md_layout_t* layout, uint32_t first_span, uint32_t
+ 		const rvn_md_font_t* font;
+ 		uint32_t at = span->start, stop = span->start + span->length;
+ 		rvn_md_run_t* run = NULL;
++		float pad = (span->flags & RVN_MD_CODE) ? RVN_MD_CODE_PAD : 0.0f;
+ 
+ 		if (span->flags & RVN_MD_CODE) {
+ 			font = &mono;
+@@ -1212,14 +1241,23 @@ static float rvn_md_flow(rvn_md_layout_t* layout, uint32_t first_span, uint32_t
+ 		while (at < stop) {
+ 			/* a word and the spaces after it */
+ 			uint32_t word_end = at, next;
+-			float word_width, full_width;
++			float word_width, full_width, needed;
+ 			while (word_end < stop && text[word_end] != ' ') word_end++;
+ 			next = word_end;
+ 			while (next < stop && text[next] == ' ') next++;
+ 			word_width = rvn_text_width(font->font, font->size, text + at, (int)(word_end - at));
+ 			full_width = word_width + rvn_text_width(font->font, font->size, text + word_end, (int)(next - word_end));
+ 
+-			if (width > 0.0f && pen > 0.0f && pen + word_width > width + 0.5f) {
++			/* (the room of the tile: before the code when the run starts here, after it always) */
++			needed = word_width + (run ? pad : pad * 2.0f);
++			if (word_end == stop && !(span->flags & RVN_MD_BREAK)) {
++				float glued = needed + rvn_md_glued_width(layout, first_span + s + 1, first_span + span_count, size, forced);
++				/* what is wider than a line is cut where it can be */
++				if (glued <= width) needed = glued;
++			}
++
++			if (width > 0.0f && pen > 0.0f && pen + needed > width + 0.5f) {
++				if (run) pen += pad;
+ 				y += rvn_md_end_line(layout, line_first, x0, y, width, pen, align, plain.height, plain.base, bases, heights);
+ 				line_first = md->run_count;
+ 				pen = 0.0f;
+@@ -1236,6 +1274,7 @@ static float rvn_md_flow(rvn_md_layout_t* layout, uint32_t first_span, uint32_t
+ 					line_first = md->run_count;
+ 					pen = 0.0f;
+ 				}
++				pen += pad;
+ 				run = rvn_md_add_run(md);
+ 				run->x = x0 + pen;
+ 				run->start = at;
+@@ -1252,6 +1291,7 @@ static float rvn_md_flow(rvn_md_layout_t* layout, uint32_t first_span, uint32_t
+ 			pen += full_width;
+ 			at = next;
+ 		}
++		if (run) pen += pad;
+ 		if (span->flags & RVN_MD_BREAK) {
+ 			y += rvn_md_end_line(layout, line_first, x0, y, width, pen, align, plain.height, plain.base, bases, heights);
+ 			line_first = md->run_count;
+@@ -1274,6 +1314,7 @@ static float rvn_md_natural_width(rvn_md_layout_t* layout, uint32_t first_span,
+ 		uint32_t style = ((span->flags & RVN_MD_BOLD) ? RVN_FONT_BOLD : 0u) | ((span->flags & RVN_MD_ITALIC) ? RVN_FONT_ITALIC : 0u) | forced;
+ 		rvn_font_t* font = rvn_font_resolve((span->flags & RVN_MD_CODE) ? layout->mono : rvn_font_variant(layout->font, style));
+ 		width += rvn_text_width(font, (span->flags & RVN_MD_CODE) ? size * 0.94f : size, md->text.data + span->start, (int)span->length);
++		if (span->flags & RVN_MD_CODE) width += RVN_MD_CODE_PAD * 2.0f;
+ 	}
+ 	return width;
+ }
+diff --git a/tests/test_markdown.c b/tests/test_markdown.c
+index 1932660..27b2d06 100644
+--- a/tests/test_markdown.c
++++ b/tests/test_markdown.c
+@@ -212,6 +212,30 @@ static void test_links(void) {
+ 	CHECK(Rwindow_get_hovered_widget(g_window) != label);
+ }
+ 
++/* What has no space before it does not start a line: "(" goes with the code it opens. */
++static void test_glued_spans(void) {
++	char text[256];
++	float one_line = height_of(markdown_label("one line"));
++	int length, wrapped = 0;
++	for (length = 30; length < 200; length++) {
++		float x, y, w, h;
++		Rid label;
++		memset(text, 'i', (size_t)length);
++		text[length] = 0;
++		if (height_of(markdown_label(text)) > one_line * 1.4f) break;
++		snprintf(text + length, sizeof(text) - (size_t)length, " [(](first)[`some_code`](second)");
++		label = markdown_label(text);
++		if (height_of(label) < one_line * 1.4f) continue;
++		wrapped++;
++		Rlabel_set_link_callback(label, on_link, NULL);
++		g_link[0] = 0;
++		Rwidget_get_rect(label, &x, &y, &w, &h);
++		test_click_at(g_window, x + 2.0f, y + h * 0.75f);
++		CHECK_STR(g_link, "first");
++	}
++	CHECK(wrapped > 0);
++}
++
+ static void test_fonts(void) {
+ 	Rid font = Rfont_get_default();
+ 	Rid bold = Rfont_get_variant(font, R_FONT_BOLD);
+@@ -345,6 +369,7 @@ int main(void) {
+ 	RUN(test_inline);
+ 	RUN(test_blocks);
+ 	RUN(test_links);
++	RUN(test_glued_spans);
+ 	RUN(test_fonts);
+ 	RUN(test_editor);
+ 	RUN(test_unclosed_marks);

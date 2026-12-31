@@ -9,7 +9,7 @@ class ScreenStackTest {
         Screen.Threads, Screen.Thread("t-1"), Screen.NewThread, Screen.Diff, Screen.Artifacts, Screen.Terminal,
         Screen.HostTerminals, Screen.SideChat, Screen.Files, Screen.Git, Screen.ImportSessions, Screen.BrowseFolders, Screen.AddServer,
         Screen.Integrations, Screen.Issues, Screen.PullRequests, Screen.RelatedPullRequest("owner/repo#12"),
-        Screen.Usage, Screen.Settings, Screen.ServerHub("env:1"), Screen.ServerSettings, Screen.ServerProjects,
+        Screen.Limits, Screen.Usage, Screen.Settings, Screen.ServerHub("env:1"), Screen.ServerSettings, Screen.ServerProjects,
         Screen.ArchivedThreads, Screen.Providers, Screen.ScheduledTasks, Screen.Maintenance, Screen.Access,
     )
 
@@ -36,8 +36,8 @@ class ScreenStackTest {
     }
 
     @Test fun aStackOfAnotherTabOrNoneStartsAtTheRoot() {
-        assertEquals(listOf(Screen.Usage), decodeStack(null, Screen.Usage, sameProcess = true))
-        assertEquals(listOf(Screen.Usage), decodeStack(encodeStack(listOf(Screen.Threads, Screen.Thread("t"))), Screen.Usage, sameProcess = true))
+        assertEquals(listOf(Screen.Limits), decodeStack(null, Screen.Limits, sameProcess = true))
+        assertEquals(listOf(Screen.Limits), decodeStack(encodeStack(listOf(Screen.Threads, Screen.Thread("t"))), Screen.Limits, sameProcess = true))
     }
 
     @Test fun anUnknownScreenEndsTheStackThere() {

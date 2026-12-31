@@ -1,10 +1,12 @@
 //! The `tools.*` routes.
 
-use super::{Switch, switches};
+use super::{Switch, filled, has_authorization, oauth, pairs, secrets, settings, switches};
 use crate::state::{AppState, ConnCtx};
 use domovoi_model::typed::{
     AgentMcpServers, AgentToolRow, AgentToolSettings, AgentToolsList, AgentToolsListInput,
-    McpServerRemoveInput, McpServerSaveInput, SkillSwitchInput,
+    McpAuthState, McpServerAuthInput, McpServerAuths, McpServerRef, McpServerRemoveInput,
+    McpServerSaveInput, McpSignInAnswer, McpSignInStarted, McpTransport, ProjectId,
+    SkillSwitchInput,
 };
 use domovoi_rpc::Router;
 use std::collections::BTreeMap;
@@ -90,6 +92,102 @@ async fn list(state: &AppState, input: AgentToolsListInput) -> Result<AgentTools
     })
 }
 
+/// A server at a URL as the settings have it for `project`.
+struct Remote {
+    url: String,
+    headers: Vec<(String, String)>,
+    /// It sends an `Authorization` header of its own.
+    keyed: bool,
+    client_id: Option<String>,
+    key: oauth::Key,
+}
+
+/// The servers at a URL that `project`'s threads get, by name. One whose
+/// values are not all there is left out.
+fn remotes(
+    userdata: &Path,
+    project: Option<&ProjectId>,
+) -> Result<BTreeMap<String, Remote>, String> {
+    let settings = settings(userdata)?;
+    let environment = |name: &str| std::env::var(name).ok();
+    let (servers, _) = switches(&settings, project, None);
+    let mut remotes = BTreeMap::new();
+    for (name, (_, transport, in_project)) in servers {
+        let scope = project.filter(|_| in_project);
+        let values = secrets(userdata, scope, &name);
+        let Ok(McpTransport::Http { url, headers }) = filled(transport, &values, &environment)
+        else {
+            continue;
+        };
+        let own = match scope {
+            Some(id) => settings.projects.get(id).map(|own| &own.mcp_servers),
+            None => Some(&settings.mcp_servers),
+        };
+        let remote = Remote {
+            keyed: has_authorization(&headers),
+            headers: pairs(&headers),
+            client_id: own
+                .and_then(|own| own.get(&name))
+                .and_then(|entry| entry.oauth_client_id.clone()),
+            key: oauth::Key::new(userdata, scope, &name),
+            url,
+        };
+        remotes.insert(name, remote);
+    }
+    Ok(remotes)
+}
+
+async fn remote(ctx: &ConnCtx, project: Option<ProjectId>, name: String) -> Result<Remote, String> {
+    blocking(ctx, move |dir| {
+        remotes(dir, project.as_ref())?
+            .remove(&name)
+            .ok_or_else(|| {
+                format!("There is no server at a URL called {name} with all its values.")
+            })
+    })
+    .await
+}
+
+async fn sign_in(ctx: &ConnCtx, input: McpServerRef) -> Result<McpSignInStarted, String> {
+    let name = input.name.clone();
+    let server = remote(ctx, input.project_id, input.name).await?;
+    if server.keyed {
+        return Err(format!(
+            "{name} is sent its own Authorization header. Remove it to sign in instead."
+        ));
+    }
+    oauth::start(
+        server.key,
+        &name,
+        &server.url,
+        &server.headers,
+        server.client_id,
+    )
+    .await
+}
+
+/// Which servers ask for a sign-in, and which have one.
+async fn server_auth(ctx: &ConnCtx, input: McpServerAuthInput) -> Result<McpServerAuths, String> {
+    let servers = blocking(ctx, move |dir| remotes(dir, input.project_id.as_ref())).await?;
+    let states = servers.into_iter().map(|(name, server)| async move {
+        let state = if server.keyed {
+            McpAuthState::None
+        } else {
+            match oauth::state(&server.key, &server.url) {
+                Some(state) => state,
+                None => oauth::asks(&server.url, &server.headers).await,
+            }
+        };
+        (name, state)
+    });
+    Ok(McpServerAuths {
+        servers: futures::future::join_all(states)
+            .await
+            .into_iter()
+            .collect(),
+    })
+}
+
 pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     r.unary(
         "tools.settings",
@@ -117,6 +215,46 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
         "tools.setSkill",
         |ctx: Arc<ConnCtx>, input: SkillSwitchInput| async move {
             blocking(&ctx, move |dir| super::set_skill(dir, input)).await
+        },
+    )
+    .unary(
+        "tools.signIn",
+        |ctx: Arc<ConnCtx>, input: McpServerRef| async move { sign_in(&ctx, input).await },
+    )
+    .unary(
+        "tools.awaitSignIn",
+        |ctx: Arc<ConnCtx>, input: McpServerRef| async move {
+            let server = remote(&ctx, input.project_id, input.name).await?;
+            oauth::finished(&server.key).await
+        },
+    )
+    .unary(
+        "tools.completeSignIn",
+        |ctx: Arc<ConnCtx>, input: McpSignInAnswer| async move {
+            let server = remote(&ctx, input.project_id, input.name).await?;
+            oauth::pasted(&server.key, &input.address).await
+        },
+    )
+    .unary(
+        "tools.cancelSignIn",
+        |ctx: Arc<ConnCtx>, input: McpServerRef| async move {
+            let server = remote(&ctx, input.project_id, input.name).await?;
+            oauth::cancel(&server.key);
+            Ok::<(), String>(())
+        },
+    )
+    .unary(
+        "tools.signOut",
+        |ctx: Arc<ConnCtx>, input: McpServerRef| async move {
+            let server = remote(&ctx, input.project_id, input.name).await?;
+            oauth::forget(&server.key);
+            Ok::<(), String>(())
+        },
+    )
+    .unary(
+        "tools.serverAuth",
+        |ctx: Arc<ConnCtx>, input: McpServerAuthInput| async move {
+            server_auth(&ctx, input).await
         },
     )
     .unary(

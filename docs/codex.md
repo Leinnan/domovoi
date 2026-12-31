@@ -36,7 +36,7 @@ OpenAI lets a ChatGPT plan pay for Codex in an app you run on your own machine, 
 
 An API key, Amazon Bedrock and Google Cloud are never refused.
 
-- **Work no one attends** is what the server starts by itself: a scheduled task or webhook (also when run by hand), a pull request watcher's wake-up or review, a continuation after a usage limit, a handoff from another provider instance. A run is attended when its message was sent from an app by its user, or by an agent working on such a run (a delegated task, a thread it messages); a turn continued after the server restarted is what the turn it continues was. The server decides this; a client cannot set it.
+- **Work no one attends** is what the server starts by itself: a scheduled task or webhook (not **Run now** in an app, which a person asked for), a pull request watcher's wake-up or review, a continuation after a usage limit, a handoff from another provider instance. A run is attended when its message was sent from an app by its user, or by an agent working on such a run (a delegated task, a thread it messages); a turn continued after the server restarted is what the turn it continues was. The server decides this; a client cannot set it.
 - Refused work fails with a message that says why, before anything is asked of Codex for it. That is the run's result: nothing sends it again.
 - A text `codex exec` would write is held to the same rule. Where a plan may not pay for it and the sign-in was last looked at more than two minutes ago, `codex login status` is run first.
 - An account Codex does not name is taken for a ChatGPT plan.
@@ -69,7 +69,7 @@ Every method Domovoi calls is in the stable protocol of `codex` 0.170: `initiali
 
 ## Other APIs
 
-Codex can also run on an API that speaks OpenAI's Responses API, such as DeepSeek, Z.ai (GLM) or vLLM, LM Studio or Ollama on your own machine or network. Add it as a [model service](model-services.md). Its models then appear in Codex's model picker, and it can be made Codex's default for new work. Each service gets its own `codex app-server`, which receives the service's key in its environment. Work on a service is billed to that key, and the ChatGPT plan settings above do not apply to it.
+Codex can also run on an API that speaks OpenAI's Responses API, such as DeepSeek, Z.ai (GLM), oMLX, vLLM, LM Studio or Ollama on your own machine or network. Add it as a [model service](model-services.md). Its models then appear in Codex's model picker, and it can be made Codex's default for new work. Each service gets its own `codex app-server`, which receives the service's key in its environment. Work on a service is billed to that key, and the ChatGPT plan settings above do not apply to it.
 
 ## Turning it off
 

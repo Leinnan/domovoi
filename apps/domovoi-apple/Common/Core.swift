@@ -31,12 +31,18 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     /// Debug aid: `DOMOVOI_TRACE_WS=<substring>` prints matching socket frames.
     private let trace = ProcessInfo.processInfo.environment["DOMOVOI_TRACE_WS"]
     private let session: URLSession = {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
+        config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
         return URLSession(configuration: config)
     }()
+    /// Active HTTP requests, cancelled on disconnect/switch/suspend so abandoned
+    /// calls do not occupy bridge pipes or QUIC stream slots.
+    private var activeHttpTasks: [UUID: Task<HttpResult, Never>] = [:]
     private let store: SecureStore
     private let tunnel = TunnelWorker()
     /// The open (or opening) socket. Its frames are read off the main thread,
@@ -46,11 +52,23 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         set { current.task = newValue }
     }
     private nonisolated let current = CurrentSocket()
-    /// Direct iroh QUIC RPC stream generation (non-zero while active).
+    /// Direct iroh QUIC RPC stream generation (non-zero while active or opening).
     private nonisolated let directRpcLock = NSLock()
     private nonisolated(unsafe) var directRpcGen: UInt64 = 0
+    /// True once an `openRpc` attempt has started (even before `.success`),
+    /// so `closeDirectRpc()` never leaks an in-flight stream.
+    private var directRpcStarted = false
     /// Whether the active socket is using direct QUIC RPC instead of WebSocket.
     private var usingDirectRpc = false
+    /// Active direct-RPC request id (used for write errors and wake probes).
+    private var directRpcRequestId: UInt32?
+    /// Wake-probe watchdog for direct RPC streams.
+    private var directRpcProbeTask: Task<Void, Never>?
+    /// Counts incoming frames on direct RPC so wake probes cancel as soon as traffic flows.
+    private nonisolated let directRpcSeenLock = NSLock()
+    private nonisolated(unsafe) var directRpcLastSeenNs: UInt64 = 0
+    /// Active WebSocket request id (used for wake probes).
+    private var socketRequestId: UInt32?
     /// The socket whose handshake is still under way.
     private var opening: URLSessionWebSocketTask?
     private var clock: Timer?
@@ -63,6 +81,8 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     /// Time iOS gives a backgrounded app; the socket stays open for it.
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var backgroundGrace: Task<Void, Never>?
+    private var resumeTask: Task<Void, Never>?
+    private var actionTimeouts: [String: Task<Void, Never>] = [:]
     #endif
     private var tunnelPoll: Task<Void, Never>?
     /// The core's request for the running tunnel; a start that finishes
@@ -81,7 +101,7 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         case notChecked, checking, unavailable, ready
     }
     @Published private(set) var keychainState: KeychainState
-    private var pendingPairingLink: Event?
+    private var pendingEarlyEvents: [(Event, (@MainActor @Sendable () -> Void)?)] = []
     private var threadSwitch: ThreadSwitchTrace?
     private var awaitingThreadSwitch = false
     private var lastTranscriptLayout: (id: String, lines: Int, atTarget: Bool)?
@@ -101,11 +121,9 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         if let trace = threadSwitch, trace.threadID == threadID {
             threadSwitch = nil
             trace.mark("thread first layout", "lines \(visibleLines), scroll moves \(scrollMoves), at target \(atTarget)")
-            if view.panelOpen, view.panel.tab == .artifacts {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.threadSwitch == nil, self.isPresentingThread(threadID) else { return }
-                    self.update(.threadTranscriptPresented(threadId: threadID))
-                }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.threadSwitch == nil, self.isPresentingThread(threadID) else { return }
+                self.update(.threadTranscriptPresented(threadId: threadID))
             }
         }
     }
@@ -127,6 +145,11 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     #endif
 
     override init() {
+        // Stale generated types and a new library (or the reverse) would
+        // decode each other's bytes as garbage: stop with the reason.
+        guard SchemaFingerprint.matches(bridge: schemaFingerprint(), generated: AppSchema.fingerprint) else {
+            fatalError("Domovoi: the Rust core (\(schemaFingerprint())) and its Swift types (\(AppSchema.fingerprint)) differ. Run `just mac-generate`.")
+        }
         let store = SecureStore()
         self.store = store
         #if os(macOS)
@@ -135,7 +158,12 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         engine = CoreEngine(store: store)
         // The core's first view carries every part.
         view = LiveView(engine.first())
-        if let snapshot = LaunchSnapshotStore.load() {
+        #if DEBUG
+        let saved = CoreEngine.gallery == nil ? LaunchSnapshotStore.load() : nil
+        #else
+        let saved = LaunchSnapshotStore.load()
+        #endif
+        if let snapshot = saved {
             hasLaunchSnapshot = true
             view.applyLaunchSnapshot(snapshot)
             SidebarTrace.shared.mark("launch snapshot applied", "\(snapshot.sidebar.projects.count) projects")
@@ -266,9 +294,10 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         launched = true
         sendTimeZone()
         update(.launch(surface: "desktop", deviceLabel: Host.current().localizedName ?? "Mac", deviceOs: "macOS"))
-        if let event = pendingPairingLink {
-            pendingPairingLink = nil
-            update(event)
+        let queued = pendingEarlyEvents
+        pendingEarlyEvents.removeAll()
+        for (event, then) in queued {
+            if let then { update(event, then: then) } else { update(event) }
         }
         #else
         SidebarTrace.shared.mark("launch")
@@ -303,6 +332,14 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         update(.dismissToast)
     }
 
+    /// The toast's own button. The core moves on to the next toast with it,
+    /// so the capsule's dismissal that follows must not dismiss that one.
+    func toastAction(_ id: UInt32) {
+        guard view.toast?.id == id, dismissedToast != id else { return }
+        dismissedToast = id
+        update(.toastAction)
+    }
+
     private func tick() {
         update(.tick(nowMs: Int64(Date().timeIntervalSince1970 * 1000)))
     }
@@ -312,10 +349,11 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     func update(_ event: Event) {
         #if os(macOS)
         guard keychainState == .ready else {
-            // A link that opened the app waits for the keychain (`launch`
-            // sends it once the keychain is ready).
             switch event {
-            case .connectRemote, .openLink: pendingPairingLink = event
+            case .connectRemote, .openLink, .networkStatus, .networkChanged, .appFocus, .setTimeZone, .tick:
+                if pendingEarlyEvents.count < 32 {
+                    pendingEarlyEvents.append((event, nil))
+                }
             default: break
             }
             return
@@ -326,9 +364,9 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             trace.mark("thread selected", "inspector \(inspector)")
             threadSwitch = trace
             awaitingThreadSwitch = true
+            // Always defer inspector/presence/visit side effects until first layout.
             // swiftlint:disable:next force_try
-            let event: Event = inspector == "artifacts" ? .selectThreadForPresentation(threadId: id) : event
-            let selection = try! event.bincodeSerialize()
+            let selection = try! Event.selectThreadForPresentation(threadId: id).bincodeSerialize()
             engine.send(selection, selection: trace)
             return
         }
@@ -353,7 +391,14 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     /// the effects it asked for have been carried out.
     func update(_ event: Event, then: @escaping @MainActor @Sendable () -> Void) {
         #if os(macOS)
-        guard keychainState == .ready else { return }
+        guard keychainState == .ready else {
+            if pendingEarlyEvents.count < 32 {
+                pendingEarlyEvents.append((event, then))
+            } else {
+                then()
+            }
+            return
+        }
         #endif
         // swiftlint:disable:next force_try
         engine.send(try! event.bincodeSerialize(), then: then)
@@ -371,26 +416,47 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             // answered there without a detour through the main thread.
             break
         case .http(let http):
-            Task {
-                let result = await perform(http)
+            let taskId = UUID()
+            let task = Task<HttpResult, Never> { [weak self] in
+                guard let self else { return .err(.io("Cancelled")) }
+                let result = await self.perform(http)
+                self.activeHttpTasks.removeValue(forKey: taskId)
+                guard !Task.isCancelled else { return .err(.io("Cancelled")) }
                 // swiftlint:disable:next force_try
-                resolve(request.id, try! result.bincodeSerialize())
+                self.resolve(request.id, try! result.bincodeSerialize())
+                return result
             }
+            activeHttpTasks[taskId] = task
         case .socket(let op):
             switch op {
             case .open(let url):
                 open(url, requestId: request.id)
             case .send(let text):
                 if let trace, text.contains(trace) { print(">> \(text.prefix(300))") }
-                if usingDirectRpc {
-                    tunnel.sendRpc(text)
-                } else {
-                    socket?.send(.string(text)) { _ in }
+                if usingDirectRpc, let reqId = directRpcRequestId {
+                    let gen = directRpcLock.withLock { directRpcGen }
+                    tunnel.sendRpc(text) { [weak self] reason in
+                        Task { @MainActor in
+                            guard let self, self.isDirectRpcCurrent(gen), self.usingDirectRpc else { return }
+                            self.closeDirectRpc()
+                            self.emit(.closed(reason: "Send failed: \(reason)"), reqId)
+                        }
+                    }
+                } else if let task = socket, let reqId = socketRequestId {
+                    task.send(.string(text)) { [weak self] error in
+                        guard let error else { return }
+                        Task { @MainActor in
+                            guard let self, self.socket === task else { return }
+                            self.dropSocket(task, reqId, reason: "Send failed: \(error.localizedDescription)")
+                        }
+                    }
                 }
             case .close:
+                cancelActiveHttpTasks()
                 closeDirectRpc()
                 socket?.cancel(with: .normalClosure, reason: nil)
                 socket = nil
+                socketRequestId = nil
                 opening = nil
                 keepAlive?.invalidate()
                 keepAlive = nil
@@ -400,12 +466,7 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             // swiftlint:disable:next force_try
             resolve(request.id, try! NotifyOutput.posted.bincodeSerialize())
         case .copy(let copy):
-            #if os(macOS)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(copy.text, forType: .string)
-            #else
-            UIPasteboard.general.string = copy.text
-            #endif
+            MevPasteboard.copy(copy.text)
             // swiftlint:disable:next force_try
             resolve(request.id, try! CopyOutput.copied.bincodeSerialize())
         case .tunnel(let op):
@@ -438,8 +499,57 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(Int(delay)))
             guard let self, !Task.isCancelled else { return }
-            self.reconnectTask = nil
             self.update(.retryTimer(retryGen: gen))
+        }
+    }
+
+    private func cancelActiveHttpTasks() {
+        for task in activeHttpTasks.values {
+            task.cancel()
+        }
+        activeHttpTasks.removeAll()
+    }
+
+    /// Probes the currently open WebSocket or direct RPC stream immediately
+    /// (on wake or return within grace) so dead NAT/half-open connections drop
+    /// in seconds instead of waiting for keepalive/idle timeouts.
+    func probeActiveSocket() {
+        if usingDirectRpc, let reqId = directRpcRequestId {
+            let gen = directRpcLock.withLock { directRpcGen }
+            directRpcProbeTask?.cancel()
+            let probeStartedNs = DispatchTime.now().uptimeNanoseconds
+            tunnel.sendRpc(#"{"_tag":"Ping"}"#) { [weak self] reason in
+                Task { @MainActor in
+                    guard let self, self.isDirectRpcCurrent(gen), self.usingDirectRpc else { return }
+                    self.closeDirectRpc()
+                    self.emit(.closed(reason: "The connection dropped: \(reason)"), reqId)
+                }
+            }
+            directRpcProbeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(4))
+                guard let self, !Task.isCancelled, self.isDirectRpcCurrent(gen), self.usingDirectRpc else { return }
+                let lastSeen = self.directRpcSeenLock.withLock { self.directRpcLastSeenNs }
+                if lastSeen < probeStartedNs {
+                    self.closeDirectRpc()
+                    self.emit(.closed(reason: "The connection stopped answering."), reqId)
+                }
+            }
+            return
+        }
+        if let task = socket, opening == nil, let reqId = socketRequestId {
+            let pong = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(4))
+                guard let self, !Task.isCancelled, self.socket === task else { return }
+                self.dropSocket(task, reqId, reason: "The connection stopped answering.")
+            }
+            task.sendPing { [weak self] error in
+                pong.cancel()
+                guard let error else { return }
+                Task { @MainActor in
+                    guard let self, self.socket === task else { return }
+                    self.dropSocket(task, reqId, reason: "The connection dropped: \(error.localizedDescription)")
+                }
+            }
         }
     }
 
@@ -470,32 +580,38 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
 
     func enterForeground() {
         if backgroundTask != .invalid {
-            // Back within the grace period: the connection never stopped.
+            // Back within the grace period: keep the connection, but probe immediately.
             endGrace(suspend: false)
             update(.networkChanged)
+            probeActiveSocket()
             return
         }
-        Task { [weak self] in await self?.resumeSuspended() }
+        startResumeIfNeeded()
+    }
+
+    private func startResumeIfNeeded() {
+        guard resumeTask == nil else { return }
+        resumeTask = Task { [weak self] in
+            defer { self?.resumeTask = nil }
+            await self?.resumeSuspended()
+        }
     }
 
     /// iOS takes a suspended app's listening port: the tunnel's is checked
     /// before the core reuses it.
     private func resumeSuspended() async {
-        if let request = tunnelRequest, let status = await tunnel.status() {
+        if let request = tunnelRequest, let status = await tunnel.status(), tunnelRequest == request {
             emitTunnel(.status(connected: status.connected, path: status.path ?? "", rttMs: UInt32(min(max(status.rttMs ?? 0, 0), 60_000)), error: status.error ?? "", listening: status.listening ?? true), request)
         }
         update(.resume)
     }
 
-    /// A moment in the background (a push woke the app): the connection comes
-    /// back for it, so the widgets and Live Activities catch up, then rests.
+    /// A moment in the background (a push woke the app): acquire the background
+    /// task BEFORE awaiting tunnel status so iOS cannot suspend mid-resume.
     func wakeInBackground() {
         guard launched, UIApplication.shared.applicationState != .active, backgroundTask == .invalid else { return }
-        Task { [weak self] in
-            guard let self else { return }
-            await self.resumeSuspended()
-            if UIApplication.shared.applicationState != .active { self.enterBackground() }
-        }
+        enterBackground()
+        startResumeIfNeeded()
     }
 
     private func endGrace(suspend: Bool, expired: Bool = false) {
@@ -525,21 +641,25 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             tunnelPoll?.cancel()
             tunnelPoll = nil
             tunnelRequest = requestId
-            guard let key = store.deviceKey() else {
-                emitTunnel(.failed(reason: "This device's key could not be read from the Keychain. Unlock the device and try again."), requestId)
-                return
-            }
-            tunnel.start(key: key, ticket: ticket) { [weak self] result in
-                Task { @MainActor in
-                    // Stopped or replaced while starting: the worker's queue
-                    // stops it again; nothing to report.
-                    guard let self, self.tunnelRequest == requestId else { return }
-                    switch result {
-                    case .success(let port):
-                        self.emitTunnel(.started(port: port), requestId)
-                        self.pollTunnel(requestId)
-                    case .failure(let error):
-                        self.emitTunnel(.failed(reason: error.message), requestId)
+            Task { [weak self, store] in
+                let key = await Task.detached(priority: .userInitiated) { store.deviceKey() }.value
+                guard let self, self.tunnelRequest == requestId else { return }
+                guard let key else {
+                    self.emitTunnel(.failed(reason: "This device's key could not be read from the Keychain. Unlock the device and try again."), requestId)
+                    return
+                }
+                self.tunnel.start(key: key, ticket: ticket) { [weak self] result in
+                    Task { @MainActor in
+                        // Stopped or replaced while starting: the worker's queue
+                        // stops it again; nothing to report.
+                        guard let self, self.tunnelRequest == requestId else { return }
+                        switch result {
+                        case .success(let port):
+                            self.emitTunnel(.started(port: port), requestId)
+                            self.pollTunnel(requestId)
+                        case .failure(let error):
+                            self.emitTunnel(.failed(reason: error.message), requestId)
+                        }
                     }
                 }
             }
@@ -565,9 +685,10 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             while !Task.isCancelled {
                 guard let self, self.tunnelRequest == requestId else { return }
                 let status = await self.tunnel.status()
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.tunnelRequest == requestId else { return }
                 if let status {
                     self.emitTunnel(.status(connected: status.connected, path: status.path ?? "", rttMs: UInt32(min(max(status.rttMs ?? 0, 0), 60_000)), error: status.error ?? "", listening: status.listening ?? true), requestId)
+                    if status.listening == false { return }
                 }
                 try? await Task.sleep(for: .seconds(3))
             }
@@ -738,14 +859,18 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
                 text: text
             ))
             if UIApplication.shared.applicationState != .active { enterBackground() }
-            Task { @MainActor [weak self] in
+            actionTimeouts[actionId]?.cancel()
+            actionTimeouts[actionId] = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: timeout)
-                let queued = self?.queuedActions.removeValue(forKey: actionId) != nil
-                if let expired = self?.actionWaiters.removeValue(forKey: actionId) {
+                guard let self, !Task.isCancelled else { return }
+                self.actionTimeouts.removeValue(forKey: actionId)
+                let queued = self.queuedActions.removeValue(forKey: actionId) != nil
+                if let expired = self.actionWaiters.removeValue(forKey: actionId) {
                     expired.resume(returning: queued ? .needsApp("Not sent yet: open Domovoi") : .failed("Timed out"))
                 }
             }
         }
+        actionTimeouts.removeValue(forKey: actionId)?.cancel()
         if case .succeeded = outcome {
             clearDeliveredNotifications(forThread: answer.thread)
         } else if case .alreadyResolved = outcome {
@@ -904,7 +1029,13 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         do {
             let (data, response) = try await session.data(for: urlRequest)
             guard let http = response as? HTTPURLResponse else { return .err(.io("Not an HTTP response")) }
-            let headers = (http.allHeaderFields as? [String: String] ?? [:]).map { HttpHeader(name: $0.key, value: $0.value) }
+            var headers: [HttpHeader] = []
+            headers.reserveCapacity(http.allHeaderFields.count)
+            for (k, v) in http.allHeaderFields {
+                if let name = k as? String, let value = v as? String {
+                    headers.append(HttpHeader(name: name, value: value))
+                }
+            }
             return .ok(HttpResponse(status: UInt16(http.statusCode), headers: headers, body: [UInt8](data)))
         } catch {
             return .err(.io(error.localizedDescription))
@@ -919,19 +1050,19 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     }
 
     private func closeDirectRpc() {
-        directRpcLock.lock()
-        directRpcGen &+= 1
-        directRpcLock.unlock()
-        if usingDirectRpc {
-            usingDirectRpc = false
+        directRpcLock.withLock { directRpcGen &+= 1 }
+        directRpcProbeTask?.cancel()
+        directRpcProbeTask = nil
+        directRpcRequestId = nil
+        usingDirectRpc = false
+        if directRpcStarted {
+            directRpcStarted = false
             tunnel.closeRpc()
         }
     }
 
     private nonisolated func isDirectRpcCurrent(_ gen: UInt64) -> Bool {
-        directRpcLock.lock()
-        defer { directRpcLock.unlock() }
-        return directRpcGen == gen
+        directRpcLock.withLock { directRpcGen == gen }
     }
 
     private func open(_ urlString: String, requestId: UInt32) {
@@ -941,7 +1072,11 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         }
         closeDirectRpc()
         socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        socketRequestId = nil
+        opening = nil
         keepAlive?.invalidate()
+        keepAlive = nil
 
         // For remote iroh tunnels, try the direct QUIC RPC stream first (no HTTP,
         // no loopback TCP, no WebSocket framing), falling back to WebSocket if
@@ -953,10 +1088,12 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
            !ticket.isEmpty,
            let protoStr = comps.queryItems?.first(where: { $0.name == "protocol" })?.value,
            let proto = UInt32(protoStr) {
-            directRpcLock.lock()
-            directRpcGen &+= 1
-            let gen = directRpcGen
-            directRpcLock.unlock()
+            let gen = directRpcLock.withLock {
+                directRpcGen &+= 1
+                return directRpcGen
+            }
+            directRpcStarted = true
+            let traceNeedle = trace.flatMap { $0.data(using: .utf8) }
             tunnel.openRpc(ticket: ticket, protocol: proto) { [weak self] result in
                 guard let strongSelf = self else { return }
                 Task { @MainActor [weak self = strongSelf] in
@@ -964,18 +1101,22 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
                     switch result {
                     case .success:
                         self.usingDirectRpc = true
-                        self.socket = nil
-                        self.opening = nil
+                        self.directRpcRequestId = requestId
+                        self.directRpcSeenLock.withLock {
+                            self.directRpcLastSeenNs = DispatchTime.now().uptimeNanoseconds
+                        }
                         self.emit(.opened, requestId)
-                        let trace = self.trace
                         self.tunnel.readRpcLoop(
                             isActive: { [weak self] in self?.isDirectRpcCurrent(gen) ?? false },
-                            onFrame: { [weak self] data, receivedAt in
-                                guard let self else { return }
-                                if let trace, let needle = trace.data(using: .utf8), data.range(of: needle) != nil {
+                            onFrame: { [weak self] data, receivedAt, ack in
+                                guard let self else { ack(); return }
+                                self.directRpcSeenLock.withLock {
+                                    self.directRpcLastSeenNs = receivedAt
+                                }
+                                if let traceNeedle, data.range(of: traceNeedle) != nil {
                                     print("<< \(String(decoding: data.prefix(300), as: UTF8.self))")
                                 }
-                                self.engine.resolveSocketMessage(requestId, data, socketReceived: receivedAt)
+                                self.engine.resolveSocketMessage(requestId, data, socketReceived: receivedAt, then: ack)
                             },
                             onClosed: { [weak self] reason in
                                 Task { @MainActor in
@@ -987,6 +1128,7 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
                         )
                     case .failure:
                         // Server doesn't serve direct QUIC RPC (or refused); fall back to WebSocket.
+                        self.directRpcStarted = false
                         self.openWebSocket(url, requestId: requestId)
                     }
                 }
@@ -1000,6 +1142,7 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         let task = session.webSocketTask(with: url)
         task.maximumMessageSize = 64 * 1024 * 1024
         socket = task
+        socketRequestId = requestId
         opening = task
         task.resume()
         // URLSessionWebSocketTask has no open callback; a ping answered means the
@@ -1010,6 +1153,8 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
                 self.opening = nil
                 if let error {
                     self.socket = nil
+                    self.socketRequestId = nil
+                    task.cancel(with: .goingAway, reason: nil)
                     self.emit(.closed(reason: "Connection failed: \(error.localizedDescription)"), requestId)
                     return
                 }
@@ -1024,6 +1169,7 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
             guard let self, self.socket === task, self.opening === task else { return }
             self.opening = nil
             self.socket = nil
+            self.socketRequestId = nil
             task.cancel(with: .goingAway, reason: nil)
             self.emit(.closed(reason: "The server did not answer."), requestId)
         }
@@ -1064,6 +1210,7 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
 
     private func dropSocket(_ task: URLSessionWebSocketTask, _ requestId: UInt32, reason: String) {
         socket = nil
+        socketRequestId = nil
         keepAlive?.invalidate()
         keepAlive = nil
         task.cancel(with: .goingAway, reason: nil)
@@ -1078,6 +1225,9 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         Self.read(task, requestId, engine, current, trace) { [weak self] reason in
             guard let self, self.socket === task else { return }
             self.socket = nil
+            self.socketRequestId = nil
+            self.keepAlive?.invalidate()
+            self.keepAlive = nil
             self.emit(.closed(reason: reason), requestId)
         }
     }
@@ -1150,8 +1300,12 @@ final class CoreEngine: @unchecked Sendable {
     private let store: SecureStore
     // Only touched on `prepQueue`.
     private var page = ThreadPageState()
+    private var sideChatState = SideChatPageState()
+    private var parts = PatchedParts()
     private var activeEnvironmentId = ""
     private var lastSnapshotSaveNs: UInt64 = 0
+    private var cachedTraceThreadId = ""
+    private var cachedTraceNeedle = Data()
     // Only touched on `queue`.
     private var threadSwitch: ThreadSwitchTrace?
     private var firstSwitchView = false
@@ -1160,8 +1314,8 @@ final class CoreEngine: @unchecked Sendable {
     private var viewScheduled = false
     private var scheduledGeneration: UInt64 = 0
     private var pendingImmediate = false
-    private var perform: (@MainActor @Sendable (Unchecked<Request>) -> Void)?
-    private var show: (@MainActor @Sendable (Unchecked<ViewUpdate>) -> Void)?
+    private var perform: (@MainActor @Sendable (UncheckedSendable<Request>) -> Void)?
+    private var show: (@MainActor @Sendable (UncheckedSendable<ViewUpdate>) -> Void)?
     private var relaunch: (@MainActor @Sendable () -> Void)?
     // Under `lock`: the changes the main actor has not shown yet.
     private let lock = NSLock()
@@ -1171,17 +1325,27 @@ final class CoreEngine: @unchecked Sendable {
         self.store = store
     }
 
+    #if DEBUG
+    /// With `DOMOVOI_GALLERY=<file>`, the recorded view the app shows in place of
+    /// the core's own (`tools/chat-gallery.sh`).
+    static let gallery: Data? = ProcessInfo.processInfo.environment["DOMOVOI_GALLERY"]
+        .flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }
+    #endif
+
     /// The core's first view (every part), read before any event.
     func first() -> ViewUpdate {
-        let bytes = queue.sync { ffi.view() }
+        var bytes = queue.sync { ffi.view() }
+        #if DEBUG
+        if let gallery = Self.gallery { bytes = gallery }
+        #endif
         return prepQueue.sync { decode(bytes: bytes, start: Perf.now(), built: Perf.now(), trace: nil, firstSwitchView: false, switchResumesStream: false, lastSocketReceived: nil) }
     }
 
     /// Who carries out the main actor's effects and shows the view. Set once,
     /// before the first event.
     func attach(
-        perform: @escaping @MainActor @Sendable (Unchecked<Request>) -> Void,
-        show: @escaping @MainActor @Sendable (Unchecked<ViewUpdate>) -> Void,
+        perform: @escaping @MainActor @Sendable (UncheckedSendable<Request>) -> Void,
+        show: @escaping @MainActor @Sendable (UncheckedSendable<ViewUpdate>) -> Void,
         relaunch: @escaping @MainActor @Sendable () -> Void
     ) {
         queue.sync {
@@ -1231,9 +1395,12 @@ final class CoreEngine: @unchecked Sendable {
     /// to Rust without Swift bincode-serializing the string into a `[UInt8]`.
     func resolveSocketMessage(_ id: UInt32, _ utf8: Data, socketReceived: UInt64? = nil, then: (@Sendable () -> Void)? = nil) {
         queue.async {
-            if let trace = self.threadSwitch, let socketReceived {
-                let needle = Data(trace.threadID.utf8)
-                if utf8.range(of: needle) != nil {
+            if let trace = self.threadSwitch, self.firstSwitchView, let socketReceived {
+                if self.cachedTraceThreadId != trace.threadID {
+                    self.cachedTraceThreadId = trace.threadID
+                    self.cachedTraceNeedle = Data(trace.threadID.utf8)
+                }
+                if utf8.range(of: self.cachedTraceNeedle) != nil {
                     self.lastSocketReceived = socketReceived
                     self.pendingImmediate = true
                 }
@@ -1248,7 +1415,7 @@ final class CoreEngine: @unchecked Sendable {
     private func process(_ effects: Data) {
         dispatchPrecondition(condition: .onQueue(queue))
         // swiftlint:disable:next force_try
-        let requests = try! Requests.bincodeDeserialize(data: effects).value
+        let requests = try! [Request].bincodeDeserialize(data: effects)
         for request in requests {
             if firstSwitchView, let trace = threadSwitch,
                case .socket(.send(let frame)) = request.effect,
@@ -1312,7 +1479,7 @@ final class CoreEngine: @unchecked Sendable {
                 // One at a time, so the main actor carries them out in the
                 // order the core asked, whatever was answered here meanwhile.
                 guard let perform else { continue }
-                let request = Unchecked(request)
+                let request = UncheckedSendable(request)
                 DispatchQueue.main.async { MainActor.assumeIsolated { perform(request) } }
             }
         }
@@ -1326,6 +1493,9 @@ final class CoreEngine: @unchecked Sendable {
         guard ffi.takeReset() else { return }
         prepQueue.async {
             self.page = ThreadPageState()
+            self.sideChatState = SideChatPageState()
+            self.parts = PatchedParts()
+            self.activeEnvironmentId = ""
         }
         threadSwitch = nil
         scheduleView()
@@ -1363,6 +1533,9 @@ final class CoreEngine: @unchecked Sendable {
         // Cleared before the view is read: a render asked for while it is
         // being built gets a read of its own.
         viewScheduled = false
+        #if DEBUG
+        if Self.gallery != nil { return }
+        #endif
         let start = Perf.now()
         let bytes = ffi.view()
         let built = Perf.now()
@@ -1372,7 +1545,7 @@ final class CoreEngine: @unchecked Sendable {
         let isFirstSwitch = firstSwitchView
         let resumes = switchResumesStream
         let received = lastSocketReceived
-        let bytesData = Unchecked(bytes)
+        let bytesData = UncheckedSendable(bytes)
         prepQueue.async {
             let (update, clearSwitch) = self.decodeWithStatus(
                 bytes: bytesData.value,
@@ -1399,7 +1572,11 @@ final class CoreEngine: @unchecked Sendable {
             }
             self.lock.lock()
             let posted = self.waiting != nil
-            self.waiting = self.waiting.map { $0.followed(by: update) } ?? update
+            if let existing = self.waiting {
+                existing.merge(with: update)
+            } else {
+                self.waiting = update
+            }
             self.lock.unlock()
             // A main thread that is behind shows the changes it missed at once.
             guard !posted, let show = self.show else { return }
@@ -1409,7 +1586,7 @@ final class CoreEngine: @unchecked Sendable {
                     let update = self.waiting
                     self.waiting = nil
                     self.lock.unlock()
-                    if let update { show(Unchecked(update)) }
+                    if let update { show(UncheckedSendable(update)) }
                 }
             }
         }
@@ -1450,16 +1627,55 @@ final class CoreEngine: @unchecked Sendable {
         // swiftlint:disable:next force_try
         let delta: ViewDelta = try! .bincodeDeserialize(data: bytes)
         let decoded = Perf.now()
-        if let sidebar = delta.sidebar, (!sidebar.projects.isEmpty || !sidebar.sections.isEmpty) {
+        let sidebar = delta.sidebar.flatMap { parts.apply($0) }
+        if let sidebar, (!sidebar.projects.isEmpty || !sidebar.sections.isEmpty) {
             SidebarTrace.shared.mark("sidebar decoded", "bytes \(bytes.count), decode \(Perf.ms(built, decoded)) ms, projects \(sidebar.projects.count), sections \(sidebar.sections.count)")
         }
         if let envId = delta.connection?.activeEnvironmentId, envId != activeEnvironmentId {
             activeEnvironmentId = envId
             page.clearCache()
+            sideChatState = SideChatPageState()
         }
         let wasLoading = page.page?.loading ?? false
-        let applied: (page: ThreadPageView?, lines: [PreparedTranscriptLine]?)? = delta.thread.map { self.page.apply($0) }
-        var update = ViewUpdate(delta, thread: applied.map(\.page), lines: applied?.lines)
+        var appliedPage: ThreadPageView?? = nil
+        var appliedLines: [PreparedTranscriptLine]? = nil
+        if let threadChange = delta.thread {
+            let (p, l) = self.page.apply(threadChange)
+            appliedPage = .some(p)
+            appliedLines = l
+        }
+        var appliedSideChat: SideChatView?? = nil
+        var appliedSideChatLines: [PreparedTranscriptLine]? = nil
+        var sideChatRowsChanged = false
+        if let sideChatChange = delta.sideChat {
+            let (sc, l, changed) = self.sideChatState.apply(sideChatChange)
+            appliedSideChat = .some(sc)
+            appliedSideChatLines = l
+            sideChatRowsChanged = changed
+        }
+        let update = ViewUpdate(delta, thread: appliedPage, lines: appliedLines, sideChat: appliedSideChat)
+        update.sideChatLines = appliedSideChatLines
+        update.sideChatRowsChanged = sideChatRowsChanged
+        update.sidebar = sidebar
+        update.composer = delta.composer.map { parts.apply($0) }
+        update.settings = delta.settings.flatMap { parts.apply($0) }
+        if let panelPatch = delta.panel, let panel = parts.apply(panelPatch) {
+            update.panel = panel
+            update.panelChromeChanged = panelPatch.chrome != nil
+            update.panelDiffChanged = panelPatch.diff != nil
+            update.panelTerminalChanged = panelPatch.terminal != nil
+            update.panelFilesTreeChanged = panelPatch.files?.tree != nil
+            update.panelFilePreviewChanged = panelPatch.files?.preview != nil
+            update.panelArtifactPreviewChanged = panelPatch.files?.artifactPreview != nil
+            update.panelGitChanged = panelPatch.git != nil
+            update.panelArtifactsChanged = panelPatch.artifacts != nil
+            if let pv = panelPatch.files?.preview?.preview,
+               !pv.loading, pv.error == nil, pv.imageUrl == nil {
+                let key = "\(panel.files.root)|\(pv.path)|\(pv.version)"
+                let built = CodeHighlight.attributedString(spans: pv.spans, fallback: pv.text)
+                update.precomputedPreview = (key, UncheckedSendable(built))
+            }
+        }
         var clearSwitch = false
         if let trace, let current = self.page.page, current.id == trace.threadID {
             if firstSwitchView || wasLoading && !current.loading {
@@ -1483,8 +1699,8 @@ final class CoreEngine: @unchecked Sendable {
         guard !connection.activeEnvironmentId.isEmpty,
               (!sidebar.projects.isEmpty || !sidebar.sections.isEmpty) else { return }
         lastSnapshotSaveNs = now
-        let conn = Unchecked(connection)
-        let side = Unchecked(sidebar)
+        let conn = UncheckedSendable(connection)
+        let side = UncheckedSendable(sidebar)
         cacheQueue.async {
             LaunchSnapshotStore.save(connection: conn.value, sidebar: side.value)
         }
@@ -1504,9 +1720,17 @@ final class LiveView {
     private(set) var sidebarSelectedThreadId: String?
     private(set) var sidebarSelectedProjectId: String?
     private(set) var sidebarWaitingRows: [ThreadRowView] = []
+    /// The projects without a folder of their own.
+    private(set) var sidebarScratchIds: Set<String> = []
     private(set) var sidebarRevision = 0
     private(set) var route: String
+    /// The open thread with its rows: a new value for every streamed token.
+    /// No view's body reads it (`tools/apple/check-thread-reads.sh`): `page` has the
+    /// rest, `lines` the rows.
     private(set) var thread: ThreadPageView?
+    /// The open thread without its rows (`items` is empty): assigned when the
+    /// core sends its header again, never for a token.
+    private(set) var page: ThreadPageView?
     /// The open thread's id, apart from the thread: views that only need
     /// which thread is open don't redraw on every streamed token.
     private(set) var threadId: String?
@@ -1521,9 +1745,27 @@ final class LiveView {
     private(set) var lines: [PreparedTranscriptLine]
     private(set) var composer: ComposerView
     private(set) var panel: PanelView
+    /// Narrow panel parts so hidden tabs and terminal output do not redraw
+    /// unrelated views (e.g. Changes, Files tree, or file preview).
+    private(set) var panelChrome: PanelChromeView
+    private(set) var panelDiff: DiffPanelView
+    private(set) var panelFilesTree: FilesTreeView
+    private(set) var panelFilePreview: FilePreviewView?
+    private(set) var panelArtifactPreview: FilePreviewView?
+    private(set) var panelGit: GitPanelView
+    private(set) var panelTerminal: TerminalPanelView
+    private(set) var panelArtifacts: ArtifactsPanelView
+    /// Off-main-thread precomputed `NSAttributedString` for `panelFilePreview`.
+    private(set) var previewAttributedCache: (key: String, attributed: NSAttributedString)?
     /// The side chat beside the open thread, apart from it: its streaming
-    /// never redraws the thread.
+    /// never redraws the thread. Views observe the narrow properties below
+    /// (`sideChatOpen`, `sideChatChrome`, `sideChatLines`, `sideChatRowsVersion`).
     private(set) var sideChat: SideChatView?
+    private(set) var sideChatOpen = false
+    private(set) var sideChatChrome: SideChatChrome?
+    private(set) var sideChatLines: [PreparedTranscriptLine] = []
+    private(set) var sideChatRowsVersion = 0
+    private(set) var taskInspector: TaskInspectorView?
     /// Replies can be asked about in a side chat, apart from the thread:
     /// rows read it without redrawing on every status change.
     private(set) var canAskSideChat = false
@@ -1531,9 +1773,13 @@ final class LiveView {
     private(set) var settings: SettingsView
     private(set) var issues: IssuesView
     private(set) var pullRequests: PullRequestsView
+    private(set) var limits: LimitsView
     private(set) var usage: UsageView
+    private(set) var bots: BotsView
     private(set) var agentSessions: AgentSessionsView
     private(set) var folderBrowser: FolderBrowserView
+    private(set) var cloneSheet: ProjectCloneSheetView
+    private(set) var clones: [ProjectCloneRowView]
     /// Mermaid diagrams the server draws (`DiagramPreview`).
     private(set) var diagrams: [DiagramView]
     /// The selected server's Terminals workspace.
@@ -1561,35 +1807,61 @@ final class LiveView {
         guard let connection = first.connection, let toast = first.toast, let sidebar = first.sidebar,
               let route = first.route, let thread = first.thread, let composer = first.composer,
               let panel = first.panel, let palette = first.palette, let settings = first.settings,
-              let issues = first.issues, let pullRequests = first.pullRequests, let usage = first.usage,
+              let issues = first.issues, let pullRequests = first.pullRequests, let limits = first.limits, let usage = first.usage,
               let agentSessions = first.agentSessions, let folderBrowser = first.folderBrowser,
-              let workspaceTerminals = first.workspaceTerminals
+              let cloneSheet = first.cloneSheet, let clones = first.clones,
+              let workspaceTerminals = first.workspaceTerminals,
+              let bots = first.bots
         else { preconditionFailure("the core's first view must carry every part") }
         self.connection = connection
         self.toast = toast
         self.sidebar = sidebar
         self.route = route
         self.thread = thread
+        page = thread.map(Self.withoutRows)
         threadId = thread?.id
         lines = first.lines ?? []
         self.composer = composer
         retryBlocked = !composer.blockedReason.isEmpty
         self.panel = panel
+        panelChrome = PanelChromeView(open: panel.open, tab: panel.tab, gitTab: panel.gitTab, pullRequestTab: panel.pullRequestTab, tasksTab: panel.tasksTab, filesMode: panel.filesMode)
+        panelDiff = panel.diff
+        panelFilesTree = FilesTreeView(root: panel.files.root, entries: panel.files.entries, loading: panel.files.loading, refreshing: panel.files.refreshing, query: panel.files.query, results: panel.files.results, modifiedPaths: panel.files.modifiedPaths, showIgnored: panel.files.showIgnored)
+        panelFilePreview = panel.files.preview
+        panelArtifactPreview = panel.files.artifactPreview
+        panelGit = panel.git
+        panelTerminal = panel.terminal
+        panelArtifacts = panel.artifacts
+        previewAttributedCache = first.precomputedPreview.map { ($0.key, $0.attributed.value) }
         sideChat = first.sideChat ?? nil
+        sideChatLines = first.sideChatLines ?? []
+        sideChatRowsVersion = first.sideChatRowsChanged ? 1 : 0
+        taskInspector = first.taskInspector ?? nil
         self.palette = palette
         self.settings = settings
         self.issues = issues
         self.pullRequests = pullRequests
+        self.limits = limits
         self.usage = usage
+        self.bots = bots
         self.agentSessions = agentSessions
         self.folderBrowser = folderBrowser
+        self.cloneSheet = cloneSheet
+        self.clones = clones
         diagrams = first.diagrams ?? []
         self.workspaceTerminals = workspaceTerminals
         narrowSidebar(sidebar)
         narrowThread(thread)
+        narrowSideChat(sideChat)
         narrowComposer(composer)
         panelOpen = panel.open
         attentionCount = Int(sidebar.threadsNeedingAttention)
+    }
+
+    private static func withoutRows(_ thread: ThreadPageView) -> ThreadPageView {
+        var page = thread
+        page.items = []
+        return page
     }
 
     private func narrowThread(_ thread: ThreadPageView?) {
@@ -1612,12 +1884,21 @@ final class LiveView {
         if sidebarSelectedProjectId != sidebar.selectedProjectId {
             sidebarSelectedProjectId = sidebar.selectedProjectId
         }
+        let scratch = Set(sidebar.projects.lazy.filter(\.isScratch).map(\.id))
+        if sidebarScratchIds != scratch { sidebarScratchIds = scratch }
         let waiting = sidebar.grouping == "status"
             ? []
-            : sidebar.projects.flatMap(\.threads).filter { $0.status == "approval" }
+            : (sidebar.sections.first { $0.kind == "needs-you" }?.rows ?? [])
         if sidebarWaitingRows != waiting {
             sidebarWaitingRows = waiting
         }
+    }
+
+    private func narrowSideChat(_ sideChat: SideChatView?) {
+        let open = sideChat != nil
+        if sideChatOpen != open { sideChatOpen = open }
+        let chrome = sideChat.map(SideChatChrome.init)
+        if sideChatChrome != chrome { sideChatChrome = chrome }
     }
 
     private func narrowComposer(_ composer: ComposerView) {
@@ -1650,7 +1931,9 @@ final class LiveView {
             thread = v
             if threadId != v?.id { threadId = v?.id }
             if update.rowsChanged { rowsVersion &+= 1 }
-            narrowThread(v)
+            // A token leaves the header alone, and all that is made from it.
+            if update.headerChanged { page = v.map(Self.withoutRows) }
+            if update.headerChanged || header?.hasItems != v.map({ !$0.items.isEmpty }) { narrowThread(v) }
         }
         if let v = update.lines { lines = v }
         if let v = update.composer {
@@ -1661,16 +1944,47 @@ final class LiveView {
         }
         if let v = update.panel {
             panel = v
-            if panelOpen != v.open { panelOpen = v.open }
+            if update.panelChromeChanged {
+                panelChrome = PanelChromeView(open: v.open, tab: v.tab, gitTab: v.gitTab, pullRequestTab: v.pullRequestTab, tasksTab: v.tasksTab, filesMode: v.filesMode)
+                if panelOpen != v.open { panelOpen = v.open }
+            }
+            if update.panelDiffChanged { panelDiff = v.diff }
+            if update.panelTerminalChanged { panelTerminal = v.terminal }
+            if update.panelFilesTreeChanged {
+                panelFilesTree = FilesTreeView(root: v.files.root, entries: v.files.entries, loading: v.files.loading, refreshing: v.files.refreshing, query: v.files.query, results: v.files.results, modifiedPaths: v.files.modifiedPaths, showIgnored: v.files.showIgnored)
+            }
+            if update.panelFilePreviewChanged {
+                panelFilePreview = v.files.preview
+                if let pre = update.precomputedPreview {
+                    previewAttributedCache = (pre.key, pre.attributed.value)
+                } else if v.files.preview == nil {
+                    previewAttributedCache = nil
+                }
+            }
+            if update.panelArtifactPreviewChanged { panelArtifactPreview = v.files.artifactPreview }
+            if update.panelGitChanged { panelGit = v.git }
+            if update.panelArtifactsChanged { panelArtifacts = v.artifacts }
         }
-        if let v = update.sideChat { sideChat = v }
+        if let v = update.sideChat {
+            sideChat = v
+            narrowSideChat(v)
+        }
+        if update.sideChatRowsChanged {
+            if let v = update.sideChatLines { sideChatLines = v }
+            sideChatRowsVersion &+= 1
+        }
+        if let v = update.taskInspector { taskInspector = v }
         if let v = update.palette { palette = v }
         if let v = update.settings { settings = v }
         if let v = update.issues { issues = v }
         if let v = update.pullRequests { pullRequests = v }
+        if let v = update.limits { limits = v }
         if let v = update.usage { usage = v }
+        if let v = update.bots { bots = v }
         if let v = update.agentSessions { agentSessions = v }
         if let v = update.folderBrowser { folderBrowser = v }
+        if let v = update.cloneSheet { cloneSheet = v }
+        if let v = update.clones { clones = v }
         if let v = update.diagrams { diagrams = v }
         if let v = update.workspaceTerminals { workspaceTerminals = v }
     }
@@ -1683,9 +1997,16 @@ struct ThreadHeader: Equatable {
     let tools: ThreadToolsView?
     let id: String
     let title: String
+    let projectId: String
     let projectTitle: String
     let branch: String?
+    let worktreeLabel: String?
+    let detectedWorkspace: DetectedWorkspaceView?
     let modelLabel: String
+    /// Whose chat it is, when a bot's.
+    let bot: ThreadBotView?
+    /// The bot that handed this work over.
+    let fromBot: BotOriginView?
     let cwd: String
     let worktreePath: String?
     /// The context window and the provider's limits, for the header meter.
@@ -1703,6 +2024,7 @@ struct ThreadHeader: Equatable {
     let findTotal: UInt32?
     let plan: PlanProgressView?
     let tasks: TaskProgressView?
+    let showsWork: Bool
     /// Subagents and side threads waiting on the user.
     let waitingChildren: [ThreadLinkView]
     let bubbledRequests: [BubbledRequestView]
@@ -1720,9 +2042,14 @@ struct ThreadHeader: Equatable {
         tools = thread.tools
         id = thread.id
         title = thread.title
+        projectId = thread.projectId
         projectTitle = thread.projectTitle
         branch = thread.branch
+        worktreeLabel = thread.worktreeLabel
+        detectedWorkspace = thread.detectedWorkspace
         modelLabel = thread.modelLabel
+        bot = thread.bot
+        fromBot = thread.fromBot
         cwd = thread.cwd
         worktreePath = thread.worktreePath
         usage = thread.usage
@@ -1738,6 +2065,7 @@ struct ThreadHeader: Equatable {
         findTotal = thread.find?.total
         plan = thread.plan
         tasks = thread.tasks
+        showsWork = thread.showsWork
         waitingChildren = thread.waitingChildren
         bubbledRequests = thread.bubbledRequests
         artifactCount = thread.artifactCount
@@ -1746,9 +2074,10 @@ struct ThreadHeader: Equatable {
         sideChats = thread.sideChats
     }
 
-    /// "Project · branch · model".
+    /// "Project · worktree/branch · model"; for a bot what it does and when it runs next.
     var subtitle: String {
-        [projectTitle, branch ?? "", modelLabel].filter { !$0.isEmpty }.joined(separator: " · ")
+        if let bot { return bot.headerText }
+        return [projectTitle, worktreeLabel ?? branch ?? "", modelLabel].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 
@@ -1756,11 +2085,21 @@ struct ThreadHeader: Equatable {
 /// so streaming tokens into existing rows never force strips, banners, or PR
 /// controls to redraw.
 struct ThreadChrome: Equatable {
+    /// Nothing was said yet, or a new bot is about to say hello.
+    var showsHint: Bool {
+        bot?.welcome != nil || (itemsEmpty && pendingSends.isEmpty && queued.isEmpty && !working && backgroundTasks.isEmpty)
+    }
+
+
     let id: String
     let title: String
+    let projectId: String
     let projectTitle: String
     let branch: String?
+    let worktreeLabel: String?
+    let detectedWorkspace: DetectedWorkspaceView?
     let modelLabel: String
+    let bot: ThreadBotView?
     let interactionMode: String
     let status: String
     let working: Bool
@@ -1781,6 +2120,8 @@ struct ThreadChrome: Equatable {
     let backgroundTasks: [BackgroundTaskView]
     let limitResets: String
     let limitPlan: String
+    let subscriptionChoice: SubscriptionChoiceView?
+    let untrustedFolder: UntrustedFolderView?
     let links: [WorkLinkView]
     let scheduledTasks: [ThreadScheduledTaskView]
     let canCreatePullRequest: Bool
@@ -1790,9 +2131,13 @@ struct ThreadChrome: Equatable {
     init(_ thread: ThreadPageView) {
         id = thread.id
         title = thread.title
+        projectId = thread.projectId
         projectTitle = thread.projectTitle
         branch = thread.branch
+        worktreeLabel = thread.worktreeLabel
+        detectedWorkspace = thread.detectedWorkspace
         modelLabel = thread.modelLabel
+        bot = thread.bot
         interactionMode = thread.interactionMode
         status = thread.status
         working = thread.working
@@ -1812,11 +2157,228 @@ struct ThreadChrome: Equatable {
         backgroundTasks = thread.backgroundTasks
         limitResets = thread.limitResets
         limitPlan = thread.limitPlan
+        subscriptionChoice = thread.subscriptionChoice
+        untrustedFolder = thread.untrustedFolder
         links = thread.links
         scheduledTasks = thread.scheduledTasks
         canCreatePullRequest = thread.canCreatePullRequest
         pullRequestSheet = thread.pullRequestSheet
         pullRequestStatus = thread.pullRequestStatus
+    }
+}
+
+/// The side chat without its rows: what the panel, header and composer read,
+/// unchanged when a streamed token only grows an existing reply.
+struct SideChatChrome: Equatable {
+    let threadId: String?
+    let parentThreadId: String
+    let parentTitle: String
+    let title: String
+    let status: String
+    let working: Bool
+    let loading: Bool
+    let hasEarlier: Bool
+    let loadingEarlier: Bool
+    let workingSinceMs: Int64
+    let workingActivity: WorkingActivityView?
+    let itemsEmpty: Bool
+    let pendingRequests: [RequestView]
+    let pendingSends: [PendingSendView]
+    let quote: SideChatQuoteView?
+    let draft: String
+    let draftRevision: UInt32
+    let focusRevision: UInt32
+    let canSend: Bool
+    let canStop: Bool
+    let canAddToChat: Bool
+    let canDelete: Bool
+    let interactionMode: String
+    let interactionModes: [ChoiceView]
+    let modelLabel: String
+    let others: [ThreadLinkView]
+
+    var key: String { threadId ?? "new:\(parentThreadId)" }
+
+    init(_ chat: SideChatView) {
+        threadId = chat.threadId
+        parentThreadId = chat.parentThreadId
+        parentTitle = chat.parentTitle
+        title = chat.title
+        status = chat.status
+        working = chat.working
+        loading = chat.loading
+        hasEarlier = chat.hasEarlier
+        loadingEarlier = chat.loadingEarlier
+        workingSinceMs = chat.workingSinceMs
+        workingActivity = chat.workingActivity
+        itemsEmpty = chat.items.isEmpty
+        pendingRequests = chat.pendingRequests
+        pendingSends = chat.pendingSends
+        quote = chat.quote
+        draft = chat.draft
+        draftRevision = chat.draftRevision
+        focusRevision = chat.focusRevision
+        canSend = chat.canSend
+        canStop = chat.canStop
+        canAddToChat = chat.canAddToChat
+        canDelete = chat.canDelete
+        interactionMode = chat.interactionMode
+        interactionModes = chat.interactionModes
+        modelLabel = chat.modelLabel
+        others = chat.others
+    }
+}
+
+/// The side chat as the core's deltas have built it: header, rows, and
+/// prepared render lines updated incrementally off the main thread on
+/// `CoreEngine.prepQueue`. Split into small helpers so Debug (`-Onone`) builds
+/// keep stack frames well within the 512 KB iOS GCD worker stack limit.
+struct SideChatPageState {
+    private(set) var page: SideChatView?
+    private var index: [String: Int] = [:]
+    private var preparedItems: [PreparedItem] = []
+    private var lines: [PreparedTranscriptLine] = []
+    private var itemToLine: [String: Int] = [:]
+    private var nextVersion: UInt64 = 1
+
+    private mutating func allocateVersion() -> UInt64 {
+        let v = nextVersion
+        nextVersion &+= 1
+        return v
+    }
+
+    mutating func apply(_ change: SideChatChange) -> (page: SideChatView?, lines: [PreparedTranscriptLine]?, rowsChanged: Bool) {
+        switch change {
+        case .closed:
+            return applyClosed()
+        case .page(let patch):
+            return applyPatch(patch)
+        }
+    }
+
+    private mutating func applyClosed() -> (page: SideChatView?, lines: [PreparedTranscriptLine]?, rowsChanged: Bool) {
+        let wasOpen = page != nil
+        page = nil
+        index = [:]
+        preparedItems = []
+        lines = []
+        itemToLine = [:]
+        return (nil, wasOpen ? [] : nil, wasOpen)
+    }
+
+    private mutating func applyPatch(_ patch: SideChatPatch) -> (page: SideChatView?, lines: [PreparedTranscriptLine]?, rowsChanged: Bool) {
+        guard var next = patch.header ?? page else {
+            return (page, nil, false)
+        }
+        let sameChat = page.map { $0.parentThreadId == next.parentThreadId && $0.threadId == next.threadId } == true
+        var items = sameChat ? (page?.items ?? []) : []
+        var prepared = sameChat ? preparedItems : []
+        var rowsModified = false
+
+        if let order = patch.order {
+            rowsModified = applyOrder(order: order, rows: patch.rows, sameChat: sameChat, items: &items, prepared: &prepared)
+        } else if !patch.rows.isEmpty {
+            rowsModified = true
+            applyRows(rows: patch.rows, items: &items, prepared: &prepared)
+        }
+        next.items = items
+        page = next
+        preparedItems = prepared
+        return (page, rowsModified ? lines : nil, rowsModified)
+    }
+
+    private mutating func applyOrder(
+        order: [String],
+        rows: [ItemView],
+        sameChat: Bool,
+        items: inout [ItemView],
+        prepared: inout [PreparedItem]
+    ) -> Bool {
+        let cachedById: [String: PreparedItem] = sameChat
+            ? Dictionary(prepared.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            : [:]
+        var rawById = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var patchById: [String: ItemView] = [:]
+        patchById.reserveCapacity(rows.count)
+        for row in rows {
+            rawById[row.id] = row
+            patchById[row.id] = row
+        }
+        var seen = Set<String>()
+        seen.reserveCapacity(order.count)
+        var nextItems: [ItemView] = []
+        nextItems.reserveCapacity(order.count)
+        var nextPrepared: [PreparedItem] = []
+        nextPrepared.reserveCapacity(order.count)
+        for id in order {
+            guard seen.insert(id).inserted, let row = rawById[id] else { continue }
+            nextItems.append(row)
+            if let existing = cachedById[id], patchById[id] == nil || existing.item == row {
+                nextPrepared.append(existing)
+            } else {
+                nextPrepared.append(PreparedItem(item: row, renderVersion: allocateVersion(), previous: cachedById[id]))
+            }
+        }
+        items = nextItems
+        prepared = nextPrepared
+        index = Dictionary(items.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
+        lines = builtLines
+        itemToLine = map
+        return true
+    }
+
+    private mutating func applyRows(
+        rows: [ItemView],
+        items: inout [ItemView],
+        prepared: inout [PreparedItem]
+    ) {
+        var rebuildNeeded = false
+        for row in rows {
+            guard let i = index[row.id] else { continue }
+            if updateItem(at: i, with: row, items: &items, prepared: &prepared) {
+                rebuildNeeded = true
+            }
+        }
+        if rebuildNeeded {
+            let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
+            lines = builtLines
+            itemToLine = map
+        }
+    }
+
+    private mutating func updateItem(
+        at i: Int,
+        with row: ItemView,
+        items: inout [ItemView],
+        prepared: inout [PreparedItem]
+    ) -> Bool {
+        let old = items[i]
+        let oldPrepared = prepared[i]
+        items[i] = row
+        let updated = PreparedItem(item: row, renderVersion: allocateVersion(), previous: oldPrepared)
+        prepared[i] = updated
+        if row.changesLines(from: old) {
+            return true
+        }
+        guard let lineIdx = itemToLine[row.id], lines.indices.contains(lineIdx) else {
+            return true
+        }
+        switch lines[lineIdx] {
+        case .item:
+            lines[lineIdx] = .item(updated)
+            return false
+        case .group(let g):
+            var members = g.items
+            guard let mi = members.firstIndex(where: { $0.id == row.id }) else {
+                return true
+            }
+            members[mi] = updated
+            lines[lineIdx] = .group(PreparedStepGroup(id: g.id, summary: g.summary, items: members, renderVersion: allocateVersion()))
+            return false
+        case .fold, .turnEnd, .mark, .asked:
+            return true
+        }
     }
 }
 
@@ -1846,16 +2408,10 @@ struct ComposerMenu: Equatable {
     }
 }
 
-/// A value handed between the main actor and the render queue, which use
-/// it one at a time.
-struct Unchecked<T>: @unchecked Sendable {
-    let value: T
-    init(_ value: T) { self.value = value }
-}
-
 /// The parts of the view model that changed since the last frame; `nil`
-/// keeps a part as it is.
-struct ViewUpdate {
+/// keeps a part as it is. Stored as a reference type so `deliverView()` and
+/// `decodeWithStatus(...)` don't copy ~7.7 KB on the `domovoi.prep` stack.
+final class ViewUpdate {
     var connection: ConnectionView?
     var toast: ToastView??
     var sidebar: SidebarView?
@@ -1863,77 +2419,119 @@ struct ViewUpdate {
     var thread: ThreadPageView??
     var composer: ComposerView?
     var panel: PanelView?
+    var panelChromeChanged = false
+    var panelDiffChanged = false
+    var panelTerminalChanged = false
+    var panelFilesTreeChanged = false
+    var panelFilePreviewChanged = false
+    var panelArtifactPreviewChanged = false
+    var panelGitChanged = false
+    var panelArtifactsChanged = false
+    var precomputedPreview: (key: String, attributed: UncheckedSendable<NSAttributedString>)?
     var sideChat: SideChatView??
+    var taskInspector: TaskInspectorView??
     var palette: PaletteView??
     var settings: SettingsView?
     var issues: IssuesView?
     var pullRequests: PullRequestsView?
+    var limits: LimitsView?
     var usage: UsageView?
+    var bots: BotsView?
     var agentSessions: AgentSessionsView?
     var folderBrowser: FolderBrowserView?
+    var cloneSheet: ProjectCloneSheetView?
+    var clones: [ProjectCloneRowView]?
     var diagrams: [DiagramView]?
     var workspaceTerminals: WorkspaceTerminalsView?
     /// The thread's rows changed (not only its header).
     var rowsChanged = false
+    /// The thread's header came again, or the thread closed.
+    var headerChanged = false
+    /// The side chat's rows changed (not only its draft, focus or status).
+    var sideChatRowsChanged = false
     var threadSwitch: ThreadSwitchTrace? = nil
     /// The transcript's lines, when the rows changed: built with the page,
     /// off the main thread.
     var lines: [PreparedTranscriptLine]?
+    /// The side chat's lines, when its rows changed: built off the main thread.
+    var sideChatLines: [PreparedTranscriptLine]?
 
-    /// This update with a later one on top: each part is the later one's
-    /// where it changed again.
-    func followed(by later: ViewUpdate) -> ViewUpdate {
-        var out = self
-        if let v = later.connection { out.connection = v }
-        if let v = later.toast { out.toast = v }
-        if let v = later.sidebar { out.sidebar = v }
-        if let v = later.route { out.route = v }
+    /// Merges a later update on top of this one in place: each part becomes
+    /// the later one's where it changed again. Safe under `CoreEngine.lock`,
+    /// which guarantees `waiting` is uniquely owned while pending.
+    func merge(with later: ViewUpdate) {
+        if let v = later.connection { connection = v }
+        if let v = later.toast { toast = v }
+        if let v = later.sidebar { sidebar = v }
+        if let v = later.route { route = v }
         if let v = later.thread {
-            out.thread = v
-            if v?.id != out.threadSwitch?.threadID { out.threadSwitch = nil }
+            thread = v
+            if v?.id != threadSwitch?.threadID { threadSwitch = nil }
         }
-        if let trace = later.threadSwitch { out.threadSwitch = trace }
-        if let v = later.composer { out.composer = v }
-        if let v = later.panel { out.panel = v }
-        if let v = later.sideChat { out.sideChat = v }
-        if let v = later.palette { out.palette = v }
-        if let v = later.settings { out.settings = v }
-        if let v = later.issues { out.issues = v }
-        if let v = later.pullRequests { out.pullRequests = v }
-        if let v = later.usage { out.usage = v }
-        if let v = later.agentSessions { out.agentSessions = v }
-        if let v = later.folderBrowser { out.folderBrowser = v }
-        if let v = later.diagrams { out.diagrams = v }
-        if let v = later.workspaceTerminals { out.workspaceTerminals = v }
-        if let v = later.lines { out.lines = v }
-        out.rowsChanged = rowsChanged || later.rowsChanged
-        return out
+        if let trace = later.threadSwitch { threadSwitch = trace }
+        if let v = later.composer { composer = v }
+        if let v = later.panel { panel = v }
+        panelChromeChanged = panelChromeChanged || later.panelChromeChanged
+        panelDiffChanged = panelDiffChanged || later.panelDiffChanged
+        panelTerminalChanged = panelTerminalChanged || later.panelTerminalChanged
+        panelFilesTreeChanged = panelFilesTreeChanged || later.panelFilesTreeChanged
+        panelFilePreviewChanged = panelFilePreviewChanged || later.panelFilePreviewChanged
+        panelArtifactPreviewChanged = panelArtifactPreviewChanged || later.panelArtifactPreviewChanged
+        panelGitChanged = panelGitChanged || later.panelGitChanged
+        panelArtifactsChanged = panelArtifactsChanged || later.panelArtifactsChanged
+        if let pre = later.precomputedPreview { precomputedPreview = pre }
+        if let v = later.sideChat { sideChat = v }
+        if let v = later.taskInspector { taskInspector = v }
+        if let v = later.palette { palette = v }
+        if let v = later.settings { settings = v }
+        if let v = later.issues { issues = v }
+        if let v = later.pullRequests { pullRequests = v }
+        if let v = later.limits { limits = v }
+        if let v = later.usage { usage = v }
+        if let v = later.bots { bots = v }
+        if let v = later.agentSessions { agentSessions = v }
+        if let v = later.folderBrowser { folderBrowser = v }
+        if let v = later.cloneSheet { cloneSheet = v }
+        if let v = later.clones { clones = v }
+        if let v = later.diagrams { diagrams = v }
+        if let v = later.workspaceTerminals { workspaceTerminals = v }
+        if let v = later.lines { lines = v }
+        if let v = later.sideChatLines { sideChatLines = v }
+        rowsChanged = rowsChanged || later.rowsChanged
+        headerChanged = headerChanged || later.headerChanged
+        sideChatRowsChanged = sideChatRowsChanged || later.sideChatRowsChanged
     }
 
     /// The core's delta, with the thread page it brings the transcript to
-    /// (`nil`: the page did not change).
-    init(_ delta: ViewDelta, thread: ThreadPageView??, lines: [PreparedTranscriptLine]?) {
+    /// (`nil`: the page did not change). The parts sent as patches are not in
+    /// it: `PatchedParts` gives them.
+    init(_ delta: ViewDelta, thread: ThreadPageView??, lines: [PreparedTranscriptLine]?, sideChat: SideChatView??) {
         connection = delta.connection
         toast = delta.toast.map(\.toast)
-        sidebar = delta.sidebar
         route = delta.route
         self.thread = thread
         switch delta.thread {
-        case .closed: rowsChanged = true
-        case .page(let patch): rowsChanged = patch.order != nil || !patch.rows.isEmpty
-        case nil: rowsChanged = false
+        case .closed:
+            rowsChanged = true
+            headerChanged = true
+        case .page(let patch):
+            rowsChanged = patch.order != nil || !patch.rows.isEmpty
+            headerChanged = patch.header != nil
+        case nil: break
         }
         self.lines = lines
-        composer = delta.composer
-        panel = delta.panel
-        sideChat = delta.sideChat.map(\.sideChat)
+        self.sideChat = sideChat
+        taskInspector = delta.taskInspector.map(\.taskInspector)
         palette = delta.palette.map(\.palette)
-        settings = delta.settings
         issues = delta.issues
         pullRequests = delta.pullRequests
+        limits = delta.limits
         usage = delta.usage
+        bots = delta.bots
         agentSessions = delta.agentSessions
         folderBrowser = delta.folderBrowser
+        cloneSheet = delta.cloneSheet
+        clones = delta.clones
         diagrams = delta.diagrams
         workspaceTerminals = delta.workspaceTerminals
     }
@@ -1993,207 +2591,273 @@ struct ThreadPageState {
 
     /// Applies a change and returns the resulting page and updated transcript lines
     /// (`lines` is non-nil only when the rows actually changed).
+    /// Split into small helpers so Debug (`-Onone`) builds keep stack frames
+    /// comfortably within the 512 KB iOS GCD worker stack limit.
     mutating func apply(_ change: ThreadChange) -> (page: ThreadPageView?, lines: [PreparedTranscriptLine]?) {
         switch change {
         case .closed:
-            parkCurrentIfLoaded()
-            page = nil
-            index = [:]
-            preparedItems = []
-            lines = []
-            itemToLine = [:]
-            return (nil, [])
+            return applyClosed()
         case .page(let patch):
-            // The core sends a new page with its header; without one there is
-            // nothing to patch, and the page stays as it is.
-            guard var next = patch.header ?? page else {
-                print("domovoi: a thread patch came without a page to patch; kept the page")
-                return (page, nil)
-            }
-            let sameThread = page?.id == next.id
-            if !sameThread {
-                parkCurrentIfLoaded()
-            }
-            var items = sameThread ? (page?.items ?? []) : []
-            var prepared = sameThread ? preparedItems : []
-            var rowsModified = false
+            return applyPatch(patch)
+        }
+    }
 
-            if let order = patch.order {
-                rowsModified = true
-                // O(k) fast path for pure tail appends (streaming messages / new steps).
-                let oldCount = items.count
-                if sameThread && oldCount > 0 && order.count >= oldCount && patch.rows.count <= (order.count - oldCount) + 4 {
-                    var isTailAppend = true
-                    for i in 0..<oldCount {
-                        if order[i] != items[i].id {
-                            isTailAppend = false
-                            break
-                        }
-                    }
-                    if isTailAppend {
-                        var patchById: [String: ItemView] = [:]
-                        patchById.reserveCapacity(patch.rows.count)
-                        for row in patch.rows { patchById[row.id] = row }
-                        var updatedExisting = false
-                        for row in patch.rows {
-                            if let i = index[row.id] {
-                                let oldGroup = items[i].group
-                                let oldSummary = items[i].groupSummary
-                                let oldPrepared = prepared[i]
-                                items[i] = row
-                                prepared[i] = PreparedItem(item: row, renderVersion: allocateVersion(), previous: oldPrepared)
-                                if oldGroup != row.group || oldSummary != row.groupSummary {
-                                    updatedExisting = true
-                                } else if let lineIdx = itemToLine[row.id], lines.indices.contains(lineIdx) {
-                                    switch lines[lineIdx] {
-                                    case .item:
-                                        lines[lineIdx] = .item(prepared[i])
-                                    case .group(let g):
-                                        var members = g.items
-                                        if let mi = members.firstIndex(where: { $0.id == row.id }) {
-                                            members[mi] = prepared[i]
-                                            lines[lineIdx] = .group(PreparedStepGroup(id: g.id, summary: g.summary, items: members, renderVersion: allocateVersion()))
-                                        } else {
-                                            updatedExisting = true
-                                        }
-                                    }
-                                } else {
-                                    updatedExisting = true
-                                }
-                            }
-                        }
-                        var appendedAny = false
-                        var needGroupRebuild = updatedExisting
-                        for pos in oldCount..<order.count {
-                            let id = order[pos]
-                            guard index[id] == nil, let row = patchById[id] else { continue }
-                            let p = PreparedItem(item: row, renderVersion: allocateVersion(), previous: nil)
-                            index[id] = items.count
-                            items.append(row)
-                            prepared.append(p)
-                            appendedAny = true
-                            if !row.group.isEmpty {
-                                let group = row.group
-                                if case .group(let lastGroup)? = lines.last, lastGroup.id == group {
-                                    var members = lastGroup.items
-                                    members.append(p)
-                                    let nextSummary = row.groupSummary.isEmpty ? lastGroup.summary : row.groupSummary
-                                    lines[lines.count - 1] = .group(PreparedStepGroup(
-                                        id: lastGroup.id,
-                                        summary: nextSummary,
-                                        items: members,
-                                        renderVersion: allocateVersion()
-                                    ))
-                                    itemToLine[id] = lines.count - 1
-                                } else {
-                                    needGroupRebuild = true
-                                }
-                            } else {
-                                itemToLine[id] = lines.count
-                                lines.append(.item(p))
-                            }
-                        }
-                        if needGroupRebuild {
-                            let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
-                            lines = builtLines
-                            itemToLine = map
-                        } else if !appendedAny && !updatedExisting {
-                            rowsModified = false
-                        }
-                        next.items = items
-                        page = next
-                        preparedItems = prepared
-                        return (page, rowsModified ? lines : nil)
-                    }
-                }
-                let cachedById: [String: PreparedItem]
-                if sameThread {
-                    cachedById = Dictionary(prepared.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                } else {
-                    cachedById = recentCache.removeValue(forKey: next.id)?.preparedById ?? [:]
-                    recentOrder.removeAll { $0 == next.id }
-                }
-                var rawById = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                var patchById: [String: ItemView] = [:]
-                patchById.reserveCapacity(patch.rows.count)
-                for row in patch.rows {
-                    rawById[row.id] = row
-                    patchById[row.id] = row
-                }
-                // Each id once, as the core keeps them: the transcript's lazy
-                // stack draws rows with the same id on top of each other.
-                var seen = Set<String>()
-                seen.reserveCapacity(order.count)
-                var nextItems: [ItemView] = []
-                nextItems.reserveCapacity(order.count)
-                var nextPrepared: [PreparedItem] = []
-                nextPrepared.reserveCapacity(order.count)
+    private mutating func applyClosed() -> (page: ThreadPageView?, lines: [PreparedTranscriptLine]?) {
+        parkCurrentIfLoaded()
+        page = nil
+        index = [:]
+        preparedItems = []
+        lines = []
+        itemToLine = [:]
+        return (nil, [])
+    }
 
-                for id in order {
-                    guard seen.insert(id).inserted, let row = rawById[id] else { continue }
-                    nextItems.append(row)
-                    if let existing = cachedById[id], patchById[id] == nil || existing.item == row {
-                        nextPrepared.append(existing)
-                    } else {
-                        nextPrepared.append(PreparedItem(item: row, renderVersion: allocateVersion(), previous: cachedById[id]))
-                    }
-                }
-                items = nextItems
-                prepared = nextPrepared
-                index = Dictionary(items.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
-                let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
-                lines = builtLines
-                itemToLine = map
-            } else if !patch.rows.isEmpty {
-                rowsModified = true
-                var groupRebuildNeeded = false
-                for row in patch.rows {
-                    guard let i = index[row.id] else { continue }
-                    let oldGroup = items[i].group
-                    let oldSummary = items[i].groupSummary
-                    let oldPrepared = prepared[i]
-                    items[i] = row
-                    let updatedPrepared = PreparedItem(item: row, renderVersion: allocateVersion(), previous: oldPrepared)
-                    prepared[i] = updatedPrepared
-                    if oldGroup != row.group || oldSummary != row.groupSummary {
-                        groupRebuildNeeded = true
-                    } else if let lineIdx = itemToLine[row.id], lines.indices.contains(lineIdx) {
-                        switch lines[lineIdx] {
-                        case .item:
-                            lines[lineIdx] = .item(updatedPrepared)
-                        case .group(let existingGroup):
-                            var members = existingGroup.items
-                            if let memberIdx = members.firstIndex(where: { $0.id == row.id }) {
-                                members[memberIdx] = updatedPrepared
-                                lines[lineIdx] = .group(PreparedStepGroup(
-                                    id: existingGroup.id,
-                                    summary: existingGroup.summary,
-                                    items: members,
-                                    renderVersion: allocateVersion()
-                                ))
-                            } else {
-                                groupRebuildNeeded = true
-                            }
-                        }
-                    } else {
-                        groupRebuildNeeded = true
-                    }
-                }
-                if groupRebuildNeeded {
-                    let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
-                    lines = builtLines
-                    itemToLine = map
+    private mutating func applyPatch(_ patch: ThreadPatch) -> (page: ThreadPageView?, lines: [PreparedTranscriptLine]?) {
+        // The core sends a new page with its header; without one there is
+        // nothing to patch, and the page stays as it is.
+        guard var next = patch.header ?? page else {
+            print("domovoi: a thread patch came without a page to patch; kept the page")
+            return (page, nil)
+        }
+        let sameThread = page?.id == next.id
+        if !sameThread {
+            parkCurrentIfLoaded()
+        }
+        var items = sameThread ? (page?.items ?? []) : []
+        var prepared = sameThread ? preparedItems : []
+        var rowsModified = false
+
+        if let order = patch.order {
+            rowsModified = applyOrderChange(
+                order: order,
+                rows: patch.rows,
+                nextId: next.id,
+                sameThread: sameThread,
+                items: &items,
+                prepared: &prepared
+            )
+        } else if !patch.rows.isEmpty {
+            rowsModified = true
+            applyRowUpdates(rows: patch.rows, items: &items, prepared: &prepared)
+        }
+        next.items = items
+        page = next
+        preparedItems = prepared
+        return (page, rowsModified ? lines : nil)
+    }
+
+    private mutating func applyOrderChange(
+        order: [String],
+        rows: [ItemView],
+        nextId: String,
+        sameThread: Bool,
+        items: inout [ItemView],
+        prepared: inout [PreparedItem]
+    ) -> Bool {
+        if let modified = applyTailAppendIfPossible(order: order, rows: rows, sameThread: sameThread, items: &items, prepared: &prepared) {
+            return modified
+        }
+        applyOrderRebuild(order: order, rows: rows, nextId: nextId, sameThread: sameThread, items: &items, prepared: &prepared)
+        return true
+    }
+
+    /// O(k) fast path for pure tail appends (streaming messages / new steps).
+    /// Returns `nil` when the order is not a pure tail append.
+    private mutating func applyTailAppendIfPossible(
+        order: [String],
+        rows: [ItemView],
+        sameThread: Bool,
+        items: inout [ItemView],
+        prepared: inout [PreparedItem]
+    ) -> Bool? {
+        let oldCount = items.count
+        guard sameThread && oldCount > 0 && order.count >= oldCount && rows.count <= (order.count - oldCount) + 4 else {
+            return nil
+        }
+        for i in 0..<oldCount {
+            if order[i] != items[i].id {
+                return nil
+            }
+        }
+        var patchById: [String: ItemView] = [:]
+        patchById.reserveCapacity(rows.count)
+        for row in rows { patchById[row.id] = row }
+
+        var updatedExisting = false
+        for row in rows {
+            if let i = index[row.id] {
+                if updateItem(at: i, with: row, items: &items, prepared: &prepared) {
+                    updatedExisting = true
                 }
             }
-            next.items = items
-            page = next
-            preparedItems = prepared
-            return (page, rowsModified ? lines : nil)
+        }
+
+        var appendedAny = false
+        var needGroupRebuild = updatedExisting
+        for pos in oldCount..<order.count {
+            let id = order[pos]
+            guard index[id] == nil, let row = patchById[id] else { continue }
+            if appendItem(row, items: &items, prepared: &prepared) {
+                needGroupRebuild = true
+            }
+            appendedAny = true
+        }
+        if needGroupRebuild {
+            let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
+            lines = builtLines
+            itemToLine = map
+        }
+        return appendedAny || updatedExisting
+    }
+
+    /// Updates one existing row in place and returns `true` if lines must be rebuilt.
+    private mutating func updateItem(
+        at i: Int,
+        with row: ItemView,
+        items: inout [ItemView],
+        prepared: inout [PreparedItem]
+    ) -> Bool {
+        let old = items[i]
+        let oldPrepared = prepared[i]
+        items[i] = row
+        let updatedPrepared = PreparedItem(item: row, renderVersion: allocateVersion(), previous: oldPrepared)
+        prepared[i] = updatedPrepared
+        if row.changesLines(from: old) {
+            return true
+        }
+        guard let lineIdx = itemToLine[row.id], lines.indices.contains(lineIdx) else {
+            return true
+        }
+        switch lines[lineIdx] {
+        case .item:
+            lines[lineIdx] = .item(updatedPrepared)
+            return false
+        case .group(let g):
+            var members = g.items
+            guard let mi = members.firstIndex(where: { $0.id == row.id }) else {
+                return true
+            }
+            members[mi] = updatedPrepared
+            lines[lineIdx] = .group(PreparedStepGroup(id: g.id, summary: g.summary, items: members, renderVersion: allocateVersion()))
+            return false
+        case .fold, .turnEnd, .mark, .asked:
+            return true
+        }
+    }
+
+    /// Appends one new row and returns `true` if lines must be rebuilt.
+    private mutating func appendItem(
+        _ row: ItemView,
+        items: inout [ItemView],
+        prepared: inout [PreparedItem]
+    ) -> Bool {
+        let p = PreparedItem(item: row, renderVersion: allocateVersion(), previous: nil)
+        index[row.id] = items.count
+        items.append(row)
+        prepared.append(p)
+        if !row.fold.isEmpty || row.turnEnd != nil || row.mark != nil {
+            return true
+        }
+        if !row.group.isEmpty {
+            let group = row.group
+            if case .group(let lastGroup)? = lines.last, lastGroup.id == group {
+                var members = lastGroup.items
+                members.append(p)
+                let nextSummary = row.groupSummary.isEmpty ? lastGroup.summary : row.groupSummary
+                lines[lines.count - 1] = .group(PreparedStepGroup(
+                    id: lastGroup.id,
+                    summary: nextSummary,
+                    items: members,
+                    renderVersion: allocateVersion()
+                ))
+                itemToLine[row.id] = lines.count - 1
+                return false
+            }
+            return true
+        }
+        itemToLine[row.id] = lines.count
+        lines.append(.item(p))
+        return false
+    }
+
+    private mutating func applyOrderRebuild(
+        order: [String],
+        rows: [ItemView],
+        nextId: String,
+        sameThread: Bool,
+        items: inout [ItemView],
+        prepared: inout [PreparedItem]
+    ) {
+        let cachedById: [String: PreparedItem]
+        if sameThread {
+            cachedById = Dictionary(prepared.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        } else {
+            cachedById = recentCache.removeValue(forKey: nextId)?.preparedById ?? [:]
+            recentOrder.removeAll { $0 == nextId }
+        }
+        var rawById = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var patchById: [String: ItemView] = [:]
+        patchById.reserveCapacity(rows.count)
+        for row in rows {
+            rawById[row.id] = row
+            patchById[row.id] = row
+        }
+        // Each id once, as the core keeps them: the transcript's lazy
+        // stack draws rows with the same id on top of each other.
+        var seen = Set<String>()
+        seen.reserveCapacity(order.count)
+        var nextItems: [ItemView] = []
+        nextItems.reserveCapacity(order.count)
+        var nextPrepared: [PreparedItem] = []
+        nextPrepared.reserveCapacity(order.count)
+
+        for id in order {
+            guard seen.insert(id).inserted, let row = rawById[id] else { continue }
+            nextItems.append(row)
+            if let existing = cachedById[id], patchById[id] == nil || existing.item == row {
+                nextPrepared.append(existing)
+            } else {
+                nextPrepared.append(PreparedItem(item: row, renderVersion: allocateVersion(), previous: cachedById[id]))
+            }
+        }
+        items = nextItems
+        prepared = nextPrepared
+        index = Dictionary(items.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
+        lines = builtLines
+        itemToLine = map
+    }
+
+    private mutating func applyRowUpdates(
+        rows: [ItemView],
+        items: inout [ItemView],
+        prepared: inout [PreparedItem]
+    ) {
+        var groupRebuildNeeded = false
+        for row in rows {
+            guard let i = index[row.id] else { continue }
+            if updateItem(at: i, with: row, items: &items, prepared: &prepared) {
+                groupRebuildNeeded = true
+            }
+        }
+        if groupRebuildNeeded {
+            let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
+            lines = builtLines
+            itemToLine = map
         }
     }
 }
 
+extension ThreadBotView {
+    /// Under the bot's name: "Idle · next run Fri 12:00 · Opus 5.6 · Website".
+    var hasFailed: Bool { self.liveTone == "failed" }
+    var headerText: String { [self.headerLine, self.linkedProject].filter { !$0.isEmpty }.joined(separator: " · ") }
+}
+
 extension SidebarView {
+    /// The bots' own section, shown above the projects too.
+    var botSection: SidebarSectionView? { sections.first { $0.kind == "bots" } }
+
     /// Every thread row the list holds, whichever its grouping (a collapsed
     /// section holds none).
     var listedRows: [ThreadRowView] { sections.flatMap(\.rows) + projects.flatMap { $0.threads + $0.earlier } + snoozed }
@@ -2325,6 +2989,7 @@ extension LiveView {
             attempting: true,
             companion: connection.companion,
             activity: connection.activity,
+            sameDevice: false,
             localServer: nil,
             linkRequest: nil,
             machineWarning: nil,
@@ -2349,37 +3014,18 @@ extension ViewDelta {
     }
 }
 
-extension Requests {
-    static func bincodeDeserialize(data: Data) throws -> Requests {
-        try BincodeDeserializer.withData(data) { deserializer in
-            let obj = try deserialize(deserializer: deserializer)
-            if deserializer.get_buffer_offset() < data.count {
-                throw DeserializationError.invalidInput(issue: "Some input bytes were not read")
-            }
-            return obj
-        }
-    }
-}
-
+/// The app's `PerfSignpost`, reached from every queue.
 enum Perf {
-    static let signposter = OSSignposter(subsystem: "com.crayen.domovoi", category: "Perf")
-    #if DEBUG
-    private static let logger = Logger(subsystem: "com.crayen.domovoi", category: "Perf")
-    #endif
+    private static let shared = PerfSignpost(subsystem: "com.crayen.domovoi")
+    static var signposter: OSSignposter { shared.signposter }
 
-    static func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+    static func now() -> UInt64 { PerfSignpost.now() }
 
-    static func ms(_ from: UInt64, _ to: UInt64) -> String {
-        String(format: "%.1f", Double(to &- from) / 1_000_000)
-    }
+    static func ms(_ from: UInt64, _ to: UInt64) -> String { PerfSignpost.ms(from, to) }
 
     /// Logs `what` when it took longer than a frame (16 ms), debug builds only.
     static func log(_ what: String, since start: UInt64, detail: String = "") {
-        #if DEBUG
-        let end = now()
-        guard end &- start > 16_000_000 else { return }
-        logger.notice("slow \(what, privacy: .public): \(ms(start, end), privacy: .public) ms \(detail, privacy: .public)")
-        #endif
+        shared.logSlow(what, since: start, detail: detail)
     }
 }
 
@@ -2398,7 +3044,6 @@ extension TranscriptRowKind {
         case .approval: "approval"
         case .question: "question"
         case .plan: "plan"
-        case .checkpoint: "checkpoint"
         case .error: "error"
         case .notice: "notice"
         case .todo: "todo"
@@ -2421,6 +3066,7 @@ extension PanelTab {
         case .git: "git"
         case .artifacts: "artifacts"
         case .sideChat: "side-chat"
+        case .bot: "bot"
         case .agents: "agents"
         case .pullRequest: "pr"
         }

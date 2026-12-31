@@ -639,9 +639,14 @@ mod tests {
         assert_eq!(asked("/review 7"), "/review 7");
         assert_eq!(asked("Ultrathink:\nwhy?"), "Ultrathink:\nwhy?");
         assert_eq!(
-            offered_option("opus", "fastMode").as_deref(),
+            offered_option("claude-opus-5-5", "fastMode").as_deref(),
             Some("Fast Mode")
         );
+        assert_eq!(
+            offered_option("opus", "ultracode").as_deref(),
+            Some("Ultracode")
+        );
+        assert_eq!(offered_option("opus", "fastMode"), None);
         assert_eq!(offered_option("claude-haiku-5-5", "fastMode"), None);
     }
 }

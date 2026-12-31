@@ -1,5 +1,18 @@
 package com.crayen.domovoi.ui.thread
 
+import com.crayen.domovoi.ui.common.ConversationMarkRow
+import com.crayen.domovoi.ui.common.BotPicture
+import com.crayen.domovoi.ui.common.BotWelcome
+import com.crayen.domovoi.ui.common.AskedRow
+import com.crayen.domovoi.app.ThreadBotView
+import com.crayen.domovoi.ui.theme.ChatMetrics
+import com.crayen.domovoi.core.AppPreferences
+import androidx.compose.material.icons.outlined.MoreHoriz
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.layout.layout
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -25,6 +38,8 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -33,6 +48,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -63,6 +79,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Build
@@ -78,6 +95,9 @@ import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
@@ -135,9 +155,13 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
@@ -148,7 +172,9 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
@@ -157,10 +183,17 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.SubcomposeAsyncImage
 import com.crayen.domovoi.app.BackgroundTaskView
 import com.crayen.domovoi.app.DiffChangeKind
 import com.crayen.domovoi.app.DiffFileView
+import com.crayen.domovoi.app.DiffImagePairView
+import com.crayen.domovoi.app.DiffImageSideView
+import com.crayen.domovoi.app.DiffImageStatus
 import com.crayen.domovoi.app.DiffLineKind
+import com.crayen.domovoi.app.DiffLineView
+import com.crayen.domovoi.app.SyntaxKind
+import com.crayen.domovoi.ui.common.highlightColor
 import com.crayen.domovoi.app.Event
 import com.crayen.domovoi.app.FieldView
 import com.crayen.domovoi.app.ItemView
@@ -182,6 +215,10 @@ import com.crayen.domovoi.ui.common.duration
 import com.crayen.domovoi.ui.common.rememberReduceMotion
 import com.crayen.domovoi.ui.common.wallClock
 import com.crayen.domovoi.ui.theme.LocalTints
+import androidx.compose.foundation.lazy.LazyListScope
+import com.crayen.domovoi.core.LoadedThread
+import com.crayen.domovoi.core.TranscriptLine
+import com.crayen.domovoi.core.TranscriptRows
 import com.crayen.domovoi.ui.theme.Mono
 import com.crayen.domovoi.ui.theme.Space
 import kotlinx.coroutines.delay
@@ -198,34 +235,17 @@ class TranscriptActions(
     val openDiff: () -> Unit,
     val openArtifact: (artifactId: String, version: UInt?, codeMode: Boolean) -> Unit = { _, _, _ -> },
     val openWorkspaceArtifact: (path: String) -> Unit = {},
+    /** Where an agent is installed or signed in to. */
+    val openProviders: () -> Unit = {},
     /** An HTML page an edit wrote, read from the workspace (`OpenArtifactFile`). */
     val previewFile: (path: String) -> Unit = {},
     /** Asks about a reply (or text selected in it) in a side chat; null when the thread can't. */
     val askInSideChat: ((itemId: String, quote: String) -> Unit)? = null,
     /** A user message can go back into the composer ("Edit and send again"). */
     val canEdit: Boolean = true,
+    /** Opens the mobile Tasks bottom sheet (or panel on desktop). */
+    val openTasks: () -> Unit = {},
 )
-
-/** One line of the transcript: an item, or a turn's steps folded together. */
-private sealed interface Line {
-    val key: String
-    data class Item(val item: ItemView) : Line { override val key get() = item.id }
-    data class Group(val id: String, val summary: String, val items: List<ItemView>) : Line { override val key get() = "group-$id" }
-}
-
-private fun lines(items: List<ItemView>): List<Line> {
-    val out = mutableListOf<Line>()
-    var i = 0
-    while (i < items.size) {
-        val group = items[i].group
-        if (group.isEmpty()) { out += Line.Item(items[i]); i++; continue }
-        val start = i
-        while (i < items.size && items[i].group == group) i++
-        val members = items.subList(start, i)
-        out += Line.Group(group, members.first().groupSummary, members.toList())
-    }
-    return out
-}
 
 /**
  * The conversation, newest at the bottom. The list is laid out from the
@@ -234,12 +254,20 @@ private fun lines(items: List<ItemView>): List<Line> {
  * dots when something new arrived.
  */
 @Composable
-fun Transcript(thread: ThreadPageView, retryBlocked: Boolean, actions: TranscriptActions, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues(), artifactJump: String? = null) {
+fun Transcript(loaded: LoadedThread, retryBlocked: Boolean, actions: TranscriptActions, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues(), artifactJump: String? = null) {
+    val thread = loaded.page
     val state = remember(thread.id) { LazyListState() }
+    // The step the working row points at, once tapped (again: a new count).
+    var step by remember(thread.id) { mutableStateOf<Pair<String, Int>?>(null) }
+    // Find: bring the active match into view.
+    val active = thread.find?.activeItemId ?: artifactJump ?: step?.first
+    val folds = rememberFolds(thread.id)
+    val keepOpen by AppPreferences.keepWorkOpen.collectAsState()
+    val rows = remember(loaded.rows, folds.value, keepOpen, active) { loaded.rows.shown(folds.value, keepOpen, active) }
+    val lines = rows.lines
     val scope = rememberCoroutineScope()
     // Animations off in the system: the list jumps where it would have glided (as on iOS).
     val reduceMotion = rememberReduceMotion()
-    val lines = remember(thread.items) { lines(thread.items) }
     val atEnd by remember(state) { derivedStateOf { state.firstVisibleItemIndex == 0 && state.firstVisibleItemScrollOffset < 80 } }
     var unseen by remember(thread.id) { mutableStateOf(false) }
     // Back where the reader left this thread: the end, unless they had scrolled up.
@@ -267,31 +295,29 @@ fun Transcript(thread: ThreadPageView, retryBlocked: Boolean, actions: Transcrip
     }
     LaunchedEffect(atEnd) { if (atEnd) unseen = false }
     // Sending: back to the end, where the message is.
-    val sent = remember(thread.id) { arrayOf<Any?>(thread.pendingSends.size, thread.items.lastOrNull { it.kind == TranscriptRowKind.USER }?.id) }
-    val lastUser = thread.items.lastOrNull { it.kind == TranscriptRowKind.USER }?.id
+    val sent = remember(thread.id) { arrayOf<Any?>(thread.pendingSends.size, rows.lastUserId) }
+    val lastUser = rows.lastUserId
     LaunchedEffect(thread.pendingSends.size, lastUser) {
         val more = thread.pendingSends.size > sent[0] as Int || (sent[1] != null && lastUser != null && lastUser != sent[1])
         sent[0] = thread.pendingSends.size
         sent[1] = lastUser ?: sent[1]
         if (more) { state.scrollToItem(0); unseen = false }
     }
-    // The step the working row points at, once tapped (again: a new count).
-    var step by remember(thread.id) { mutableStateOf<Pair<String, Int>?>(null) }
     LaunchedEffect(atEnd) { if (atEnd) step = null }
-    // Find: bring the active match into view.
-    val active = thread.find?.activeItemId ?: artifactJump ?: step?.first
     suspend fun scrollTo(id: String?) {
-        if (id == null) return
-        val index = state.layoutInfo.totalItemsCount
-        val target = lines.indexOfFirst { l -> l is Line.Item && l.item.id == id || l is Line.Group && l.items.any { it.id == id } }
-        if (target >= 0 && index > 0) {
+        val target = rows.lineOf(id) ?: return
+        if (state.layoutInfo.totalItemsCount > 0) {
             val row = tailCount(thread) + (lines.size - 1 - target)
             if (reduceMotion) state.scrollToItem(row) else state.animateScrollToItem(row)
         }
     }
-    val targetLoaded = lines.any { line ->
-        line is Line.Item && line.item.id == active || line is Line.Group && line.items.any { it.id == active }
+    folds.pending?.let { (key, offset) ->
+        folds.pending = null
+        val target = lines.indexOfFirst { it.key == key }
+        if (target >= 0) state.requestScrollToItem(tailCount(thread) + (lines.size - 1 - target), -offset)
     }
+    val activeLine = rows.lineOf(active)
+    val targetLoaded = activeLine != null
     LaunchedEffect(active, step, targetLoaded) { if (targetLoaded) scrollTo(active) }
 
     Box(modifier) {
@@ -303,12 +329,26 @@ fun Transcript(thread: ThreadPageView, retryBlocked: Boolean, actions: Transcrip
                 top = contentPadding.calculateTopPadding() + Space.l,
                 bottom = contentPadding.calculateBottomPadding() + Space.l,
             ),
-            verticalArrangement = Arrangement.spacedBy(Space.l, Alignment.Bottom),
+            verticalArrangement = Arrangement.spacedBy(ChatMetrics.rowGap, Alignment.Bottom),
             modifier = Modifier.fillMaxSize(),
         ) {
             // Reversed: the end first.
             item("bottom") { Spacer(Modifier.height(1.dp)) }
             if (thread.limitResets.isNotEmpty()) item("limit") { UsageLimitBanner(thread.limitResets, thread.limitPlan, actions) }
+            thread.subscriptionChoice?.let { choice ->
+                item("subscription") {
+                    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+                        SubscriptionChoiceCard(choice, { actions.send(it) }, Modifier.padding(Space.m))
+                    }
+                }
+            }
+            thread.untrustedFolder?.let { folder ->
+                item("untrusted-folder") {
+                    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+                        UntrustedFolderCard(folder, { actions.send(it) }, Modifier.padding(Space.m))
+                    }
+                }
+            }
             if (thread.backgroundTasks.isNotEmpty()) {
                 item("background-activity") {
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
@@ -329,16 +369,10 @@ fun Transcript(thread: ThreadPageView, retryBlocked: Boolean, actions: Transcrip
             }
             if (thread.queued.isNotEmpty()) item("queued") { QueuedSection(thread.queued, thread.queueHeld, actions) }
             for (pending in thread.pendingSends.asReversed()) item("pending-${pending.id}") { PendingSendRow(pending) { actions.send(Event.CancelSend(pending.id)) } }
-            for (index in lines.indices.reversed()) {
-                val line = lines[index]
-                item(line.key, contentType = (line as? Line.Item)?.item?.kind ?: "group") {
-                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-                        Column(Modifier.widthIn(max = Space.column).fillMaxWidth()) {
-                            when (line) {
-                                is Line.Item -> ItemRow(line.item, retryBlocked, actions)
-                                is Line.Group -> StepGroup(line.summary, line.items, live = thread.working && index == lines.lastIndex, active, actions)
-                            }
-                        }
+            transcriptLines(lines) { index, line ->
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                    Column(Modifier.widthIn(max = Space.column).fillMaxWidth()) {
+                        TranscriptLineRow(line, retryBlocked, live = thread.working && index == lines.lastIndex, active.takeIf { index == activeLine }, actions, thread.bot) { fold -> folds.toggle(fold, state) }
                     }
                 }
             }
@@ -353,12 +387,12 @@ fun Transcript(thread: ThreadPageView, retryBlocked: Boolean, actions: Transcrip
             }
             if (thread.loading && thread.items.isEmpty()) {
                 item("loading") { Box(Modifier.fillMaxWidth().padding(Space.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
-            } else if (thread.items.isEmpty() && thread.pendingSends.isEmpty() && thread.queued.isEmpty() && !thread.working && thread.backgroundTasks.isEmpty()) {
-                item("empty") { EmptyThreadHint(thread) }
+            } else if (thread.bot?.welcome != null || thread.items.isEmpty() && thread.pendingSends.isEmpty() && thread.queued.isEmpty() && !thread.working && thread.backgroundTasks.isEmpty()) {
+                item("empty") { EmptyThreadHint(thread, actions) }
             }
             thread.parent?.let { parent -> item("parent") { ParentBanner(parent, thread.canMergeBack, actions) } }
         }
-        AnimatedVisibility(!atEnd, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.BottomEnd).padding(end = Space.l, bottom = contentPadding.calculateBottomPadding() + Space.l)) {
+        AnimatedVisibility(!atEnd, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = contentPadding.calculateBottomPadding() + Space.l)) {
             Box {
                 SmallFloatingActionButton(onClick = { scope.launch { if (reduceMotion) state.scrollToItem(0) else state.animateScrollToItem(0) } }) {
                     Icon(Icons.Outlined.KeyboardArrowDown, if (unseen) "New output, jump to the end" else "Jump to the end")
@@ -371,20 +405,77 @@ fun Transcript(thread: ThreadPageView, retryBlocked: Boolean, actions: Transcrip
 
 /** How many rows sit below the items in the reversed list. */
 private fun tailCount(t: ThreadPageView): Int =
-    1 + (if (t.limitResets.isNotEmpty()) 1 else 0) + (if (t.backgroundTasks.isNotEmpty()) 1 else 0) +
+    1 + (if (t.limitResets.isNotEmpty()) 1 else 0) + (if (t.subscriptionChoice != null) 1 else 0) + (if (t.untrustedFolder != null) 1 else 0) + (if (t.backgroundTasks.isNotEmpty()) 1 else 0) +
         (if (t.working || (t.status == "interrupted" && t.pendingSends.isEmpty() && t.items.isNotEmpty())) 1 else 0) +
         (if (t.queued.isNotEmpty()) 1 else 0) + t.pendingSends.size
 
 /** Where each thread was left, scrolled up (the row at the bottom of the screen and how far into it), while the app runs. */
 private object ScrollMemory { val anchors = HashMap<String, Pair<String, Int>>() }
 
-private fun liveSummary(lines: List<Line>): String? = (lines.lastOrNull() as? Line.Group)?.summary?.ifEmpty { null }
+/** The lines of a reversed list, the newest first. One entry for all of them: the list asks for a key only as it needs one. */
+private fun LazyListScope.transcriptLines(lines: List<TranscriptLine>, row: @Composable (index: Int, line: TranscriptLine) -> Unit) {
+    items(
+        count = lines.size,
+        key = { lines[lines.lastIndex - it].key },
+        contentType = { val line = lines[lines.lastIndex - it]; (line as? TranscriptLine.Item)?.item?.kind ?: line::class },
+    ) { at ->
+        val index = lines.lastIndex - at
+        row(index, lines[index])
+    }
+}
+
+/** One line, skipped while it and what it is told stay the same. */
+@Composable
+private fun TranscriptLineRow(line: TranscriptLine, retryBlocked: Boolean, live: Boolean, active: String?, actions: TranscriptActions, bot: ThreadBotView? = null, toggleFold: (TranscriptLine) -> Unit) {
+    when (line) {
+        is TranscriptLine.Item -> ItemRow(line.item, retryBlocked, actions)
+        is TranscriptLine.Group -> StepGroup(line.summary, line.items, live, active, actions)
+        is TranscriptLine.Fold -> WorkFoldRow(line) { toggleFold(line) }
+        is TranscriptLine.Mark -> ConversationMarkRow(line, bot)
+        is TranscriptLine.Asked -> AskedRow(line, bot != null) { toggleFold(line) }
+        is TranscriptLine.End -> TurnEndRow(line, actions)
+    }
+}
+
+/** The folds of a thread the reader switched from how they start. */
+private class Folds(private val state: MutableState<Set<String>>) {
+    val value get() = state.value
+
+    /** Opens or closes a turn's work, its line staying where it is on the screen. */
+    fun toggle(fold: TranscriptLine, list: LazyListState) {
+        val (id, open) = when (fold) {
+            is TranscriptLine.Fold -> fold.id to fold.open
+            is TranscriptLine.Asked -> fold.id to fold.open
+            else -> return
+        }
+        val at = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == fold.key }
+        val hidden = !open
+        state.value = if (id in value) value - id else value + id
+        // The list is laid out from its end and would hold the row there still:
+        // the work would open upwards and take the line out of view.
+        if (at != null && hidden) pending = fold.key to at.offset
+    }
+
+    /** The line to hold in place in the next layout, and how far it is from the list's end. */
+    var pending: Pair<String, Int>? = null
+}
+
+@Composable
+private fun rememberFolds(threadId: String): Folds {
+    val state = rememberSaveable(threadId, saver = listSaver(save = { it.value.toList() }, restore = { mutableStateOf(it.toSet()) })) { mutableStateOf(emptySet<String>()) }
+    return remember(state) { Folds(state) }
+}
+
+private fun liveSummary(lines: List<TranscriptLine>): String? = (lines.lastOrNull() as? TranscriptLine.Group)?.summary?.ifEmpty { null }
 
 /** A side chat's rows, as the transcript draws them: newest at the bottom, kept in view as they grow. */
 @Composable
 fun SideChatTranscript(chat: SideChatView, actions: TranscriptActions, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues()) {
     val state = rememberLazyListState()
-    val lines = remember(chat.items) { lines(chat.items) }
+    val folds = rememberFolds(chat.parentThreadId)
+    val keepOpen by AppPreferences.keepWorkOpen.collectAsState()
+    val rows = remember(chat.items) { TranscriptRows.of(chat.items) }
+    val lines = remember(rows, folds.value, keepOpen) { rows.shown(folds.value, keepOpen, null).lines }
     val last = chat.items.lastOrNull()
     LaunchedEffect(chat.items.size, chat.pendingSends.size, chat.working, last?.text) {
         if (state.firstVisibleItemIndex <= 1) state.scrollToItem(0)
@@ -397,18 +488,21 @@ fun SideChatTranscript(chat: SideChatView, actions: TranscriptActions, modifier:
             top = contentPadding.calculateTopPadding() + Space.l,
             bottom = contentPadding.calculateBottomPadding() + Space.l,
         ),
-        verticalArrangement = Arrangement.spacedBy(Space.l, Alignment.Bottom),
+        verticalArrangement = Arrangement.spacedBy(ChatMetrics.rowGap, Alignment.Bottom),
         modifier = modifier,
     ) {
         item("bottom") { Spacer(Modifier.height(1.dp)) }
         if (chat.working) item("working") { WorkingRow(chat.status, chat.workingSinceMs, chat.workingActivity, liveSummary(lines)) {} }
         for (pending in chat.pendingSends.asReversed()) item("pending-${pending.id}") { PendingSendRow(pending) { actions.send(Event.CancelSend(pending.id)) } }
-        for (index in lines.indices.reversed()) {
-            val line = lines[index]
-            item(line.key, contentType = (line as? Line.Item)?.item?.kind ?: "group") {
-                when (line) {
-                    is Line.Item -> ItemRow(line.item, retryBlocked = true, actions)
-                    is Line.Group -> StepGroup(line.summary, line.items, live = chat.working && index == lines.lastIndex, null, actions)
+        transcriptLines(lines) { index, line ->
+            TranscriptLineRow(line, retryBlocked = true, live = chat.working && index == lines.lastIndex, null, actions) { fold -> folds.toggle(fold, state) }
+        }
+        if (chat.hasEarlier) {
+            item("earlier") {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    TextButton(onClick = { actions.send(Event.LoadEarlierSideChat) }, enabled = !chat.loadingEarlier) {
+                        Text(if (chat.loadingEarlier) "Loading earlier messages…" else "Show earlier messages")
+                    }
                 }
             }
         }
@@ -481,7 +575,7 @@ private fun ItemRow(item: ItemView, retryBlocked: Boolean, actions: TranscriptAc
     val select = { selecting = true }
     // The menu's entries as a screen reader's actions. Built when it asks, not as the row draws.
     val spokenActions = { rowActions(item, actions, copy, select, ask).map { action -> CustomAccessibilityAction(action.label) { action.run(); true } } }
-    Box {
+    Box(Modifier.padding(top = turnLead(item))) {
         Column(
             Modifier.then(
                 if (hasMenu) Modifier.semantics { customActions = spokenActions() }.combinedClickable(
@@ -489,11 +583,9 @@ private fun ItemRow(item: ItemView, retryBlocked: Boolean, actions: TranscriptAc
                     onClick = {}, onLongClickLabel = "Actions", onLongClick = openMenu,
                 ) else Modifier,
             ),
-            verticalArrangement = Arrangement.spacedBy(Space.xs),
         ) {
             // A row whose header takes taps (a step, Thinking) passes the long press on, and the actions with it.
             ItemContent(item, retryBlocked, actions, onMenu = openMenu.takeIf { hasMenu }, spokenActions = spokenActions.takeIf { hasMenu })
-            if (item.runDurationMs > 0 && item.group.isEmpty()) TurnFooter(item.runStartedMs, item.runDurationMs)
         }
         if (item.findMatches > 0u) {
             val matches = item.findMatches
@@ -525,6 +617,9 @@ private fun ItemRow(item: ItemView, retryBlocked: Boolean, actions: TranscriptAc
             }
         }, onAsk = ask?.let { { quote -> selecting = false; it(item.id, quote) } }) { selecting = false }
 }
+
+/** The room a turn's first row has above it; a fold or a mark over the row has it instead. */
+private fun turnLead(item: ItemView): Dp = if (item.startsTurn && item.foldSummary.isEmpty() && item.mark?.let { it.dayLabel.isNotEmpty() || it.botSpeaks } != true) ChatMetrics.turnLead else 0.dp
 
 /** A tool call as text: what it did, its input, arguments, code and output. */
 private fun toolText(item: ItemView): String = listOf(
@@ -589,9 +684,11 @@ private fun ItemContent(
             TodoSteps(item.todos)
         }
         TranscriptRowKind.USER -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            Spacer(Modifier.width(48.dp))
-            Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp)) {
-                Column(Modifier.padding(horizontal = Space.l, vertical = Space.m), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(Space.s)) {
+            Surface(
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = ChatMetrics.bubbleFill), contentColor = MaterialTheme.colorScheme.onSurface,
+                shape = RoundedCornerShape(ChatMetrics.bubbleRadius), modifier = Modifier.bubbleWidth(),
+            ) {
+                Column(Modifier.padding(horizontal = ChatMetrics.bubblePadX, vertical = ChatMetrics.bubblePadY), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(Space.s)) {
                     item.issueCard?.let { issue ->
                         val uri = androidx.compose.ui.platform.LocalUriHandler.current
                         androidx.compose.material3.TextButton(onClick = { uri.openUri(issue.issueUrl) }) { Text(issue.issueLabel) }
@@ -603,14 +700,14 @@ private fun ItemContent(
                         val colors = MaterialTheme.colorScheme
                         Text(
                             mentionText(item.segments, colors.primary, colors.surface.copy(alpha = 0.6f), actions.openThread),
-                            style = MaterialTheme.typography.bodyLarge, color = colors.onPrimaryContainer,
+                            style = MaterialTheme.typography.bodyLarge, color = colors.onSurface,
                             modifier = Modifier.semantics { contentDescription = "You: $said" },
                         )
                     } else if (item.text.isNotEmpty()) {
                         // Said with who wrote it: only the bubble's side and colour tell a reader that.
                         val said = item.text
                         Text(
-                            said, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            said, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.semantics { contentDescription = "You: $said" },
                         )
                     }
@@ -656,29 +753,28 @@ private fun ItemContent(
         TranscriptRowKind.COMMAND, TranscriptRowKind.FILECHANGE, TranscriptRowKind.TOOL -> ToolRow(item, actions, onMenu, spokenActions)
         TranscriptRowKind.QUESTION -> {
             val waiting = item.status == "waiting"
-            StateCard(
-                icon = Icons.Outlined.HelpOutline, tint = if (waiting) tints.question else null,
+            RequestRow(
+                icon = Icons.Outlined.HelpOutline, tint = tints.question, waiting = waiting,
                 title = item.title, subtitle = if (waiting) "Waiting for your answer" else item.text.ifEmpty { "Skipped" },
             )
         }
         TranscriptRowKind.APPROVAL -> {
             val waiting = item.status == "waiting"
-            StateCard(
-                icon = Icons.Filled.PanTool, tint = if (waiting) tints.caution else null,
+            RequestRow(
+                icon = Icons.Filled.PanTool, tint = tints.caution, waiting = waiting,
                 title = item.title, subtitle = if (waiting) "Waiting for approval" else "Answered",
             )
         }
         TranscriptRowKind.PLAN -> PlanCard(item, actions)
-        TranscriptRowKind.CHECKPOINT -> CheckpointRow(item, actions)
         TranscriptRowKind.SUBAGENT -> SubagentRow(item, actions)
-        TranscriptRowKind.ERROR -> Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+        TranscriptRowKind.ERROR -> Surface(color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f), shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                    Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
                     val error = item.title
                     SelectionContainer {
                         Text(
-                            error, color = MaterialTheme.colorScheme.onErrorContainer, style = MaterialTheme.typography.bodyMedium,
+                            error, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium,
                             // The warning sign and the red say it to the eye.
                             modifier = Modifier.semantics { contentDescription = "Error: $error" },
                         )
@@ -692,7 +788,13 @@ private fun ItemContent(
             }
         }
         // A compaction or handoff: its summary under the title.
-        TranscriptRowKind.NOTICE -> if (item.notice != null) NoticeCard(item, actions) else if (item.text.isNotEmpty()) {
+        TranscriptRowKind.NOTICE -> if (item.mark?.undoRevision?.isNotEmpty() == true) {
+            val mark = item.mark!!
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f, fill = false)) { NoticeLine(item.title) }
+                TextButton(onClick = { actions.send(Event.Bots(com.crayen.domovoi.app.BotAction.UndoMemory(mark.undoBot, mark.undoRevision))) }) { Text("Undo") }
+            }
+        } else if (item.notice != null) NoticeCard(item, actions) else if (item.text.isNotEmpty()) {
             Collapsible(item.title, Icons.Outlined.Info, startCollapsed = item.collapsed) {
                 SelectionContainer { Text(item.text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
@@ -708,7 +810,7 @@ private fun NoticeCard(item: ItemView, actions: TranscriptActions) {
     val caution = LocalTints.current.caution
     val title = if (warning) caution else MaterialTheme.colorScheme.onSurfaceVariant
     Surface(
-        color = if (warning) caution.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceContainerLow,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
         shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
@@ -744,7 +846,7 @@ private fun PlanCard(item: ItemView, actions: TranscriptActions) {
     var saving by remember { mutableStateOf(false) }
     val long = item.text.lines().size > 8 || item.text.length > 640
     Surface(
-        color = tints.planContainer, shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium,
         modifier = Modifier.fillMaxWidth().alpha(if (item.superseded) 0.55f else 1f),
     ) {
         Column(Modifier.padding(start = Space.l, end = Space.xs, top = Space.xs, bottom = Space.l), verticalArrangement = Arrangement.spacedBy(Space.s)) {
@@ -831,36 +933,47 @@ private fun Card(content: @Composable ColumnScope.() -> Unit) {
     }
 }
 
+/** A question or an approval: a card while it waits for the person, a line once it is answered. */
 @Composable
-private fun StateCard(icon: ImageVector, tint: Color?, title: String, subtitle: String) {
-    Surface(
-        color = tint?.copy(alpha = 0.12f) ?: MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = MaterialTheme.shapes.medium,
-        // Read as one: what was asked, then how it stands.
-        modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
-    ) {
-        Row(Modifier.padding(Space.m), horizontalArrangement = Arrangement.spacedBy(Space.m)) {
-            Icon(icon, null, tint = tint ?: MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+private fun RequestRow(icon: ImageVector, tint: Color, waiting: Boolean, title: String, subtitle: String) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val content = @Composable { padding: Modifier ->
+        Row(padding, horizontalArrangement = Arrangement.spacedBy(if (waiting) Space.m else Space.s)) {
+            Icon(icon, null, tint = if (waiting) tint else muted, modifier = Modifier.padding(top = Space.xxs).size(if (waiting) 20.dp else ChatMetrics.stepIcon))
             Column(verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
-                Text(title, style = MaterialTheme.typography.bodyMedium, maxLines = 4, overflow = TextOverflow.Ellipsis)
-                Text(subtitle, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(title, style = MaterialTheme.typography.bodyMedium, color = if (waiting) MaterialTheme.colorScheme.onSurface else muted, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, style = MaterialTheme.typography.labelMedium, color = muted)
             }
         }
+    }
+    // Read as one: what was asked, then how it stands.
+    val one = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}
+    if (waiting) Surface(color = tint.copy(alpha = 0.12f), shape = MaterialTheme.shapes.medium, modifier = one) { content(Modifier.padding(Space.m)) }
+    else Box(one) { content(Modifier.padding(vertical = Space.xs)) }
+}
+
+/** No wider than a bubble's share of the row it is in. */
+private fun Modifier.bubbleWidth(): Modifier = layout { measurable, constraints ->
+    val bubble = measurable.measure(constraints.copy(minWidth = 0, maxWidth = (constraints.maxWidth * ChatMetrics.bubbleShare).toInt()))
+    layout(bubble.width, bubble.height) { bubble.place(0, 0) }
+}
+
+/** What a step shows when it opens: its command, output, a diff. */
+@Composable
+private fun StepDetails(content: @Composable ColumnScope.() -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth().padding(start = StepIndent, top = Space.xs, bottom = Space.xs)) {
+        Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s), content = content)
     }
 }
 
 @Composable
 private fun ShowAll(onClick: () -> Unit) = TextButton(onClick = onClick) { Text("Show all") }
 
-@Composable
-private fun TurnFooter(started: Long, durationMs: Long) {
+/** When a turn started, with the day when it is not today. */
+private fun turnTime(started: Long): String {
     val date = Date(started)
     val today = DateFormat.getDateInstance().format(date) == DateFormat.getDateInstance().format(Date())
-    val time = if (today) DateFormat.getTimeInstance(DateFormat.SHORT).format(date) else DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(date)
-    Text(
-        "$time · ${duration(durationMs)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline,
-        modifier = Modifier.semantics { contentDescription = "$time, ${spokenDuration(durationMs)}" },
-    )
+    return if (today) DateFormat.getTimeInstance(DateFormat.SHORT).format(date) else DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(date)
 }
 
 /** A length of time as it is said: "42 seconds", "2 minutes 5 seconds", "1 hour 4 minutes" (`duration` writes it for the eye). */
@@ -899,8 +1012,7 @@ private fun Collapsible(
         "running" -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(horizontal = Space.m, vertical = Space.s + Space.xxs), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+    Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
                     // A button that says which way it is; the menu's entries are its actions.
@@ -912,17 +1024,18 @@ private fun Collapsible(
                         role = Role.Button,
                         onClickLabel = if (open) "Close" else "Open",
                         onLongClickLabel = "Actions".takeIf { onLongClick != null }, onLongClick = onLongClick,
-                    ) { expanded = !open },
+                    ) { expanded = !open }
+                    .heightIn(min = ChatMetrics.stepHeight),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Space.s),
             ) {
                 Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(16.dp).rotate(if (open) 90f else 0f))
-                Icon(icon, null, tint = iconColor, modifier = Modifier.size(18.dp))
+                Icon(icon, null, tint = iconColor, modifier = Modifier.size(ChatMetrics.stepIcon))
                 Text(
                     title.ifEmpty { "…" },
                     fontFamily = if (monospaced) Mono else null,
                     style = if (monospaced) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
-                    color = if (status == "interrupted") MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     // Large text: a second line before the title is cut.
                     maxLines = if (open) 4 else if (large) 2 else 1,
                     overflow = TextOverflow.Ellipsis,
@@ -932,9 +1045,8 @@ private fun Collapsible(
                 StatusDot(status)
             }
             AnimatedVisibility(open, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                Column(Modifier.padding(start = Space.l + Space.xxs), verticalArrangement = Arrangement.spacedBy(Space.s), content = content)
+                Column(Modifier.padding(start = StepIndent, top = Space.xs, bottom = Space.xs), verticalArrangement = Arrangement.spacedBy(Space.s), content = content)
             }
-        }
     }
 }
 
@@ -962,7 +1074,7 @@ private fun stepIcon(icon: String, kind: TranscriptRowKind): ImageVector = when 
 }
 
 /** Where a step's body, images and fields start: past the icon and its gap. */
-private val StepIndent = 18.dp + Space.s
+private val StepIndent = ChatMetrics.stepIcon + Space.s
 
 /**
  * A command, tool call or file change: one line of icon, verb, what it worked
@@ -1005,8 +1117,7 @@ private fun ToolRow(item: ItemView, actions: TranscriptActions, onMenu: (() -> U
     }
     val spoken = if (spokenLine != null) Modifier.semantics { contentDescription = spokenLine } else Modifier
     val lineColor = if (dim) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(horizontal = Space.m, vertical = Space.s + Space.xxs), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+    Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).then(
                     if (item.expandable) Modifier
@@ -1024,11 +1135,11 @@ private fun ToolRow(item: ItemView, actions: TranscriptActions, onMenu: (() -> U
                             // A file change's diff is built when its row opens.
                             if (!open && item.kind == TranscriptRowKind.FILECHANGE) actions.send(Event.ExpandItem(item.id))
                         } else Modifier,
-                ),
+                ).heightIn(min = ChatMetrics.stepHeight),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Space.s),
             ) {
-                Icon(stepIcon(item.icon, item.kind), null, tint = iconColor, modifier = Modifier.size(18.dp))
+                Icon(stepIcon(item.icon, item.kind), null, tint = iconColor, modifier = Modifier.size(ChatMetrics.stepIcon))
                 if (large) {
                     // Large text: the line may run to three rows before it is cut, and the badge sits under it instead of taking its width.
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
@@ -1087,13 +1198,10 @@ private fun ToolRow(item: ItemView, actions: TranscriptActions, onMenu: (() -> U
                 if (item.status == "running" || item.status == "waiting") StatusDot(item.status)
                 if (item.expandable) Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(16.dp).rotate(if (open) 90f else 0f))
             }
-            if (item.images.isNotEmpty()) Box(Modifier.padding(start = StepIndent)) { ImageTiles(item.images, size = 72.dp, single = 120.dp) }
+            if (item.images.isNotEmpty()) Box(Modifier.padding(start = StepIndent, top = Space.xs, bottom = Space.xs)) { ImageTiles(item.images, size = 72.dp, single = 120.dp) }
             AnimatedVisibility(open, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                Column(Modifier.padding(start = StepIndent), verticalArrangement = Arrangement.spacedBy(Space.s)) {
-                    ToolBody(item, failed, actions)
-                }
+                StepDetails { ToolBody(item, failed, actions) }
             }
-        }
     }
 }
 
@@ -1153,8 +1261,7 @@ private fun CommandOutputTail(title: String, output: String) {
     Column(verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
         Box(
             Modifier.fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.shapes.small)
-                .horizontalScroll(rememberScrollState()).padding(Space.s),
+                .horizontalScroll(rememberScrollState()),
         ) { Text(tail, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, softWrap = false) }
         if (lines.size > TAIL_LINES) TextButton(onClick = { showing = true }) { Text("Open output (${lines.size} lines)") }
     }
@@ -1297,18 +1404,18 @@ private fun StepGroup(summary: String, items: List<ItemView>, live: Boolean, act
     }
     val images = items.first().groupImages
     val large = isLargeText()
-    Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
+    Column(Modifier.padding(top = turnLead(items.first())), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
         Row(
             Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
                 .semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
                 .clickable(role = Role.Button, onClickLabel = if (open) "Hide the steps" else "Show the steps") { expanded = !open }
-                .padding(vertical = Space.xs),
+                .heightIn(min = ChatMetrics.stepHeight),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Space.s),
         ) {
             Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(16.dp).rotate(if (open) 90f else 0f))
-            Icon(icon, null, tint = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
-            Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = if (large) 4 else 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(ChatMetrics.stepIcon))
+            Text(if (failed) failedInRed(summary) else AnnotatedString(summary), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = if (large) 4 else 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             StatusDot(if (running) "running" else if (stopped) "interrupted" else "")
         }
         // The images the steps viewed, while the steps (which show them too) are folded.
@@ -1318,7 +1425,7 @@ private fun StepGroup(summary: String, items: List<ItemView>, live: Boolean, act
         AnimatedVisibility(open, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
             Row(Modifier.height(IntrinsicSize.Min)) {
                 Box(Modifier.padding(start = 7.dp).width(1.5.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant))
-                Column(Modifier.padding(start = Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                Column(Modifier.padding(start = Space.m), verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
                     items.forEach { item ->
                         val target = remember(item.id) { BringIntoViewRequester() }
                         if (item.id == active) LaunchedEffect(item.id) {
@@ -1332,102 +1439,179 @@ private fun StepGroup(summary: String, items: List<ItemView>, live: Boolean, act
                 }
             }
         }
-        items.lastOrNull()?.takeIf { it.runDurationMs > 0 }?.let { TurnFooter(it.runStartedMs, it.runDurationMs) }
+    }
+}
+
+/** "Ran 3 commands · 1 failed", with only the count of those that failed in red. */
+@Composable
+private fun failedInRed(summary: String): AnnotatedString {
+    val red = MaterialTheme.colorScheme.error
+    val start = summary.lastIndexOf(" · ").takeIf { it >= 0 && summary.endsWith(" failed") } ?: return AnnotatedString(summary)
+    return buildAnnotatedString {
+        append(summary)
+        addStyle(SpanStyle(color = red), start + 3, summary.length)
+    }
+}
+
+/** "Worked for 5m 04s", which shows what the turn did. */
+@Composable
+private fun WorkFoldRow(fold: TranscriptLine.Fold, toggle: () -> Unit) {
+    Row(
+        Modifier.padding(top = if (fold.startsTurn) ChatMetrics.turnLead else 0.dp).fillMaxWidth().clip(MaterialTheme.shapes.small)
+            .semantics { stateDescription = if (fold.open) "Expanded" else "Collapsed" }
+            .clickable(role = Role.Button, onClickLabel = if (fold.open) "Hide the work" else "Show the work", onClick = toggle)
+            .heightIn(min = ChatMetrics.stepHeight),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Space.s),
+    ) {
+        Chevron(fold.open)
+        Text(fold.summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
 @Composable
-private fun CheckpointRow(item: ItemView, actions: TranscriptActions) {
+private fun Chevron(open: Boolean) =
+    Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(ChatMetrics.stepIcon).rotate(if (open) 90f else 0f))
+
+/**
+ * The last line of a turn: the files it changed, when it ran and for how
+ * long, and what can be done with its reply. Copy shows on the latest turn;
+ * the rest is in the menu.
+ */
+@Composable
+private fun TurnEndRow(turn: TranscriptLine.End, actions: TranscriptActions) {
     var confirm by remember { mutableStateOf(false) }
-    var expanded by rememberSaveable(item.id) { mutableStateOf(false) }
-    val cp = item.checkpoint
-    val files = cp?.files.orEmpty()
-    val tints = LocalTints.current
-    val large = isLargeText()
+    var menu by remember { mutableStateOf(false) }
+    var expanded by rememberSaveable(turn.rowId) { mutableStateOf(false) }
+    val context = LocalContext.current
+    val end = turn.end
+    val checkpoint = end.checkpoint
+    val files = checkpoint?.files.orEmpty()
+    val canRevert = checkpoint?.canRevert == true
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
     fun viewDiff() {
-        val c = cp ?: return
+        val c = checkpoint ?: return
         actions.send(Event.SelectDiffSource(c.diffSource.ifEmpty { "turn:${c.turnCount}" }))
         actions.send(Event.ShowPanel("diff"))
         actions.openDiff()
     }
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
-        Column {
-            FlowRow(Modifier.padding(horizontal = Space.m, vertical = Space.xs), verticalArrangement = Arrangement.Center, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                Row(
-                    Modifier.align(Alignment.CenterVertically).clip(MaterialTheme.shapes.small)
-                        .then(
-                            if (files.isNotEmpty()) Modifier
-                                .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
-                                .clickable(role = Role.Button, onClickLabel = if (expanded) "Hide the changed files" else "Show the changed files") { expanded = !expanded }
-                            else Modifier,
-                        )
-                        .padding(vertical = Space.xs),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s),
-                ) {
-                    if (files.isNotEmpty()) Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(16.dp).rotate(if (expanded) 90f else 0f))
-                    else Icon(Icons.Outlined.Flag, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
-                    // Large text: the title wraps inside the row rather than pushing the counts out of it.
-                    Text(item.title, style = MaterialTheme.typography.bodyMedium, maxLines = if (large) 3 else 1, modifier = if (large) Modifier.weight(1f, fill = false) else Modifier)
-                    // A turn that changed nothing has no counts or diff to show.
-                    cp?.takeIf { it.filesChanged > 0u }?.let {
-                        val count = "${it.filesChanged} file${if (it.filesChanged == 1u) "" else "s"}"
-                        Text(
-                            "$count · +${it.additions} −${it.deletions}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            // The signs as words ("12 added, 3 removed", as the iPhone app says them).
-                            modifier = Modifier.semantics { contentDescription = "$count, ${it.additions} added, ${it.deletions} removed" },
-                        )
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().heightIn(min = ChatMetrics.stepHeight), verticalAlignment = Alignment.CenterVertically) {
+            // Where they don't fit side by side, the time goes under the files.
+            FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(Space.m), itemVerticalAlignment = Alignment.CenterVertically) {
+                if (checkpoint != null && checkpoint.filesChanged > 0u) {
+                    val count = checkpoint.filesChanged.toInt()
+                    val named = if (count == 1) "1 file" else "$count files"
+                    Row(
+                        Modifier.clip(MaterialTheme.shapes.small)
+                            .semantics(mergeDescendants = true) { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+                            .clickable(role = Role.Button, onClickLabel = if (expanded) "Hide the changed files" else "Show the changed files") {
+                                if (files.isEmpty()) viewDiff() else expanded = !expanded
+                            }
+                            .heightIn(min = ChatMetrics.stepHeight),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s),
+                    ) {
+                        Chevron(expanded)
+                        Text(named, style = MaterialTheme.typography.labelMedium, color = muted, maxLines = 1, modifier = Modifier.semantics { contentDescription = "$named changed" })
+                        ChangeCount(checkpoint.additions, checkpoint.deletions)
                     }
                 }
-                if (cp != null) {
-                    if (cp.filesChanged > 0u) TextButton(onClick = ::viewDiff) { Text("View diff") }
-                    if (cp.canRevert) TextButton(onClick = { confirm = true }) { Text("Revert to here") }
+                if (end.durationMs > 0) {
+                    val time = turnTime(end.startedMs)
+                    Text(
+                        "$time · ${duration(maxOf(1000, end.durationMs))}", style = MaterialTheme.typography.labelMedium, color = muted,
+                        modifier = Modifier.semantics { contentDescription = "$time, ${spokenDuration(maxOf(1000, end.durationMs))}" },
+                    )
                 }
             }
-            AnimatedVisibility(expanded && files.isNotEmpty(), enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                Column(Modifier.padding(start = Space.m, end = Space.m, bottom = Space.s)) {
-                    files.forEach { file ->
-                        Row(
-                            Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable(role = Role.Button, onClickLabel = "View diff") { viewDiff() }.padding(horizontal = Space.xs, vertical = Space.xs),
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s),
-                        ) {
-                            Text(file.path, fontFamily = Mono, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f))
-                            Text("+${file.insertions}", color = tints.success, style = MaterialTheme.typography.labelSmall, modifier = Modifier.semantics { contentDescription = "${file.insertions} added" })
-                            Text("−${file.deletions}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall, modifier = Modifier.semantics { contentDescription = "${file.deletions} removed" })
+            if (turn.latest && end.replyId.isNotEmpty()) LineButton(Icons.Outlined.ContentCopy, "Copy Markdown") { copyText(context, turn.reply) }
+            if (end.replyId.isNotEmpty() || canRevert) Box {
+                LineButton(Icons.Outlined.MoreHoriz, "More for this turn") { menu = true }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    if (end.replyId.isNotEmpty()) {
+                        DropdownMenuItem(text = { Text("Copy Markdown") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, turn.reply) })
+                        actions.askInSideChat?.let { ask ->
+                            DropdownMenuItem(text = { Text("Ask about this message") }, leadingIcon = { Icon(Icons.Outlined.QuestionAnswer, null) }, onClick = { menu = false; ask(end.replyId, "") })
                         }
+                        if (end.canFork) DropdownMenuItem(text = { Text("Fork from here") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.CallSplit, null) }, onClick = { menu = false; actions.send(Event.ForkFromItem(end.replyId)) })
+                    }
+                    if (canRevert) DropdownMenuItem(
+                        text = { Text("Revert to here…", color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Outlined.Undo, null, tint = MaterialTheme.colorScheme.error) },
+                        onClick = { menu = false; confirm = true },
+                    )
+                }
+            }
+        }
+        AnimatedVisibility(expanded && files.isNotEmpty(), enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            Column(Modifier.padding(start = StepIndent)) {
+                files.forEach { file ->
+                    Row(
+                        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).clickable(role = Role.Button, onClickLabel = "View diff") { viewDiff() }.heightIn(min = ChatMetrics.stepHeight),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s),
+                    ) {
+                        Text(file.path, fontFamily = Mono, fontSize = ChatMetrics.meta, maxLines = 1, overflow = TextOverflow.StartEllipsis, modifier = Modifier.weight(1f, fill = false))
+                        ChangeCount(file.insertions, file.deletions)
                     }
                 }
             }
         }
     }
-    if (confirm && cp != null) {
+    if (confirm && checkpoint != null) {
         AlertDialog(
             onDismissRequest = { confirm = false },
-            title = { Text("Revert files and the conversation to ${cp.label}?") },
+            title = { Text("Revert files and the conversation to ${checkpoint.label}?") },
             text = { Text("Later changes and messages are discarded.") },
-            confirmButton = { TextButton(onClick = { confirm = false; actions.send(Event.Revert(cp.id)) }) { Text("Revert", color = MaterialTheme.colorScheme.error) } },
+            confirmButton = { TextButton(onClick = { confirm = false; actions.send(Event.Revert(checkpoint.id)) }) { Text("Revert", color = MaterialTheme.colorScheme.error) } },
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
         )
     }
 }
 
+/** An icon to press that is no taller than the line it is on; a finger has the usual room around it. */
+@Composable
+private fun LineButton(icon: ImageVector, label: String, onClick: () -> Unit) {
+    Box(
+        Modifier.size(Space.xxl + Space.s, ChatMetrics.stepHeight).clip(MaterialTheme.shapes.small).clickable(role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { Icon(icon, label, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp)) }
+}
+
+/** "+40 −12", without the side that is nothing. */
+@Composable
+private fun ChangeCount(added: UInt, removed: UInt) {
+    Row(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+        if (added > 0u) Text("+$added", color = LocalTints.current.success, style = MaterialTheme.typography.labelMedium, maxLines = 1, modifier = Modifier.semantics { contentDescription = "$added added" })
+        if (removed > 0u) Text("−$removed", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium, maxLines = 1, modifier = Modifier.semantics { contentDescription = "$removed removed" })
+    }
+}
+
 @Composable
 private fun BackgroundActivity(tasks: List<BackgroundTaskView>, actions: TranscriptActions) {
+    val running = tasks.filter { it.running }
+    if (running.isEmpty()) return
     var expanded by remember { mutableStateOf(false) }
     val previewCount = 2
-    val visible = if (expanded) tasks else tasks.take(previewCount)
-    LaunchedEffect(tasks.size) {
-        if (tasks.size <= previewCount) expanded = false
+    val visible = if (expanded) running else running.take(previewCount)
+    LaunchedEffect(running.size) {
+        if (running.size <= previewCount) expanded = false
     }
     Card {
-        Text(
-            "Background activity · ${tasks.size}",
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.semantics { heading() },
-        )
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Tasks · ${running.size}",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f).semantics { heading() },
+            )
+            TextButton(onClick = { actions.openTasks() }, contentPadding = PaddingValues(horizontal = Space.xs, vertical = 0.dp)) {
+                Text("Inspect", style = MaterialTheme.typography.labelMedium)
+            }
+        }
         for (task in visible) {
             val icon = when (task.kind) {
+                "delegated" -> Icons.Outlined.AccountTree
                 "subagent" -> Icons.Outlined.Groups
                 "command" -> Icons.Outlined.Terminal
                 "monitor" -> Icons.Outlined.GraphicEq
@@ -1445,9 +1629,11 @@ private fun BackgroundActivity(tasks: List<BackgroundTaskView>, actions: Transcr
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(MaterialTheme.shapes.small)
-                    // One element either way: a button to its thread, or the task and what it is doing.
                     .then(
-                        if (child != null) Modifier.clickable(role = Role.Button, onClickLabel = "Open background thread") { actions.openThread(child) }
+                        if (child != null) Modifier.clickable(role = Role.Button, onClickLabel = "Inspect background task") {
+                            actions.send(Event.InspectBackgroundTask(task.id, child))
+                            actions.openTasks()
+                        }
                         else Modifier.semantics(mergeDescendants = true) {},
                     )
                     .padding(vertical = Space.xxs),
@@ -1459,16 +1645,23 @@ private fun BackgroundActivity(tasks: List<BackgroundTaskView>, actions: Transcr
                     Text(task.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(detail, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
-                if (child != null) {
+                if (task.durationLabel.isNotEmpty()) {
+                    Text(task.durationLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (task.canStop) {
+                    IconButton(onClick = { actions.send(Event.StopBackgroundTask(task.id, task.kind, task.childThreadId)) }, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Outlined.StopCircle, contentDescription = "Stop ${task.label}", modifier = Modifier.size(16.dp))
+                    }
+                } else if (child != null) {
                     Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                 }
             }
         }
-        if (tasks.size > previewCount) {
+        if (running.size > previewCount) {
             TextButton(onClick = { expanded = !expanded }) {
                 Icon(if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown, null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(Space.xs))
-                Text(if (expanded) "Show less" else "Show all ${tasks.size}")
+                Text(if (expanded) "Show less" else "Show all ${running.size}")
             }
         }
     }
@@ -1551,6 +1744,48 @@ private fun ParentBanner(parent: ThreadLinkView, canMergeBack: Boolean, actions:
     )
 }
 
+/** A folder with a fork's code, where Claude works without the folder's own settings until a person trusts it. */
+@Composable
+private fun UntrustedFolderCard(folder: com.crayen.domovoi.app.UntrustedFolderView, send: (Event) -> Unit, modifier: Modifier = Modifier) {
+    val uri = LocalUriHandler.current
+    var confirming by remember { mutableStateOf(false) }
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(Space.s)) {
+        Text(folder.title, style = MaterialTheme.typography.labelLarge)
+        Text(folder.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+            androidx.compose.material3.FilledTonalButton(onClick = { confirming = true }) { Text("Trust this folder") }
+            if (folder.url.isNotEmpty()) TextButton(onClick = { uri.openUri(folder.url) }) { Text("Pull request") }
+        }
+    }
+    if (confirming) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text("Trust this folder?") },
+            text = { Text(folder.confirmation) },
+            confirmButton = {
+                TextButton(onClick = { confirming = false; send(Event.TrustFolder(folder.folderPath)) }) { Text("Trust", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirming = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+/** Whether a claude.ai plan may pay for Claude's work, asked once. */
+@Composable
+fun SubscriptionChoiceCard(choice: com.crayen.domovoi.app.SubscriptionChoiceView, send: (Event) -> Unit, modifier: Modifier = Modifier) {
+    val uri = LocalUriHandler.current
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(Space.s)) {
+        Text(choice.title, style = MaterialTheme.typography.labelLarge)
+        Text(choice.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        TextButton(onClick = { uri.openUri(choice.url) }) { Text("Anthropic’s terms") }
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+            choice.choices.forEach { option ->
+                androidx.compose.material3.FilledTonalButton(onClick = { send(Event.SetSettingText(choice.key, option.value)) }) { Text(option.label) }
+            }
+        }
+    }
+}
+
 /** The last turn stopped on a usage limit: when it resets, and continuing (or snoozing) the thread then. */
 @Composable
 private fun UsageLimitBanner(resets: String, plan: String, actions: TranscriptActions) {
@@ -1574,14 +1809,15 @@ private fun UsageLimitBanner(resets: String, plan: String, actions: TranscriptAc
 }
 
 @Composable
-private fun DashedBubble(content: @Composable ColumnScope.() -> Unit) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-        Spacer(Modifier.width(48.dp))
+private fun DashedBubble(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        val shape = RoundedCornerShape(ChatMetrics.bubbleRadius)
+        val ink = MaterialTheme.colorScheme.onSurface
         Column(
-            Modifier
-                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
-                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.06f), RoundedCornerShape(20.dp))
-                .padding(horizontal = Space.l, vertical = Space.m),
+            Modifier.bubbleWidth()
+                .border(1.dp, ink.copy(alpha = 0.25f), shape)
+                .background(ink.copy(alpha = ChatMetrics.bubbleFill / 2), shape)
+                .padding(horizontal = ChatMetrics.bubblePadX, vertical = ChatMetrics.bubblePadY),
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(Space.s),
             content = content,
@@ -1591,7 +1827,8 @@ private fun DashedBubble(content: @Composable ColumnScope.() -> Unit) {
 
 @Composable
 private fun PendingSendRow(pending: PendingSendView, onCancel: () -> Unit) {
-    DashedBubble {
+    // A new turn, like a sent message.
+    DashedBubble(Modifier.padding(top = ChatMetrics.turnLead)) {
         Text(pending.text, style = MaterialTheme.typography.bodyLarge)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
             if (pending.state == "waiting") {
@@ -1697,21 +1934,31 @@ private fun WorkingRow(status: String, since: Long, activity: WorkingActivityVie
 
 @Composable
 private fun StoppedRow(retryBlocked: Boolean, onRetry: () -> Unit) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
-        Row(Modifier.padding(start = Space.m), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-            Icon(Icons.Outlined.StopCircle, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
-            Text("Stopped", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-            TextButton(onClick = onRetry, enabled = !retryBlocked) { Icon(Icons.Outlined.Refresh, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(Space.xs)); Text("Retry") }
-        }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+        Icon(Icons.Outlined.StopCircle, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(ChatMetrics.stepIcon))
+        Text("Stopped", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        TextButton(onClick = onRetry, enabled = !retryBlocked) { Icon(Icons.Outlined.Refresh, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(Space.xs)); Text("Retry") }
     }
 }
 
 @Composable
-private fun EmptyThreadHint(thread: ThreadPageView) {
+private fun EmptyThreadHint(thread: ThreadPageView, actions: TranscriptActions) {
+    val welcome = thread.bot?.welcome
+    if (welcome != null) {
+        BotWelcome(thread.bot!!, welcome, actions.send, actions.openProviders)
+        return
+    }
     // Read as one: where the thread runs and how.
     Column(Modifier.fillMaxWidth().padding(vertical = 64.dp).semantics(mergeDescendants = true) {}, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(Space.m)) {
-        Icon(Icons.Outlined.ChatBubbleOutline, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(40.dp))
-        Text(thread.projectTitle.ifEmpty { "New thread" }, style = MaterialTheme.typography.titleMedium)
+        val bot = thread.bot
+        if (bot != null) {
+            BotPicture(bot.botLook, bot.botPaused, 72.dp)
+            Text(bot.botName, style = MaterialTheme.typography.titleMedium)
+            Text("Say hello to start.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            Icon(Icons.Outlined.ChatBubbleOutline, null, tint = MaterialTheme.colorScheme.outline, modifier = Modifier.size(40.dp))
+            Text(thread.projectTitle.ifEmpty { "New thread" }, style = MaterialTheme.typography.titleMedium)
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(Space.m)) {
             thread.branch?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             if (thread.modelLabel.isNotEmpty()) Text(thread.modelLabel, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1779,48 +2026,462 @@ fun DiffFileHeader(file: DiffFileView, modifier: Modifier = Modifier) {
     }
 }
 
-/** A file's diff: one line each, green and red backgrounds; long-press asks about a line. */
+/** A file's diff: optional before/after image preview above syntax- and word-highlighted lines. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun DiffFileBody(file: DiffFileView, onLine: ((String) -> Unit)? = null) {
+fun DiffFileBody(
+    file: DiffFileView,
+    onLine: ((String) -> Unit)? = null,
+    wraps: Boolean = false,
+    onFetchLfs: (() -> Unit)? = null,
+    onOpenInFiles: (() -> Unit)? = null,
+) {
     val tints = LocalTints.current
+    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     Column(
-        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).background(MaterialTheme.colorScheme.surfaceContainerHighest)
-            .horizontalScroll(rememberScrollState()),
+        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).background(MaterialTheme.colorScheme.surfaceContainerHighest),
     ) {
-        file.hunks.forEach { hunk ->
-            Text(hunk.header, fontFamily = Mono, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Space.s, vertical = Space.xxs))
-            hunk.lines.forEach { line ->
-                val bg = when (line.kind) {
-                    DiffLineKind.ADD -> tints.success.copy(alpha = 0.16f)
-                    DiffLineKind.DEL -> MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
-                    else -> Color.Transparent
-                }
-                val mark = when (line.kind) { DiffLineKind.ADD -> "+"; DiffLineKind.DEL -> "−"; else -> " " }
-                val number = (line.newLine ?: line.oldLine)?.toString()?.padStart(4) ?: "    "
-                val asks = onLine != null && line.kind != DiffLineKind.NOTE
-                // Quoted into the thread's message.
-                val ask = {
-                    val place = (line.newLine ?: line.oldLine)?.let { "${file.path}:$it" } ?: file.path
-                    val marker = when (line.kind) { DiffLineKind.ADD -> "+"; DiffLineKind.DEL -> "-"; else -> " " }
-                    onLine?.invoke("`$place`\n```\n$marker${line.text}\n```\n")
-                    Unit
-                }
-                Text(
-                    "$number $mark ${line.text}",
-                    fontFamily = Mono, fontSize = 12.sp, softWrap = false,
-                    modifier = Modifier.background(bg).padding(horizontal = Space.s)
-                        // The colour and the sign as a word ("Added, line 12: …"); asking about the line is also an action, with no long press.
-                        .then(
-                            if (asks || line.kind == DiffLineKind.ADD || line.kind == DiffLineKind.DEL) Modifier.semantics {
-                                spokenDiffLine(line.kind, line.newLine ?: line.oldLine, line.text)?.let { contentDescription = it }
-                                if (asks) customActions = listOf(CustomAccessibilityAction("Ask about this line") { ask(); true })
-                            } else Modifier,
+        file.images?.let { images ->
+            DiffImagePreview(
+                path = file.path,
+                change = file.change,
+                images = images,
+                onFetchLfs = onFetchLfs,
+                onOpenInFiles = onOpenInFiles,
+            )
+            if (file.hunks.isNotEmpty()) {
+                HorizontalDivider()
+            }
+        }
+        if (file.hunks.isNotEmpty()) {
+            val syntaxColors = mapOf(
+                SyntaxKind.KEYWORD to highlightColor("keyword"),
+                SyntaxKind.STRING to highlightColor("string"),
+                SyntaxKind.COMMENT to highlightColor("comment"),
+                SyntaxKind.NUMBER to highlightColor("number"),
+                SyntaxKind.TYPE to highlightColor("type"),
+                SyntaxKind.FUNCTION to highlightColor("function"),
+            )
+            val addWordBg = tints.success.copy(alpha = if (dark) 0.34f else 0.26f)
+            val delWordBg = MaterialTheme.colorScheme.error.copy(alpha = if (dark) 0.34f else 0.26f)
+            val maxNum = file.hunks.asSequence().flatMap { it.lines.asSequence() }
+                .mapNotNull { maxOf(it.oldLine ?: 0u, it.newLine ?: 0u).takeIf { n -> n > 0u } }
+                .maxOrNull() ?: 1u
+            val gutterChars = maxOf(maxNum.toString().length, 2)
+            val linesModifier = if (wraps) Modifier.fillMaxWidth() else Modifier.horizontalScroll(rememberScrollState())
+            Column(linesModifier) {
+                file.hunks.forEach { hunk ->
+                    if (hunk.header.isNotEmpty()) {
+                        Text(
+                            hunk.header,
+                            fontFamily = Mono,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.12f else 0.08f))
+                                .padding(horizontal = Space.s, vertical = Space.xxs),
                         )
-                        .then(if (asks) Modifier.combinedClickable(onClick = {}, onLongClickLabel = "Ask about this line", onLongClick = ask) else Modifier),
+                    }
+                    hunk.lines.forEach { line ->
+                        val bg = when (line.kind) {
+                            DiffLineKind.ADD -> tints.success.copy(alpha = if (dark) 0.14f else 0.11f)
+                            DiffLineKind.DEL -> MaterialTheme.colorScheme.error.copy(alpha = if (dark) 0.14f else 0.11f)
+                            else -> Color.Transparent
+                        }
+                        val mark = when (line.kind) { DiffLineKind.ADD -> "+"; DiffLineKind.DEL -> "−"; else -> " " }
+                        val markColor = when (line.kind) {
+                            DiffLineKind.ADD -> tints.success
+                            DiffLineKind.DEL -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        val number = (line.newLine ?: line.oldLine)?.toString()?.padStart(gutterChars) ?: " ".repeat(gutterChars)
+                        val asks = onLine != null && line.kind != DiffLineKind.NOTE
+                        val ask = {
+                            val place = (line.newLine ?: line.oldLine)?.let { "${file.path}:$it" } ?: file.path
+                            val marker = when (line.kind) { DiffLineKind.ADD -> "+"; DiffLineKind.DEL -> "-"; else -> " " }
+                            onLine?.invoke("`$place`\n```\n$marker${line.text}\n```\n")
+                            Unit
+                        }
+                        val styledText = remember(line, dark, syntaxColors, addWordBg, delWordBg) {
+                            styledDiffLine(line, syntaxColors, addWordBg, delWordBg)
+                        }
+                        Row(
+                            Modifier
+                                .then(if (wraps) Modifier.fillMaxWidth() else Modifier)
+                                .background(bg)
+                                .padding(horizontal = Space.s, vertical = 1.dp)
+                                .then(
+                                    if (asks || line.kind == DiffLineKind.ADD || line.kind == DiffLineKind.DEL) Modifier.semantics {
+                                        spokenDiffLine(line.kind, line.newLine ?: line.oldLine, line.text)?.let { contentDescription = it }
+                                        if (asks) customActions = listOf(CustomAccessibilityAction("Ask about this line") { ask(); true })
+                                    } else Modifier,
+                                )
+                                .then(if (asks) Modifier.combinedClickable(onClick = {}, onLongClickLabel = "Ask about this line", onLongClick = ask) else Modifier),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Text(
+                                number,
+                                fontFamily = Mono,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                softWrap = false,
+                            )
+                            Text(
+                                " $mark ",
+                                fontFamily = Mono,
+                                fontSize = 11.sp,
+                                color = markColor,
+                                softWrap = false,
+                            )
+                            Text(
+                                styledText,
+                                fontFamily = Mono,
+                                fontSize = 12.sp,
+                                softWrap = wraps,
+                                color = if (line.kind == DiffLineKind.NOTE) MaterialTheme.colorScheme.onSurfaceVariant else Color.Unspecified,
+                                modifier = if (wraps) Modifier.weight(1f) else Modifier,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun styledDiffLine(
+    line: DiffLineView,
+    syntaxColors: Map<SyntaxKind, Color?>,
+    addWordBg: Color,
+    delWordBg: Color,
+): AnnotatedString {
+    val raw = line.text
+    if (raw.isEmpty()) return AnnotatedString("")
+    val hasSyntax = line.syntax.isNotEmpty()
+    val hasWords = line.words.isNotEmpty() && (line.kind == DiffLineKind.ADD || line.kind == DiffLineKind.DEL)
+    if (!hasSyntax && !hasWords) {
+        return AnnotatedString(if ('\t' in raw) raw.replace("\t", "    ") else raw)
+    }
+    val u8Map = Utf8ToUtf16(raw)
+    val wordBg = if (line.kind == DiffLineKind.ADD) addWordBg else delWordBg
+    return buildAnnotatedString {
+        append(raw)
+        if (hasSyntax) {
+            for (span in line.syntax) {
+                val color = syntaxColors[span.kind]
+                val isComment = span.kind == SyntaxKind.COMMENT
+                if (color == null && !isComment) continue
+                val (s, e) = u8Map.range(span.start.toInt(), span.end.toInt()) ?: continue
+                addStyle(
+                    SpanStyle(
+                        color = color ?: Color.Unspecified,
+                        fontStyle = if (isComment) FontStyle.Italic else FontStyle.Normal,
+                    ),
+                    s,
+                    e,
                 )
             }
         }
+        if (hasWords) {
+            for (span in line.words) {
+                val (s, e) = u8Map.range(span.start.toInt(), span.end.toInt()) ?: continue
+                addStyle(SpanStyle(background = wordBg), s, e)
+            }
+        }
+    }
+}
+
+private class Utf8ToUtf16(text: String) {
+    private val u8: IntArray
+    private val u16: IntArray
+    private val totalU8: Int
+    private val totalU16: Int
+
+    init {
+        val bytes = ArrayList<Int>(text.length + 1).apply { add(0) }
+        val chars = ArrayList<Int>(text.length + 1).apply { add(0) }
+        var b = 0
+        var c = 0
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            b += when {
+                cp <= 0x7F -> 1
+                cp <= 0x7FF -> 2
+                cp <= 0xFFFF -> 3
+                else -> 4
+            }
+            c += charCount
+            bytes.add(b)
+            chars.add(c)
+            i += charCount
+        }
+        u8 = bytes.toIntArray()
+        u16 = chars.toIntArray()
+        totalU8 = b
+        totalU16 = c
+    }
+
+    fun range(start: Int, end: Int): Pair<Int, Int>? {
+        val s = start.coerceIn(0, totalU8)
+        val e = end.coerceIn(s, totalU8)
+        if (s >= e) return null
+        val ls = offset(s)
+        val le = offset(e)
+        return if (ls < le) ls to le else null
+    }
+
+    private fun offset(target: Int): Int {
+        if (totalU8 == totalU16) return target
+        var lo = 0
+        var hi = u8.lastIndex
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val v = u8[mid]
+            if (v == target) return u16[mid]
+            if (v < target) lo = mid + 1 else hi = mid - 1
+        }
+        return u16[hi.coerceIn(0, u16.lastIndex)]
+    }
+}
+
+@Composable
+private fun DiffImagePreview(
+    path: String,
+    change: DiffChangeKind,
+    images: DiffImagePairView,
+    onFetchLfs: (() -> Unit)?,
+    onOpenInFiles: (() -> Unit)?,
+) {
+    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    var fullscreen by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val needsLfsFetch = images.before?.lfs?.canFetch == true || images.after?.lfs?.canFetch == true
+    val sizeChanged = run {
+        val bw = images.before?.width
+        val bh = images.before?.height
+        val aw = images.after?.width
+        val ah = images.after?.height
+        bw != null && bh != null && aw != null && ah != null && (bw != aw || bh != ah)
+    }
+
+    Column(Modifier.fillMaxWidth().padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+        when {
+            images.loading && images.before?.url == null && images.after?.url == null -> {
+                Row(horizontalArrangement = Arrangement.spacedBy(Space.s), verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text("Loading image preview…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            images.error != null && images.before?.url == null && images.after?.url == null -> {
+                Text(images.error!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            else -> {
+                if (needsLfsFetch || sizeChanged || onOpenInFiles != null) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Space.s),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (needsLfsFetch) {
+                            Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(999.dp)) {
+                                Row(Modifier.padding(horizontal = Space.s, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Outlined.CloudDownload, null, Modifier.size(13.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                                    Text("Git LFS", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                                }
+                            }
+                            if (onFetchLfs != null) {
+                                TextButton(onClick = onFetchLfs) { Text("Fetch LFS Object") }
+                            }
+                        }
+                        if (sizeChanged) {
+                            Surface(color = LocalTints.current.caution.copy(alpha = 0.16f), shape = RoundedCornerShape(999.dp)) {
+                                Text(
+                                    "Dimensions changed",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = LocalTints.current.caution,
+                                    modifier = Modifier.padding(horizontal = Space.s, vertical = 2.dp),
+                                )
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (onOpenInFiles != null) {
+                            TextButton(onClick = onOpenInFiles) {
+                                Icon(Icons.Outlined.Description, null, Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Open in Files")
+                            }
+                        }
+                    }
+                }
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val stack = maxWidth < 360.dp
+                    if (stack) {
+                        Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                            DiffImageSideCard("Before", images.before, change, isBefore = true, sizeChanged = sizeChanged, dark = dark) { url ->
+                                fullscreen = "Before — ${path.substringAfterLast('/')}" to url
+                            }
+                            DiffImageSideCard("After", images.after, change, isBefore = false, sizeChanged = sizeChanged, dark = dark) { url ->
+                                fullscreen = "After — ${path.substringAfterLast('/')}" to url
+                            }
+                        }
+                    } else {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.m)) {
+                            Box(Modifier.weight(1f)) {
+                                DiffImageSideCard("Before", images.before, change, isBefore = true, sizeChanged = sizeChanged, dark = dark) { url ->
+                                    fullscreen = "Before — ${path.substringAfterLast('/')}" to url
+                                }
+                            }
+                            Box(Modifier.weight(1f)) {
+                                DiffImageSideCard("After", images.after, change, isBefore = false, sizeChanged = sizeChanged, dark = dark) { url ->
+                                    fullscreen = "After — ${path.substringAfterLast('/')}" to url
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fullscreen?.let { (title, url) ->
+        Dialog(onDismissRequest = { fullscreen = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
+                Column(Modifier.fillMaxSize()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = Space.m, vertical = Space.s),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { fullscreen = null }) { Icon(Icons.Outlined.Close, "Close") }
+                    }
+                    Box(Modifier.weight(1f).fillMaxWidth().clickable { fullscreen = null }, contentAlignment = Alignment.Center) {
+                        CheckerboardBackdrop(dark, Modifier.fillMaxSize())
+                        SubcomposeAsyncImage(
+                            model = url,
+                            contentDescription = title,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize().padding(Space.m),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiffImageSideCard(
+    title: String,
+    side: DiffImageSideView?,
+    change: DiffChangeKind,
+    isBefore: Boolean,
+    sizeChanged: Boolean,
+    dark: Boolean,
+    onOpen: (String) -> Unit,
+) {
+    val shape = RoundedCornerShape(8.dp)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Space.xxs)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.weight(1f))
+            if (side?.status == DiffImageStatus.READY) {
+                val meta = buildList {
+                    val w = side.width
+                    val h = side.height
+                    if (w != null && h != null && w > 0u && h > 0u) add("${w}×${h}")
+                    side.byteLength?.let { add(formatByteCount(it)) }
+                }.joinToString(" · ")
+                if (meta.isNotEmpty()) {
+                    Text(
+                        meta,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (sizeChanged) LocalTints.current.caution else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        val readyUrl = side?.url?.takeIf { side.status == DiffImageStatus.READY }
+        if (readyUrl != null) {
+            Surface(
+                shape = shape,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth().clip(shape).clickable(role = Role.Image) { onOpen(readyUrl) },
+            ) {
+                Box(Modifier.fillMaxWidth().heightIn(min = 72.dp, max = 260.dp), contentAlignment = Alignment.Center) {
+                    CheckerboardBackdrop(dark, Modifier.matchParentSize())
+                    SubcomposeAsyncImage(
+                        model = readyUrl,
+                        contentDescription = "$title image",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).padding(Space.xs),
+                        loading = { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) },
+                    )
+                }
+            }
+        } else {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = shape,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    diffImageUnavailable(side, change, isBefore),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(Space.m),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CheckerboardBackdrop(dark: Boolean, modifier: Modifier = Modifier) {
+    val light = if (dark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.04f)
+    val alt = if (dark) Color.White.copy(alpha = 0.11f) else Color.Black.copy(alpha = 0.09f)
+    Canvas(modifier) {
+        drawRect(light)
+        val cell = 10.dp.toPx()
+        var y = 0f
+        var row = 0
+        while (y < size.height) {
+            var x = if (row % 2 == 0) 0f else cell
+            while (x < size.width) {
+                drawRect(alt, topLeft = Offset(x, y), size = Size(cell, cell))
+                x += cell * 2f
+            }
+            y += cell
+            row++
+        }
+    }
+}
+
+private fun diffImageUnavailable(side: DiffImageSideView?, change: DiffChangeKind, isBefore: Boolean): String {
+    if (isBefore && change == DiffChangeKind.ADDED) return "No previous version"
+    if (!isBefore && change == DiffChangeKind.DELETED) return "Image deleted"
+    side ?: return if (isBefore) "No previous version" else "Image removed"
+    return when (side.status) {
+        DiffImageStatus.MISSING -> if (isBefore) "No previous version" else "Image deleted"
+        DiffImageStatus.LFSMISSING -> side.message ?: "Git LFS image is missing locally."
+        DiffImageStatus.LFSTOOLARGE -> side.message ?: "Git LFS image exceeds the 20 MiB preview limit."
+        DiffImageStatus.LFSUNREADABLE -> side.message ?: "Could not read the cached Git LFS image."
+        DiffImageStatus.TOOLARGE -> side.message ?: "Image exceeds the 20 MiB preview limit."
+        DiffImageStatus.UNREADABLE -> side.message ?: "Could not decode image preview."
+        DiffImageStatus.NOTIMAGE -> "Binary file has no image preview."
+        DiffImageStatus.READY -> "Loading…"
+    }
+}
+
+private fun formatByteCount(bytes: ULong): String {
+    val b = bytes.toDouble()
+    return when {
+        bytes < 1024u -> "$bytes B"
+        bytes < 1024u * 1024u -> String.format("%.1f KB", b / 1024.0)
+        else -> String.format("%.1f MB", b / (1024.0 * 1024.0))
     }
 }
 

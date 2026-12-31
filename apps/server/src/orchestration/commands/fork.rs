@@ -178,6 +178,7 @@ impl Orchestrator {
                     opens: Some(None),
                     deleted_at: None,
                     active_provider_thread_id: None,
+                    detected_workspace: None,
                     interaction_mode,
                     pull_requests,
                     guest_share,

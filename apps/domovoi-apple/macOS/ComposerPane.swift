@@ -73,7 +73,7 @@ struct ComposerPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {
-            if let delegates = core.view.thread?.delegates, !delegates.isEmpty {
+            if let delegates = core.view.page?.delegates, !delegates.isEmpty {
                 DelegatesStrip(delegates: delegates, send: { core.update($0) }, open: { core.update(.selectThread(threadId: $0)) })
                     .padding(.horizontal, Space.s)
             }
@@ -87,8 +87,11 @@ struct ComposerPane: View {
                 commandList(composer.slashCommands, sigil: "/", pick: { core.update(.pickSlashCommand(name: $0)) })
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
-            if composer.isNewThread { IssueComposerControls(core: core) }
+            if composer.isNewThread, composer.issueChip != nil {
+                IssueComposerControls(core: core, showAttachButton: false, showSheet: false)
+            }
             panel
+            if composer.isNewThread { place }
         }
         .padding(.horizontal, Space.gutter)
         .padding(.top, Space.xs)
@@ -122,6 +125,7 @@ struct ComposerPane: View {
             thumbnails = thumbnails.filter { names.contains($0.key) }
         }
         .onAppear { reload() }
+        .modifier(IssuePickerSheetHost(core: core))
         .task(id: attachError) {
             guard attachError != nil else { return }
             try? await Task.sleep(for: .seconds(4))
@@ -207,12 +211,11 @@ struct ComposerPane: View {
         // the bottom, so the + button sits as far from the bottom as the left.
         .padding([.horizontal, .top], Space.m)
         .padding(.bottom, Space.m - Space.xxs)
-        .glassPanel(in: shape, tint: planning ? Tint.plan.opacity(0.3) : nil)
+        .glassPanel(in: shape)
         .overlay {
-            // Plan mode shows in the panel's edge, not only its chip; a drag
-            // over it, in the accent colour.
+            // A drag over the panel shows in its edge.
             shape
-                .strokeBorder(dropTargeted ? Color.accentColor : Tint.plan.opacity(planning ? 0.55 : 0), lineWidth: dropTargeted ? 2 : 1)
+                .strokeBorder(Color.accentColor.opacity(dropTargeted ? 1 : 0), lineWidth: 2)
                 .allowsHitTesting(false)
         }
         .onDrop(of: [.fileURL, .image], isTargeted: $dropTargeted, perform: drop)
@@ -297,19 +300,37 @@ struct ComposerPane: View {
         // model's shorter effort list) through `core.view`.
         let composer = composer
         let planning = composer.interactionMode == "plan"
-        return GlassGroup(spacing: Space.xs) {
-            HStack(spacing: Space.xs) {
-                if composer.isNewThread { ProjectChip(core: core) }
-
+        return Group {
+            HStack(spacing: Space.xxs) {
                 if composer.showsInteractionMode || planning {
-                    ComposerChip(selected: planning, tint: Tint.plan, help: "Plan first, then act (⇧⇥)", action: { commands.togglePlan(core: core) }) {
+                    ComposerChip(tint: planning ? Tint.plan : nil, help: planning ? "Leave plan mode (⇧⇥)" : "Plan first, then act (⇧⇥)", action: { commands.togglePlan(core: core) }) {
                         Image(systemName: "list.bullet.clipboard")
                         Text("Plan").lineLimit(1).fixedSize()
+                        if planning { Image(systemName: "xmark").font(.caption2.weight(.semibold)) }
                     }
                     .accessibilityLabel("Plan first")
                     .accessibilityValue(planning ? "On" : "Off")
                     .accessibilityAddTraits(planning ? .isSelected : [])
                 }
+
+                let mode = composer.runtimeMode
+                let label = composer.runtimeModes.first { $0.value == mode }?.label ?? mode
+                ComposerChip(help: "Permissions: \(label)", action: { toggle(.permissions) }) {
+                    Image(systemName: ModeInfo.permissionIcon(mode))
+                        .foregroundStyle(mode == "full-access" ? AnyShapeStyle(Tint.caution) : AnyShapeStyle(.secondary))
+                    Text(ModeInfo.permissionShort(mode, label: label)).lineLimit(1).fixedSize()
+                }
+                .popover(isPresented: shown(.permissions), arrowEdge: .top) { OptionPopover(core: core, option: .permissions) }
+                .accessibilityLabel("Permissions")
+                .accessibilityValue(label)
+
+                ComposerChip(help: composer.selectedModel.map { "Model: \($0.label) (⌘⇧M)" } ?? "Model (⌘⇧M)", action: { toggle(.model) }) {
+                    Image(systemName: "cpu")
+                    Text(composer.selectedModel?.label ?? "Choose a model").lineLimit(1).fixedSize()
+                }
+                .popover(isPresented: shown(.model), arrowEdge: .top) { OptionPopover(core: core, option: .model) }
+                .accessibilityLabel("Model")
+                .accessibilityValue(composer.selectedModel?.label ?? "None")
 
                 if !composer.efforts.isEmpty || !composer.traits.isEmpty {
                     // Values only: the label closure runs after this body.
@@ -331,68 +352,75 @@ struct ComposerPane: View {
                     .accessibilityValue(label ?? "Default")
                 }
 
-                let mode = composer.runtimeMode
-                let label = composer.runtimeModes.first { $0.value == mode }?.label ?? mode
-                ComposerChip(selected: mode == "full-access", tint: Tint.caution, help: "Permissions: \(label)", action: { toggle(.permissions) }) {
-                    Image(systemName: ModeInfo.permissionIcon(mode))
-                    Text(ModeInfo.permissionShort(mode, label: label)).lineLimit(1).fixedSize()
-                }
-                .popover(isPresented: shown(.permissions), arrowEdge: .top) { OptionPopover(core: core, option: .permissions) }
-                .accessibilityLabel("Permissions")
-                .accessibilityValue(label)
-
-                ComposerChip(help: composer.selectedModel.map { "Model: \($0.label) (⌘⇧M)" } ?? "Model (⌘⇧M)", action: { toggle(.model) }) {
-                    Image(systemName: "cpu")
-                    Text(composer.selectedModel?.label ?? "Choose a model").lineLimit(1).fixedSize()
-                }
-                .popover(isPresented: shown(.model), arrowEdge: .top) { OptionPopover(core: core, option: .model) }
-                .accessibilityLabel("Model")
-                .accessibilityValue(composer.selectedModel?.label ?? "None")
-
                 if !composer.limitsChip.isEmpty {
                     // An account window nearly used up: which, and when it refills.
-                    ComposerChip(tint: Tint.caution, help: "Usage limits", action: { showingLimits.toggle() }) {
+                    ComposerChip(help: "Usage limits", action: { showingLimits.toggle() }) {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Tint.caution)
                         Text(composer.limitsChip).lineLimit(1).fixedSize()
                     }
                     .popover(isPresented: $showingLimits, arrowEdge: .top) {
-                        VStack(alignment: .leading, spacing: Space.m) {
-                            OptionHeader("Usage Limits", "gauge.with.dots.needle.67percent")
-                            LimitWindowsList(windows: composer.limits)
+                        ComposerLimitsPopover(windows: composer.limits) {
+                            showingLimits = false
+                            core.update(.showRoute(route: "limits"))
                         }
-                        .padding(Space.l)
-                        .frame(width: 300)
                     }
                     .accessibilityLabel("Usage limits")
                     .accessibilityValue(composer.limitsChip)
                 }
-
-                if composer.isNewThread, !composer.prWorktree.isEmpty {
-                    // Checked out from a pull request: the thread works there.
-                    HStack(spacing: Space.tight) {
-                        Image(systemName: "arrow.triangle.pull")
-                        Text(composer.prWorktree).lineLimit(1).fixedSize()
-                    }
-                    .font(.callout.weight(.medium))
-                    .padding(.horizontal, Space.s + Space.xxs)
-                    .frame(minHeight: 28)
-                    .glassChip()
-                    .help("The thread works in this pull request's worktree")
-                } else if composer.isNewThread {
-                    ComposerChip(help: "Where the thread works", action: { toggle(.workspace) }) {
-                        if composer.workspaceMode == "worktree" {
-                            Image(systemName: "arrow.triangle.branch")
-                            Text("Worktree · \(composer.baseBranch ?? "HEAD")").lineLimit(1).fixedSize()
-                        } else {
-                            Image(systemName: "folder")
-                            Text(composer.workspaceRequired ? "Choose workspace" : "Current checkout").lineLimit(1).fixedSize()
-                        }
-                    }
-                    .popover(isPresented: shown(.workspace), arrowEdge: .top) { OptionPopover(core: core, option: .workspace) }
-                }
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// Where a new thread works, in a quiet line under the panel: the project,
+    /// and its checkout, a worktree or a pull request's.
+    private var place: some View {
+        HStack(spacing: Space.xs) {
+            ProjectChip(core: core)
+            if !composer.prWorktree.isEmpty {
+                // Checked out from a pull request: the thread works there.
+                HStack(spacing: Space.tight) {
+                    Image(systemName: "arrow.triangle.pull")
+                    Text(composer.prWorktree).lineLimit(1).fixedSize()
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, Space.s)
+                .frame(minHeight: 28)
+                .help("The thread works in this pull request's worktree")
+            } else {
+                ComposerChip(help: "Where the thread works", action: { toggle(.workspace) }) {
+                    if composer.workspaceMode == "existing_worktree" {
+                        let selected = composer.existingWorktrees.first { $0.path == composer.existingWorktreePath }
+                        let label = selected.map { ($0.branch.isEmpty || $0.detached) ? "detached" : $0.branch } ?? "pick"
+                        Image(systemName: "square.stack.3d.up")
+                        Text("Existing · \(label)").lineLimit(1).fixedSize()
+                    } else if composer.workspaceMode == "worktree" {
+                        Image(systemName: "arrow.triangle.branch")
+                        Text("Worktree · \(composer.baseBranch ?? "HEAD")").lineLimit(1).fixedSize()
+                    } else {
+                        Image(systemName: "folder")
+                        Text(composer.workspaceRequired ? "Choose workspace" : "Current checkout").lineLimit(1).fixedSize()
+                    }
+                }
+                .popover(isPresented: shown(.workspace), arrowEdge: .top) { OptionPopover(core: core, option: .workspace) }
+            }
+            if composer.issueAvailable, composer.issueChip == nil, composer.prWorktree.isEmpty {
+                let disabledReason = composer.issueDisabledReason
+                let label = composer.issueReferenceInDraft ? "Attach issue from draft" : "Attach issue"
+                ComposerChip(help: disabledReason ?? "Attach an issue to this thread") {
+                    core.update(.openIssuePicker(projectId: nil, fromDraft: composer.issueReferenceInDraft))
+                } content: {
+                    Image(systemName: "number")
+                    Text(label).lineLimit(1).fixedSize()
+                }
+                .disabled(disabledReason != nil)
+                .accessibilityLabel(label)
+                .accessibilityHint(disabledReason ?? "")
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Space.xs)
     }
 
     private func toggle(_ option: ComposerOption) {
@@ -470,7 +498,7 @@ struct ComposerPane: View {
                     }
                     .foregroundStyle(.white)
                     .frame(width: 28, height: 28)
-                    .background(Circle().fill(planning ? Tint.plan : Color.accentColor))
+                    .background(Circle().fill(Color.accentColor))
                     .contentShape(Circle())
                     .opacity(composer.canSend || composer.sending ? 1 : 0.35)
                 }
@@ -528,9 +556,13 @@ struct ComposerPane: View {
             ForEach(Array(mention.items.enumerated()), id: \.offset) { index, item in
                 Button { core.update(.pickMention(id: item.id)) } label: {
                     HStack(spacing: Space.s) {
-                        Image(systemName: item.symbol)
-                            .foregroundStyle(item.kind == "model" ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
-                            .frame(width: 16)
+                        if let look = item.mentionLook {
+                            BotPicture(look: look, size: 16)
+                        } else {
+                            Image(systemName: item.symbol)
+                                .foregroundStyle(item.kind == "model" ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                                .frame(width: 16)
+                        }
                         Text(item.label)
                         Text(item.detail).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
                         Spacer(minLength: 0)
@@ -552,7 +584,7 @@ struct ComposerPane: View {
         }
         .font(.callout)
         .padding(Space.xs)
-        .glassPanel(in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        .mevGlassCard(cornerRadius: Radius.card)
     }
 
     /// Commands for a draft that is `/` and a word (or skills for `$` and a
@@ -594,7 +626,7 @@ struct ComposerPane: View {
         }
         .font(.callout)
         .padding(Space.xs)
-        .glassPanel(in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        .mevGlassCard(cornerRadius: Radius.card)
     }
 
     // MARK: Actions
@@ -767,9 +799,10 @@ private struct ProjectWatcher: View {
     }
 }
 
-/// A chip in the composer's row.
+/// A control in the composer's row: quiet text with an icon, in `tint` when
+/// the choice needs noticing. Never filled: the surface stays neutral.
 struct ComposerChip<Content: View>: View {
-    var selected = false
+    @Environment(\.isEnabled) private var isEnabled
     var tint: Color?
     let help: String
     let action: () -> Void
@@ -778,31 +811,29 @@ struct ComposerChip<Content: View>: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: Space.tight) { content() }
-                .font(.callout.weight(.medium))
+                .font(.callout)
                 .lineLimit(1)
-                .foregroundStyle(selected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
-                .padding(.horizontal, Space.s + Space.xxs)
+                .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.secondary))
+                .opacity(isEnabled ? 1 : 0.45)
+                .padding(.horizontal, Space.s)
                 .frame(minHeight: 28)
                 .contentShape(Capsule())
-                .hoverHighlight(14)
+                .modifier(ChipHover(enabled: isEnabled))
         }
         .buttonStyle(.plain)
-        .modifier(ChipSurface(selected: selected, tint: tint))
         .help(help)
     }
 }
 
-/// Glass for a chip; a solid fill in its tint when on, which reads at a
-/// glance where tinted glass stays faint.
-private struct ChipSurface: ViewModifier {
-    let selected: Bool
-    let tint: Color?
+private struct ChipHover: ViewModifier {
+    let enabled: Bool
 
+    @ViewBuilder
     func body(content: Content) -> some View {
-        if selected {
-            content.background(Capsule().fill((tint ?? .accentColor).gradient))
+        if enabled {
+            content.hoverHighlight(14)
         } else {
-            content.glassChip()
+            content
         }
     }
 }
@@ -823,7 +854,7 @@ private struct ProjectChip: View {
                 if let current { ProjectIconTile(icon: current.icon, size: 16, core: core) }
                 Text(current?.title ?? "Project").lineLimit(1)
             }
-            .frame(maxWidth: 200)
+            .layoutPriority(-1)
             .popover(isPresented: $open, arrowEdge: .top) {
                 // Its own view: its search and focus start fresh on each open.
                 ProjectPicker(
@@ -1040,6 +1071,34 @@ private struct OptionPopover: View {
             }
             row("New worktree", detail: "A separate checkout on its own branch, so this one stays untouched.", icon: "arrow.triangle.branch", chosen: composer.workspaceMode == "worktree") {
                 core.update(.setWorkspaceMode(mode: "worktree"))
+            }
+            row("Existing worktree", detail: "Work inside a checkout that already exists.", icon: "square.stack.3d.up", chosen: composer.workspaceMode == "existing_worktree") {
+                core.update(.setWorkspaceMode(mode: "existing_worktree"))
+            }
+            if composer.workspaceMode == "existing_worktree" {
+                OptionHeader("Choose worktree", "square.stack.3d.up").padding(.top, Space.s)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(composer.existingWorktrees, id: \.path) { wt in
+                        let name = (wt.branch.isEmpty || wt.detached) ? "detached" : wt.branch
+                        Button {
+                            core.update(.setExistingWorktree(path: wt.path, branch: (wt.branch.isEmpty || wt.detached) ? nil : wt.branch))
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(name).font(TypeRole.mono).lineLimit(1)
+                                    Text(wt.path).font(TypeRole.metaSmall).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                                }
+                                Spacer()
+                                if wt.path == composer.existingWorktreePath { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                            }
+                            .padding(.horizontal, Space.m)
+                            .padding(.vertical, Space.s)
+                            .contentShape(Rectangle())
+                            .hoverHighlight(Radius.chip)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
             if composer.workspaceMode == "worktree", !composer.branches.isEmpty {
                 OptionHeader("Start from", "arrow.triangle.branch").padding(.top, Space.s)

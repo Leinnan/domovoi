@@ -160,7 +160,9 @@ private struct HostTerminalRow: View {
     let entry: WorkspaceTerminalEntryView
 
     private var state: String? {
-        if !entry.running { return entry.exitCode.map { "ended (\($0))" } ?? "ended" }
+        if !entry.running {
+            return entry.restored ? "restored" : entry.exitCode.map { "ended (\($0))" } ?? "ended"
+        }
         return entry.open && entry.watching ? "watching" : nil
     }
 
@@ -177,6 +179,7 @@ private struct HostTerminalRow: View {
             HStack(spacing: Space.s) {
                 if entry.threadId != nil { Text("thread") }
                 if let state { Text(state) }
+                if let agent = entry.agent { Text(agent.label) }
                 Text(entry.subtitle).lineLimit(1).truncationMode(.head)
             }
             .font(TypeRole.meta)

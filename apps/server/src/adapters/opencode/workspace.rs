@@ -494,6 +494,8 @@ impl OpenCodeServer {
                 &id,
                 Work::Compaction {
                     before_token_count: None,
+                    after_token_count: None,
+                    summary: None,
                 },
                 TurnItemStatus::Running,
             );
@@ -520,6 +522,8 @@ impl OpenCodeServer {
             &id,
             Work::Compaction {
                 before_token_count: None,
+                after_token_count: None,
+                summary: None,
             },
             status,
         );

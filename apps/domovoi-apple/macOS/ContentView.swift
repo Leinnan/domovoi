@@ -71,6 +71,7 @@ struct ContentView: View {
 }
 
 struct MainView: View {
+    @Environment(\.openSettings) private var openSettings
     @ObservedObject var core: Core
     var addServer: () -> Void = {}
     @State private var columns = NavigationSplitViewVisibility.all
@@ -153,6 +154,14 @@ struct MainView: View {
         }
         .onChange(of: core.view.attentionCount, initial: true) { _, count in
             Platform.setAttentionBadge(count)
+        }
+        .modifier(BotSheets(core: core))
+        .environment(\.openProviders) {
+            SettingsTab.shared.selection = SettingsSectionKind.providers.rawValue
+            openSettings()
+        }
+        .environment(\.openLimits) {
+            core.update(.showRoute(route: "limits"))
         }
         .sheet(isPresented: Binding(
             get: { core.view.palette != nil },
@@ -282,7 +291,7 @@ private struct WindowMetricsReader: NSViewRepresentable {
 
 extension Core {
     /// The pages of a whole server: no thread's side panel or composer.
-    static let pageRoutes: Set<String> = ["issues", "pull-requests", "usage", "host-terminals"]
+    static let pageRoutes: Set<String> = ["issues", "pull-requests", "limits", "usage", "host-terminals", "bots"]
 }
 
 struct DetailView: View {
@@ -294,7 +303,7 @@ struct DetailView: View {
             StatusStrip(core: core)
             switch core.view.route {
             case "thread":
-                ThreadView(core: core)
+                ThreadView(core: core).modifier(ReadingModifier())
             case "issues":
                 IssueBrowser(core: core, openPullRequest: { key in
                     core.update(.showRoute(route: "pull-requests"))
@@ -302,12 +311,16 @@ struct DetailView: View {
                 })
             case "pull-requests":
                 PullRequestBrowser(core: core)
+            case "limits":
+                LimitsPage(core: core)
             case "usage":
                 UsagePage(core: core)
             case "host-terminals":
                 HostTerminalsPage(core: core)
+            case "bots":
+                BotsPage(core: core)
             default:
-                NewThreadView(core: core)
+                NewThreadView(core: core).modifier(ReadingModifier())
             }
         }
         // Toasts under the toolbar, in the column they're about: never over

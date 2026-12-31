@@ -15,7 +15,6 @@
     reason = "the DevTools protocol: JSON commands, results and events"
 )]
 
-use cdp_tungstenite::tungstenite::Message;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -23,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 /// How long a command may take before its caller stops waiting.
@@ -69,11 +69,11 @@ impl Cdp {
             .await
             .map_err(|e| CdpError::Connect(e.to_string()))?;
         let url = format!("ws://127.0.0.1:{port}{path}");
-        let mut config = cdp_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+        let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
         // Full-page screenshots of a large page arrive as one message.
         config.max_message_size = Some(256 << 20);
         config.max_frame_size = Some(256 << 20);
-        let (socket, _) = cdp_tungstenite::client_async_with_config(url, stream, Some(config))
+        let (socket, _) = tokio_tungstenite::client_async_with_config(url, stream, Some(config))
             .await
             .map_err(|e| CdpError::Connect(e.to_string()))?;
         let (mut sink, mut source) = socket.split();

@@ -2,6 +2,7 @@
 //! thread, and sends its first message.
 
 use super::{Effect, LaunchFailure, LaunchRefusal, Orchestrator, now};
+use crate::claude_acp::background::Behind;
 use crate::orchestration::events::enc;
 use domovoi_model::typed::command::{InitialMessage, MessageDispatch};
 use domovoi_model::typed::{
@@ -14,18 +15,17 @@ use domovoi_model::typed::{
 pub type LaunchResult = ThreadLaunchResult;
 
 impl Orchestrator {
-    /// `orchestration.launchThread`: create the thread, then dispatch its initial message.
-    /// A launch the server makes by itself, which no one attends
-    /// ([`Orchestrator::launch_thread_attended`] says otherwise).
+    /// [`Orchestrator::launch_thread_attended`], attended by no one.
+    #[cfg(test)]
     pub async fn launch_thread(
         &self,
         input: ThreadLaunchInput,
     ) -> Result<LaunchResult, LaunchFailure> {
-        self.launch_thread_on_issue(input, None, false).await
+        self.launch_thread_attended(input, false).await
     }
 
-    /// [`Orchestrator::launch_thread`]; `attended` when a person is behind
-    /// the launch: they made it from an app, or an agent did while working
+    /// `orchestration.launchThread`: create the thread, then dispatch its
+    /// initial message; `attended` when a person is behind the launch: they made it from an app, or an agent did while working
     /// on what they sent (`Run::attended`).
     pub async fn launch_thread_attended(
         &self,
@@ -33,6 +33,22 @@ impl Orchestrator {
         attended: bool,
     ) -> Result<LaunchResult, LaunchFailure> {
         self.launch_thread_on_issue(input, None, attended).await
+    }
+
+    /// [`Orchestrator::launch_thread_attended`] for a scheduled task's run.
+    pub async fn launch_thread_behind(
+        &self,
+        input: ThreadLaunchInput,
+        behind: Behind,
+    ) -> Result<LaunchResult, LaunchFailure> {
+        let (command_id, project_id) = (input.command_id.clone(), input.project_id.clone());
+        self.launch(input, None, behind, false, None)
+            .await
+            .map_err(|refusal| LaunchFailure {
+                command_id: Some(command_id),
+                project_id: Some(project_id),
+                refusal,
+            })
     }
 
     /// A launch with the issue its thread is started on already read
@@ -57,7 +73,7 @@ impl Orchestrator {
         restore_options: bool,
     ) -> Result<LaunchResult, LaunchFailure> {
         let (command_id, project_id) = (input.command_id.clone(), input.project_id.clone());
-        self.launch(input, issue, attended, restore_options, None)
+        self.launch(input, issue, attended.into(), restore_options, None)
             .await
             .map_err(|refusal| LaunchFailure {
                 command_id: Some(command_id),
@@ -79,7 +95,7 @@ impl Orchestrator {
         messages: &[crate::agent_sessions::ThreadMessage],
         truncated: bool,
     ) -> Result<LaunchResult, LaunchRefusal> {
-        self.launch(input, None, true, false, Some((messages, truncated)))
+        self.launch(input, None, true.into(), false, Some((messages, truncated)))
             .await
     }
 
@@ -87,7 +103,7 @@ impl Orchestrator {
         &self,
         mut input: ThreadLaunchInput,
         issue: Option<MessageIssue>,
-        attended: bool,
+        behind: Behind,
         restore_options: bool,
         machine_history: Option<(&[crate::agent_sessions::ThreadMessage], bool)>,
     ) -> Result<LaunchResult, LaunchRefusal> {
@@ -243,6 +259,8 @@ impl Orchestrator {
             interaction_mode: input.interaction_mode.clone(),
             branch,
             worktree_path,
+            worktree_adopted: None,
+            detected_workspace: None,
             base_branch,
             linked_pull_request: None,
             pull_requests: Some(vec![]),
@@ -290,6 +308,7 @@ impl Orchestrator {
             pin_order_key: None,
             active_order_key: None,
             tags: None,
+            tag_ids: None,
             last_visited_at: Some(None),
             opens: None,
             title_regeneration: None,
@@ -312,7 +331,7 @@ impl Orchestrator {
                 thread.model_selection =
                     self.restore_model_options(&thread.model_selection, None, Some(catalog))?;
             }
-            self.launch_records(&input, thread, issue, attended, machine_history)
+            self.launch_records(&input, thread, issue, behind, machine_history)
         })
     }
 
@@ -322,7 +341,7 @@ impl Orchestrator {
         input: &ThreadLaunchInput,
         thread: AppThread,
         issue: Option<MessageIssue>,
-        attended: bool,
+        behind: Behind,
         machine_history: Option<(&[crate::agent_sessions::ThreadMessage], bool)>,
     ) -> Result<LaunchResult, LaunchRefusal> {
         let (command_id, thread_id) = (&input.command_id, thread.id.clone());
@@ -383,7 +402,8 @@ impl Orchestrator {
                 creation_source,
             );
             first.attachments = message.attachments.clone();
-            first.attended = attended.then_some(true);
+            first.attended = behind.attended.then_some(true);
+            first.plan_allowed = behind.plan_allowed.then_some(true);
             first.output_schema = message.output_schema.clone();
             // The issue's title is the thread's: nothing is generated over it.
             first.title_seed = (input.generate_title == Some(true) && issue.is_none())

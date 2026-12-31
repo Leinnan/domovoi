@@ -1,5 +1,12 @@
 package com.crayen.domovoi.ui.thread
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.semantics.Role
 import android.content.Intent
 import android.content.res.Configuration
 import android.provider.Settings
@@ -23,7 +30,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -306,7 +312,11 @@ fun Composer(core: Core, modifier: Modifier = Modifier, manageModels: () -> Unit
                     SuggestionChip(
                         onClick = { core.update(Event.PickMention(item.id)) },
                         label = { Text(item.label) },
-                        icon = { Icon(mentionIcon(item.kind), null, modifier = Modifier.size(16.dp)) },
+                        icon = {
+                            val look = item.mentionLook
+                            if (look != null) com.crayen.domovoi.ui.common.BotPicture(look, false, 18.dp)
+                            else Icon(mentionIcon(item.kind), null, modifier = Modifier.size(16.dp))
+                        },
                         modifier = Modifier.semantics { contentDescription = item.spoken() },
                         colors = if (highlighted) SuggestionChipDefaults.suggestionChipColors(
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
@@ -353,11 +363,10 @@ fun Composer(core: Core, modifier: Modifier = Modifier, manageModels: () -> Unit
                 }
             }
         }
-        val border by animateColorAsState(if (planning) tints.plan.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), label = "border")
         Surface(
-            color = if (planning) tints.planContainer.copy(alpha = 0.45f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = MaterialTheme.shapes.extraLarge,
-            border = BorderStroke(1.dp, border),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
             tonalElevation = 2.dp,
         ) {
             Column(Modifier.padding(Space.m), verticalArrangement = Arrangement.spacedBy(Space.s)) {
@@ -511,7 +520,7 @@ fun Composer(core: Core, modifier: Modifier = Modifier, manageModels: () -> Unit
                 if (large) ModeChips(composer, wrap = true, open = { options = it }, showLimits = { limitsList = true }, togglePlan = togglePlan)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
                     Box {
-                        FilledTonalIconButton(onClick = { addMenu = true }, modifier = Modifier.size(36.dp)) { Icon(Icons.Outlined.Add, "Attach") }
+                        FilledTonalIconButton(onClick = { addMenu = true }, modifier = Modifier.size(36.dp)) { Icon(Icons.Outlined.Add, "Add and options") }
                         DropdownMenu(expanded = addMenu, onDismissRequest = { addMenu = false }) {
                             DropdownMenuItem(text = { Text("Photos") }, leadingIcon = { Icon(Icons.Outlined.Image, null) }, onClick = {
                                 addMenu = false
@@ -543,6 +552,14 @@ fun Composer(core: Core, modifier: Modifier = Modifier, manageModels: () -> Unit
                                 })
                             }
                             HorizontalDivider()
+                            if (composer.showsInteractionMode || planning) {
+                                DropdownMenuItem(
+                                    text = { Text("Plan first") }, leadingIcon = { Icon(Icons.Outlined.Checklist, null) },
+                                    trailingIcon = { if (planning) Icon(Icons.Outlined.Check, null) },
+                                    modifier = Modifier.semantics { stateDescription = if (planning) "On" else "Off" },
+                                    onClick = { addMenu = false; togglePlan() },
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("Stash draft") }, leadingIcon = { Icon(Icons.Outlined.Inventory2, null) },
                                 enabled = field.text.isNotBlank(),
@@ -566,7 +583,6 @@ fun Composer(core: Core, modifier: Modifier = Modifier, manageModels: () -> Unit
                     ActionButtons(
                         composer = composer,
                         typed = field.text.isNotBlank(),
-                        planning = planning,
                         onStop = { core.update(Event.Interrupt) },
                         onForceStop = { core.update(Event.ForceStop) },
                         onSteer = { finishSend(Event.Steer) },
@@ -671,71 +687,72 @@ private fun ProviderNotice(composer: ComposerView, checkAgain: () -> Unit) {
 }
 
 /**
- * Plan toggles in place; effort, permissions and model open the options sheet.
+ * Permissions, model and effort as quiet controls that open the options sheet.
+ * Plan mode leads them while it is on, with a way out; the + menu turns it on.
  * A screen reader hears each as what it sets and what it is set to ("Model,
- * Sonnet"), as on the iPhone: the chips draw only the value.
+ * Sonnet"), as on the iPhone: the controls draw only the value.
  */
 @Composable
 private fun ModeChips(composer: ComposerView, wrap: Boolean, open: (ComposerOption) -> Unit, showLimits: () -> Unit, togglePlan: () -> Unit) {
     val tints = LocalTints.current
-    val planning = composer.interactionMode == "plan"
-    val chips: @Composable () -> Unit = {
-        if (composer.showsInteractionMode || planning) {
-            FilterChip(
-                selected = planning, onClick = togglePlan,
-                label = { Text("Plan") },
-                leadingIcon = { Icon(Icons.Outlined.Checklist, null, modifier = Modifier.size(16.dp)) },
-                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = tints.planContainer, selectedLabelColor = tints.plan, selectedLeadingIconColor = tints.plan),
-                modifier = Modifier.semantics { contentDescription = "Plan first"; stateDescription = if (planning) "On" else "Off" },
-            )
-        }
-        if (composer.efforts.isNotEmpty()) {
-            val label = composer.efforts.firstOrNull { it.value == composer.selectedEffort }?.label
-            val name = composer.effortLabel.ifEmpty { "Effort" }
-            AssistChip(
-                onClick = { open(ComposerOption.Effort) }, label = { Text(label ?: "Effort") }, leadingIcon = { Icon(Icons.Outlined.Speed, null, modifier = Modifier.size(16.dp)) },
-                modifier = Modifier.semantics { contentDescription = name; stateDescription = label ?: "Default" },
-            )
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    val chips: @Composable (Boolean) -> Unit = { roomy ->
+        if (composer.interactionMode == "plan") {
+            QuietChip("Plan first", "On", togglePlan) {
+                Text("Plan", color = tints.plan)
+                Icon(Icons.Outlined.Close, null, tint = tints.plan, modifier = Modifier.size(14.dp))
+            }
         }
         val mode = composer.runtimeMode
         val modeLabel = composer.runtimeModes.firstOrNull { it.value == mode }?.label ?: mode
-        FilterChip(
-            selected = mode == "full-access", onClick = { open(ComposerOption.Permissions) },
-            label = { Text(ModeInfo.permissionShort(mode, modeLabel)) },
-            leadingIcon = { Icon(ModeInfo.permissionIcon(mode), null, modifier = Modifier.size(16.dp)) },
-            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = tints.caution.copy(alpha = 0.18f), selectedLabelColor = tints.caution, selectedLeadingIconColor = tints.caution),
-            // The mode in full ("Ask before running"), where the chip abbreviates; said in place of "selected", which here only means full access.
-            modifier = Modifier.semantics { contentDescription = "Permissions"; stateDescription = modeLabel },
-        )
+        // The mode in full ("Ask before running"), where the control abbreviates or shows only its icon.
+        QuietChip("Permissions", modeLabel, { open(ComposerOption.Permissions) }) {
+            Icon(ModeInfo.permissionIcon(mode), null, tint = if (mode == "full-access") tints.caution else quiet, modifier = Modifier.size(18.dp))
+            if (roomy) Text(ModeInfo.permissionShort(mode, modeLabel), maxLines = 1)
+        }
         val model = composer.selectedModel?.label
-        AssistChip(
-            onClick = { open(ComposerOption.Model) },
-            label = { Text(model ?: "Model", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            leadingIcon = { Icon(Icons.Outlined.Memory, null, modifier = Modifier.size(16.dp)) },
-            modifier = Modifier.semantics { contentDescription = "Model"; stateDescription = model ?: "None" },
-        )
+        QuietChip("Model", model ?: "None", { open(ComposerOption.Model) }) {
+            Text(model ?: "Model", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (composer.efforts.isNotEmpty()) {
+            val label = composer.efforts.firstOrNull { it.value == composer.selectedEffort }?.label
+            QuietChip(composer.effortLabel.ifEmpty { "Effort" }, label ?: "Default", { open(ComposerOption.Effort) }) {
+                Text(label ?: "Effort", maxLines = 1)
+            }
+        }
         // An account window nearly used up.
         if (composer.limitsChip.isNotEmpty()) {
-            val limits = composer.limitsChip
-            AssistChip(
-                onClick = showLimits,
-                label = { Text(limits, maxLines = 1) },
-                leadingIcon = { Icon(Icons.Outlined.Warning, null, tint = tints.caution, modifier = Modifier.size(16.dp)) },
-                colors = AssistChipDefaults.assistChipColors(containerColor = tints.caution.copy(alpha = 0.12f), labelColor = tints.caution),
-                border = null,
-                modifier = Modifier.semantics { contentDescription = "Usage limits"; stateDescription = limits },
-            )
+            QuietChip("Usage limits", composer.limitsChip, showLimits) {
+                Icon(Icons.Outlined.Warning, null, tint = tints.caution, modifier = Modifier.size(16.dp))
+                Text(composer.limitsChip, maxLines = 1)
+            }
         }
     }
-    // Large text (`wrap`): over as many lines as they need; otherwise one line that scrolls.
-    if (wrap) FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.xs)) { chips() }
-    else Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Space.xs)) { chips() }
+    // Large text (`wrap`): over as many lines as they need; otherwise one line, the permission's name dropping out first.
+    if (wrap) FlowRow(Modifier.fillMaxWidth()) { chips(true) }
+    else BoxWithConstraints {
+        val roomy = maxWidth >= 360.dp
+        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) { chips(roomy) }
+    }
+}
+
+/** One control in the composer's row: muted text with no fill, a full touch target tall. */
+@Composable
+private fun QuietChip(name: String, value: String, onClick: () -> Unit, content: @Composable () -> Unit) {
+    Row(
+        Modifier.clip(MaterialTheme.shapes.small).clickable(role = Role.Button, onClick = onClick)
+            .semantics(mergeDescendants = true) { contentDescription = name; stateDescription = value }
+            .heightIn(min = 48.dp).padding(horizontal = Space.s),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Space.xs),
+    ) {
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant, LocalTextStyle provides MaterialTheme.typography.labelLarge) { content() }
+    }
 }
 
 /** Send, a spinner while it goes out, or Stop while a turn runs; typed during a turn, Steer and Send (queues) beside a small Stop. */
 @Composable
-private fun ActionButtons(composer: ComposerView, typed: Boolean, planning: Boolean, onStop: () -> Unit, onForceStop: () -> Unit, onSteer: () -> Unit, onSend: () -> Unit) {
-    val tints = LocalTints.current
+private fun ActionButtons(composer: ComposerView, typed: Boolean, onStop: () -> Unit, onForceStop: () -> Unit, onSteer: () -> Unit, onSend: () -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) {
         // Stop was asked and the turn goes on: end it for good.
         if (composer.canForceStop) {
@@ -757,7 +774,6 @@ private fun ActionButtons(composer: ComposerView, typed: Boolean, planning: Bool
             FilledIconButton(
                 onClick = onSend,
                 enabled = composer.canSend,
-                colors = if (planning) IconButtonDefaults.filledIconButtonColors(containerColor = tints.plan, contentColor = tints.onPlan) else IconButtonDefaults.filledIconButtonColors(),
                 // While it goes out the arrow gives way to a spinner, which has no name of its own.
                 modifier = Modifier.size(40.dp).then(if (composer.sending) Modifier.semantics { contentDescription = "Sending" } else Modifier),
             ) {

@@ -9,6 +9,8 @@
 use domovoi_desktop_host::prefs::ThemeLook;
 use raven::*;
 
+use super::chat_metrics as metrics;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemeConfig {
     pub look: ThemeLook,
@@ -176,7 +178,7 @@ pub fn apply(config: ThemeConfig) {
         metric(R_METRIC_PADDING_X, 10.0);
         metric(R_METRIC_PADDING_Y, 5.0);
         metric(R_METRIC_SPACING, 6.0);
-        metric(R_METRIC_SCROLLBAR_SIZE, 6.0);
+        metric(R_METRIC_SCROLLBAR_SIZE, super::widgets::SCROLLBAR_SIZE);
         metric(R_METRIC_ROW_HEIGHT, 32.0);
         metric(R_METRIC_INDENT, 14.0);
         metric(R_METRIC_SPLITTER_SIZE, 4.0);
@@ -276,31 +278,9 @@ pub fn apply(config: ThemeConfig) {
         Some(c"Border"),
         Some(c"composer"),
         R_METRIC_CORNER_RADIUS,
-        14.0,
+        metrics::COMPOSER_RADIUS,
     );
     style_material(Some(c"Border"), Some(c"composer"), surface_material);
-
-    style_color(
-        Some(c"Border"),
-        Some(c"composer-plan"),
-        R_COLOR_PANEL,
-        if dark { 0x211930 } else { 0xF5F0FF },
-        card_alpha,
-    );
-    style_color(
-        Some(c"Border"),
-        Some(c"composer-plan"),
-        R_COLOR_BORDER,
-        if dark { 0xA855F7 } else { 0x9333EA },
-        0.55,
-    );
-    style_metric(
-        Some(c"Border"),
-        Some(c"composer-plan"),
-        R_METRIC_CORNER_RADIUS,
-        14.0,
-    );
-    style_material(Some(c"Border"), Some(c"composer-plan"), surface_material);
 
     style_rgba(
         Some(c"Border"),
@@ -318,7 +298,7 @@ pub fn apply(config: ThemeConfig) {
         Some(c"Border"),
         Some(c"activity-card"),
         R_METRIC_CORNER_RADIUS,
-        10.0,
+        metrics::BLOCK_RADIUS,
     );
     style_material(Some(c"Border"), Some(c"activity-card"), surface_material);
 
@@ -338,29 +318,28 @@ pub fn apply(config: ThemeConfig) {
         Some(c"Border"),
         Some(c"tool-output-card"),
         R_METRIC_CORNER_RADIUS,
-        10.0,
+        metrics::BLOCK_RADIUS,
     );
     style_material(Some(c"Border"), Some(c"tool-output-card"), surface_material);
 
-    style_color(
+    // Neutral like the other cards: its icon says it is a plan.
+    style_rgba(
         Some(c"Border"),
         Some(c"plan-card"),
         R_COLOR_PANEL,
-        if dark { 0x211930 } else { 0xF5F0FF },
-        card_alpha,
+        p.elevated.with_alpha(card_alpha),
     );
-    style_color(
+    style_rgba(
         Some(c"Border"),
         Some(c"plan-card"),
         R_COLOR_BORDER,
-        if dark { 0xA855F7 } else { 0x9333EA },
-        0.45,
+        p.border.with_alpha(border_alpha),
     );
     style_metric(
         Some(c"Border"),
         Some(c"plan-card"),
         R_METRIC_CORNER_RADIUS,
-        14.0,
+        metrics::CARD_RADIUS,
     );
     style_material(Some(c"Border"), Some(c"plan-card"), surface_material);
 
@@ -395,35 +374,15 @@ pub fn apply(config: ThemeConfig) {
         Some(c"Border"),
         Some(c"user-message"),
         R_COLOR_BORDER,
-        p.control_border.with_alpha(border_alpha),
+        p.border.with_alpha(0.0),
     );
     style_metric(
         Some(c"Border"),
         Some(c"user-message"),
         R_METRIC_CORNER_RADIUS,
-        12.0,
+        metrics::BUBBLE_RADIUS,
     );
     style_material(Some(c"Border"), Some(c"user-message"), surface_material);
-
-    style_rgba(
-        Some(c"Border"),
-        Some(c"diff-summary"),
-        R_COLOR_PANEL,
-        p.diff_bar.with_alpha(card_alpha),
-    );
-    style_rgba(
-        Some(c"Border"),
-        Some(c"diff-summary"),
-        R_COLOR_BORDER,
-        p.border.with_alpha(border_alpha),
-    );
-    style_metric(
-        Some(c"Border"),
-        Some(c"diff-summary"),
-        R_METRIC_CORNER_RADIUS,
-        8.0,
-    );
-    style_material(Some(c"Border"), Some(c"diff-summary"), surface_material);
 
     style_rgba(
         Some(c"Border"),
@@ -493,26 +452,6 @@ pub fn apply(config: ThemeConfig) {
     style_metric(Some(c"Border"), Some(c"card"), R_METRIC_CORNER_RADIUS, 12.0);
     style_material(Some(c"Border"), Some(c"card"), surface_material);
 
-    style_rgba(
-        Some(c"Border"),
-        Some(c"working-callout"),
-        R_COLOR_PANEL,
-        p.elevated.with_alpha(card_alpha),
-    );
-    style_rgba(
-        Some(c"Border"),
-        Some(c"working-callout"),
-        R_COLOR_BORDER,
-        p.border.with_alpha(border_alpha),
-    );
-    style_metric(
-        Some(c"Border"),
-        Some(c"working-callout"),
-        R_METRIC_CORNER_RADIUS,
-        14.0,
-    );
-    style_material(Some(c"Border"), Some(c"working-callout"), surface_material);
-
     style_color(
         Some(c"Border"),
         Some(c"plain"),
@@ -562,7 +501,14 @@ pub fn apply(config: ThemeConfig) {
         (c"row-detail-on-accent", p.selected_detail),
         (c"row-status", p.secondary),
         (c"row-status-failed", p.danger),
-        (c"row-status-plan", p.link),
+        (
+            c"row-status-plan",
+            Rgba::from_hex(if dark { 0xC4B5FD } else { 0x7E22CE }, 1.0),
+        ),
+        (
+            c"row-status-caution",
+            Rgba::from_hex(if dark { 0xFB923C } else { 0xC2410C }, 1.0),
+        ),
         (c"row-status-on-accent", p.selected_detail),
         (c"section-title", p.secondary),
         (c"section-title-on-accent", p.selected_text),
@@ -588,6 +534,27 @@ pub fn apply(config: ThemeConfig) {
         ),
         (c"diff-marker-del", p.danger),
         (c"diff-line-ctx-text", p.secondary),
+        (c"diff-syn-comment", p.muted),
+        (
+            c"diff-syn-string",
+            Rgba::from_hex(if dark { 0xFFA14F } else { 0xC4501E }, 1.0),
+        ),
+        (
+            c"diff-syn-keyword",
+            Rgba::from_hex(if dark { 0xFF7AB2 } else { 0xAD3DA4 }, 1.0),
+        ),
+        (
+            c"diff-syn-number",
+            Rgba::from_hex(if dark { 0x8FB8FF } else { 0x1C4FD6 }, 1.0),
+        ),
+        (
+            c"diff-syn-type",
+            Rgba::from_hex(if dark { 0x6ED6CA } else { 0x0B7A70 }, 1.0),
+        ),
+        (
+            c"diff-syn-function",
+            Rgba::from_hex(if dark { 0xB5A3FF } else { 0x5B3CC4 }, 1.0),
+        ),
         (c"diff-meta-zero", p.muted),
         (c"issue-number", p.link),
         (
@@ -665,6 +632,21 @@ pub fn apply(config: ThemeConfig) {
     style_metric(Some(c"Button"), Some(c"chip"), R_METRIC_PADDING_X, 8.0);
     style_metric(Some(c"Button"), Some(c"chip"), R_METRIC_PADDING_Y, 3.0);
 
+    // The composer's controls: quiet text, in colour only for plan mode.
+    style_rgba(
+        Some(c"Button"),
+        Some(c"chip-quiet"),
+        R_COLOR_TEXT,
+        p.secondary,
+    );
+    style_color(
+        Some(c"Button"),
+        Some(c"chip-plan"),
+        R_COLOR_TEXT,
+        if dark { 0xC084FC } else { 0x7E22CE },
+        1.0,
+    );
+
     style_color(
         Some(c"Button"),
         Some(c"plan-on"),
@@ -706,35 +688,33 @@ pub fn apply(config: ThemeConfig) {
         Some(c"Button"),
         Some(c"plan-pill"),
         R_COLOR_CONTROL,
-        if dark { 0x3B1D5E } else { 0xF3E8FF },
-        card_alpha,
+        0x000000,
+        0.0,
     );
-    style_color(
+    style_rgba(
         Some(c"Button"),
         Some(c"plan-pill"),
         R_COLOR_CONTROL_HOVERED,
-        if dark { 0x4C257A } else { 0xE9D5FF },
-        1.0,
+        p.hover,
     );
-    style_color(
+    style_rgba(
         Some(c"Button"),
         Some(c"plan-pill"),
         R_COLOR_CONTROL_PRESSED,
-        if dark { 0x2E164A } else { 0xD8B4FE },
-        1.0,
+        p.pressed,
     );
     style_color(
         Some(c"Button"),
         Some(c"plan-pill"),
         R_COLOR_CONTROL_BORDER,
-        0xA855F7,
-        0.55,
+        0x000000,
+        0.0,
     );
     style_color(
         Some(c"Button"),
         Some(c"plan-pill"),
         R_COLOR_TEXT,
-        if dark { 0xE9D5FF } else { 0x6B21A8 },
+        if dark { 0xC084FC } else { 0x7E22CE },
         1.0,
     );
     style_metric(
@@ -751,7 +731,6 @@ pub fn apply(config: ThemeConfig) {
     );
     style_metric(Some(c"Button"), Some(c"plan-pill"), R_METRIC_PADDING_X, 9.0);
     style_metric(Some(c"Button"), Some(c"plan-pill"), R_METRIC_PADDING_Y, 2.0);
-    style_material(Some(c"Button"), Some(c"plan-pill"), accent_glass_material);
 
     style_color(
         Some(c"Button"),
@@ -1728,6 +1707,32 @@ pub fn apply(config: ThemeConfig) {
     );
     style_color(
         Some(c"Border"),
+        Some(c"diff-word-add"),
+        R_COLOR_PANEL,
+        0x2EA043,
+        if dark { 0.34 } else { 0.26 },
+    );
+    style_metric(
+        Some(c"Border"),
+        Some(c"diff-word-add"),
+        R_METRIC_CORNER_RADIUS,
+        2.0,
+    );
+    style_color(
+        Some(c"Border"),
+        Some(c"diff-word-del"),
+        R_COLOR_PANEL,
+        0xF85149,
+        if dark { 0.34 } else { 0.26 },
+    );
+    style_metric(
+        Some(c"Border"),
+        Some(c"diff-word-del"),
+        R_METRIC_CORNER_RADIUS,
+        2.0,
+    );
+    style_color(
+        Some(c"Border"),
         Some(c"diff-line-ctx"),
         R_COLOR_PANEL,
         0x000000,
@@ -2608,7 +2613,13 @@ impl Tokens {
             )
             .with_alpha(1.0);
         let toolbar = window.mix(panel, 0.35).with_alpha(1.0);
-        let bubble = panel.mix(control, 0.35).with_alpha(1.0);
+        // The text's own colour at 7%: neutral, whatever the accent.
+        let bubble = window
+            .mix(
+                Rgba::from_hex(if dark { 0xFFFFFF } else { 0x000000 }, 1.0),
+                0.07,
+            )
+            .with_alpha(1.0);
         let diff_bar = window.mix(panel, 0.55).with_alpha(1.0);
         let segmented_bg = window
             .mix(

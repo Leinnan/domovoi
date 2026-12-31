@@ -12,25 +12,31 @@ use crate::orchestration::events::{Kept, Origin, enc};
 use crate::store::Store;
 use domovoi_model::typed::{
     Actor, ApprovalOption, CompletionWake, ContextUsage, ContextWindowUsage, ConversationMessage,
-    CreationSource, EventBody, ExecutionNode, FileChangeDetail, MessageId, MessageRole,
-    NativeRefStrength, NodeId, NodeKind, NodeStatus, PendingBackgroundTask, PlanArtifact, PlanId,
-    PlanStatus, PlanStep, ProposedPlan, ProviderCapabilities, ProviderDriverKind,
-    ProviderFailureClass, ProviderInstanceId, ProviderRef, ProviderRequestKind, ProviderSession,
-    ProviderSessionId, ProviderSessionStatus, ProviderThread, ProviderThreadId,
+    CreationSource, EventBody, ExecutionNode, FileChangeDetail, InteractionMode, MessageId,
+    MessageRole, NativeRefStrength, NodeId, NodeKind, NodeStatus, PendingBackgroundTask,
+    PlanArtifact, PlanId, PlanStatus, PlanStep, ProposedPlan, ProviderCapabilities,
+    ProviderDriverKind, ProviderFailureClass, ProviderInstanceId, ProviderRef, ProviderRequestKind,
+    ProviderSession, ProviderSessionId, ProviderSessionStatus, ProviderThread, ProviderThreadId,
     ProviderThreadStatus, ProviderTurn, ProviderTurnId, ProviderTurnStatus, ResponseCapability,
     ResponseMode, Run, RunAttempt, RunAttemptStatus, RunId, RunStatus, RuntimeRequest,
-    RuntimeRequestId, RuntimeRequestKind, RuntimeRequestStatus, ThreadId, Timestamp, TodoList,
-    TurnItem, TurnItemId, TurnItemStatus, UserInputQuestion, WebSearchResult,
+    RuntimeRequestId, RuntimeRequestKind, RuntimeRequestStatus, ThreadChange, ThreadId, Timestamp,
+    TodoList, TurnItem, TurnItemId, TurnItemStatus, UserInputQuestion, WebSearchResult,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-const STREAM_FLUSH: Duration = Duration::from_millis(120);
-/// A long streaming text is sent less often: each update carries all of it.
+/// How often a streaming text goes out. Clients are sent what was added, so
+/// this follows what the eye sees; 50 ms cost the server two thirds more CPU
+/// than 120 ms did, 80 ms one third (`docs/performance.md`).
+const STREAM_FLUSH: Duration = Duration::from_millis(80);
+/// A very long streaming text goes out less often: the event log is written
+/// all of it each time.
 const STREAM_FLUSH_LONG: Duration = Duration::from_millis(250);
-const LONG_TEXT: usize = 8 * 1024;
+const LONG_TEXT: usize = 32 * 1024;
+const COMMAND_OUTPUT_HOLD_THRESHOLD: usize = 16 * 1024;
+const COMMAND_OUTPUT_GROWTH_DIVISOR: usize = 8;
 
 fn flush_interval(len: usize) -> Duration {
     if len > LONG_TEXT {
@@ -74,6 +80,8 @@ pub enum Work {
     /// The provider compacted its conversation.
     Compaction {
         before_token_count: Option<u64>,
+        after_token_count: Option<u64>,
+        summary: Option<String>,
     },
     /// A note in the timeline written by Domovoi.
     Notice {
@@ -613,7 +621,15 @@ impl Turn {
 
     /// Work the provider keeps doing after its reply (background subagents):
     /// the provider thread's `pendingBackgroundTasks`.
-    pub fn background_tasks(&mut self, tasks: Vec<PendingBackgroundTask>) {
+    pub fn background_tasks(&mut self, mut tasks: Vec<PendingBackgroundTask>) {
+        for task in &mut tasks {
+            if task.item_id.is_none()
+                && let Some(native) = task.native_item_id.as_deref()
+            {
+                let item_id = self.native_item_id("turn-item", native);
+                task.item_id = Some(TurnItemId::from(item_id));
+            }
+        }
         if self.provider_thread.pending_background_tasks.as_ref() == Some(&tasks) {
             return;
         }
@@ -995,6 +1011,7 @@ impl Turn {
                     input: Some(input),
                     output: output.or_else(|| previous.and_then(|p| p.output.clone())),
                     output_omitted: None,
+                    output_expired: None,
                 })
             }
             Work::WebSearch { patterns, results } => {
@@ -1003,12 +1020,16 @@ impl Turn {
             Work::Reasoning { text, streaming } => {
                 turn_item!(Reasoning(ReasoningItem), shared, { text: text, streaming: streaming })
             }
-            Work::Compaction { before_token_count } => {
+            Work::Compaction {
+                before_token_count,
+                after_token_count,
+                summary,
+            } => {
                 turn_item!(Compaction(CompactionItem), shared, {
                     driver: Some(ProviderDriverKind::from(self.driver.as_str())),
-                    summary: None,
+                    summary: summary,
                     before_token_count: before_token_count,
-                    after_token_count: None,
+                    after_token_count: after_token_count,
                 })
             }
             Work::Notice { message } => {
@@ -1131,7 +1152,25 @@ impl Turn {
 
     /// A streaming tool or reasoning item (thinking text growing token by
     /// token): throttled like assistant text, `text_len` being its size.
+    ///
+    /// For long command output (> 16 KiB) each stored update repeats the whole
+    /// text, so once the initial row exists we only flush when output grew by
+    /// at least 1/8 of its current length; completion flushes the tail.
     pub fn item_streaming(&mut self, native_id: &str, work: Work, text_len: usize) {
+        if let Work::Command {
+            output: Some(output),
+            ..
+        } = &work
+            && output.len() > COMMAND_OUTPUT_HOLD_THRESHOLD
+            && let Some(TurnItem::CommandExecution(prev)) = self.items.get(native_id)
+        {
+            let prev_len = prev.output.as_ref().map_or(0, String::len);
+            if output.len().saturating_sub(prev_len) < output.len() / COMMAND_OUTPUT_GROWTH_DIVISOR
+            {
+                self.held.insert(native_id.to_owned(), Held::Item(work));
+                return;
+            }
+        }
         if !self.may_flush(native_id, text_len) {
             self.held.insert(native_id.to_owned(), Held::Item(work));
             return;
@@ -1415,7 +1454,8 @@ impl Turn {
         )
     }
 
-    fn open_approval(
+    /// An approval with everything it can carry.
+    pub fn open_approval(
         &mut self,
         native_request_id: &str,
         native_item_id: &str,
@@ -1454,6 +1494,26 @@ impl Turn {
         questions: Vec<UserInputQuestion>,
     ) -> String {
         self.user_input(native_request_id, native_item_id, questions, false)
+    }
+
+    /// Claude entered plan mode by itself and proposed a plan: the thread is
+    /// planning, so the plan is listed as waiting.
+    pub fn enter_plan_mode(&mut self) {
+        let db = self.store.db().clone();
+        let result = db.batch(|| -> Result<(), crate::store::StoreError> {
+            if let Some(mut thread) = self.store.app_thread(&self.thread_id)? {
+                thread.interaction_mode = InteractionMode::Plan;
+                thread.updated_at = now();
+                self.emit(EventBody::Thread {
+                    change: ThreadChange::InteractionModeUpdated,
+                    thread: Box::new(thread),
+                });
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            tracing::error!(thread = %self.thread_id, "could not enter plan mode: {error}");
+        }
     }
 
     pub fn open_message_question(
@@ -1573,6 +1633,33 @@ impl Turn {
                 &self.provider_thread.model_service.id,
                 false,
             );
+        }
+        // Weak workspace signal: if every edited file of this turn lives in
+        // another worktree of the same repository (and none in the current
+        // checkout), offer Switch / Dismiss.
+        let edited_paths: Vec<std::path::PathBuf> = self
+            .items
+            .values()
+            .filter_map(|item| match item {
+                TurnItem::FileChange(fc) => Some(fc),
+                _ => None,
+            })
+            .flat_map(|fc| fc.changes.iter().flatten())
+            .filter(|d| !d.path.trim().is_empty())
+            .map(|d| std::path::PathBuf::from(&d.path))
+            .collect();
+        if !edited_paths.is_empty()
+            && let Some(host) = crate::adapters::HOST.get().cloned()
+        {
+            let tid = self.thread_id.clone();
+            tokio::spawn(async move {
+                let _ = crate::workspace_identity::observe_file_edits(
+                    host.orch(),
+                    &tid,
+                    &edited_paths,
+                )
+                .await;
+            });
         }
         let closed = if end == TurnEnd::Completed {
             TurnItemStatus::Completed
@@ -1716,6 +1803,7 @@ mod tests {
         store
             .create_project(
                 crate::wire::shell::ProjectShell {
+                    tag_ids: None,
                     id: "p".into(),
                     title: "p".into(),
                     has_custom_title: false,
@@ -1729,6 +1817,7 @@ mod tests {
                     scripts: vec![],
                     pinned_at: None,
                     archived_at: None,
+                    bot_id: None,
                     created_at: "t".into(),
                     updated_at: "t".into(),
                 },
@@ -1956,5 +2045,87 @@ mod tests {
                 "{instance}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn streaming_command_output_holds_small_growth_past_16k_and_flushes_on_settle() {
+        let (store, mut turn) = turn_on("codex").await;
+        let base = "a".repeat(20_000);
+        turn.item_streaming(
+            "cmd-long",
+            Work::Command {
+                input: "build".into(),
+                output: Some(base.clone()),
+                exit_code: None,
+            },
+            base.len(),
+        );
+        // Clear throttle timer so only the growth threshold holds the next write.
+        turn.last_flush.clear();
+        let small_growth = format!("{base}{}", "b".repeat(500));
+        turn.item_streaming(
+            "cmd-long",
+            Work::Command {
+                input: "build".into(),
+                output: Some(small_growth),
+                exit_code: None,
+            },
+            20_500,
+        );
+        let count_events = || {
+            store
+                .thread_events_after("t1", 0, 999)
+                .unwrap()
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        e.thread_event.as_ref().map(|ev| &ev.body),
+                        Some(EventBody::TurnItemUpdated(TurnItem::CommandExecution(_)))
+                    )
+                })
+                .count()
+        };
+        assert_eq!(
+            count_events(),
+            1,
+            "small growth past 16 KiB stays held instead of rewriting whole output"
+        );
+        let big_growth = format!("{base}{}", "b".repeat(4_000));
+        turn.last_flush.clear();
+        turn.item_streaming(
+            "cmd-long",
+            Work::Command {
+                input: "build".into(),
+                output: Some(big_growth),
+                exit_code: None,
+            },
+            24_000,
+        );
+        assert_eq!(count_events(), 2, "growth >= 1/8 flushes");
+        let final_out = format!("{base}{}", "b".repeat(4_100));
+        turn.item(
+            "cmd-long",
+            Work::Command {
+                input: "build".into(),
+                output: Some(final_out.clone()),
+                exit_code: Some(0),
+            },
+            TurnItemStatus::Completed,
+        );
+        assert_eq!(
+            count_events(),
+            1,
+            "settling the command drops superseded running flushes"
+        );
+        let saved = store
+            .records::<TurnItem>("t1")
+            .unwrap()
+            .into_iter()
+            .find(|item| matches!(**item, TurnItem::CommandExecution(_)))
+            .unwrap();
+        let TurnItem::CommandExecution(cmd) = &*saved else {
+            panic!("expected command_execution");
+        };
+        assert_eq!(cmd.output.as_deref(), Some(final_out.as_str()));
     }
 }

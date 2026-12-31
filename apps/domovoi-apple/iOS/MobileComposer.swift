@@ -44,7 +44,7 @@ struct MobileComposer: View {
         VStack(alignment: .leading, spacing: Space.s) {
             ProviderNotice(core: core)
                 .padding(.horizontal, Space.xs)
-            if let delegates = core.view.thread?.delegates, !delegates.isEmpty {
+            if let delegates = core.view.page?.delegates, !delegates.isEmpty {
                 DelegatesStrip(
                     delegates: delegates,
                     send: { core.update($0) },
@@ -218,13 +218,7 @@ struct MobileComposer: View {
             }
         }
         .padding(Space.m)
-        .glassPanel(in: RoundedRectangle(cornerRadius: Radius.panel, style: .continuous), tint: planning ? Tint.plan.opacity(0.35) : nil)
-        .overlay {
-            // Plan mode shows in the panel's edge, not only its chip.
-            RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
-                .strokeBorder(Tint.plan.opacity(planning ? 0.55 : 0), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
+        .mevGlassCard(cornerRadius: Radius.panel)
         .animation(.snappy, value: planning)
         .animation(.snappy, value: composer.canStop)
         .animation(.snappy, value: composer.sending)
@@ -290,6 +284,13 @@ struct MobileComposer: View {
             if UIPasteboard.general.hasImages {
                 Button(action: pasteImage) { Label("Paste Image", systemImage: "doc.on.clipboard") }
             }
+            if composer.showsInteractionMode || planning {
+                Section {
+                    Button(action: togglePlan) {
+                        Label("Plan First", systemImage: planning ? "checkmark" : "list.bullet.clipboard")
+                    }
+                }
+            }
             Section {
                 StashMenuItems(stash: composer.stash, hasDraft: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, stashDraft: {
                     dictation.stop()
@@ -305,7 +306,7 @@ struct MobileComposer: View {
         }
         .buttonStyle(.glass)
         .buttonBorderShape(.circle)
-        .accessibilityLabel("Attach")
+        .accessibilityLabel("Add and options")
     }
 
     /// Send, a spinner while it goes out, or Stop while a turn runs; with
@@ -361,7 +362,7 @@ struct MobileComposer: View {
                     }
                     .buttonStyle(.glassProminent)
                     .buttonBorderShape(.circle)
-                    .tint(planning ? Tint.plan : .accentColor)
+                    .tint(.accentColor)
                     // Typed but not synced yet: Send syncs before it sends.
                     .disabled(composer.workspaceRequired || (!composer.canSend && !(draftSync != nil && typed)))
                     .glassEffectID("send", in: glass)
@@ -406,7 +407,7 @@ struct MobileComposer: View {
                     .padding(.leading, Space.xs)
                     .padding(.trailing, Space.xxs)
                     .padding(.vertical, Space.xxs)
-                    .glassChip()
+                    .mevGlassPill()
                 }
             }
             .padding(.vertical, Space.xxs)
@@ -423,7 +424,11 @@ struct MobileComposer: View {
                         ForEach(Array(mention.items.enumerated()), id: \.offset) { index, item in
                             Button { core.update(.pickMention(id: item.id)) } label: {
                                 VStack(alignment: .leading, spacing: 0) {
-                                    Label(item.label, systemImage: item.symbol)
+                                    Label {
+                                        Text(item.label)
+                                    } icon: {
+                                        if let look = item.mentionLook { BotPicture(look: look, size: 16) } else { Image(systemName: item.symbol) }
+                                    }
                                     if item.kind != "file", item.kind != "directory", !item.detail.isEmpty {
                                         Text(item.detail).foregroundStyle(.secondary).lineLimit(1)
                                     }
@@ -545,7 +550,7 @@ struct MobileComposer: View {
                             .padding(.vertical, Space.s)
                         }
                         .buttonStyle(.plain)
-                        .glassChip()
+                        .mevGlassPill()
                         .accessibilityLabel("\(sigil == "$" ? "Skill" : "Command") \(command.name)\(command.isBuiltin ? ", built in" : "")")
                         .accessibilityHint(command.description)
                     }
@@ -686,13 +691,15 @@ struct MobileComposer: View {
     }
 }
 
-/// Plan mode, effort, permissions and model as chips. Plan toggles in
-/// place; the others open the options sheet at their section.
+/// Permissions, model and effort as quiet controls, each opening the options
+/// sheet at its section. Plan mode leads them while it is on, with a way out;
+/// it is turned on from the + menu.
 struct ModeChips: View {
     let composer: ComposerView
     let open: (ComposerOption) -> Void
     let togglePlan: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.openLimits) private var openLimits
     /// Chips hidden past each edge: that edge fades, the other stays crisp.
     @State private var hiddenLeading = false
     @State private var hiddenTrailing = false
@@ -703,11 +710,14 @@ struct ModeChips: View {
     private var compact: Bool { typeSize.isAccessibilitySize }
 
     var body: some View {
-        // Full labels when they fit; else Plan and Effort as icons only
-        // (Full access and the model keep theirs), scrolling if even that
-        // doesn't fit. Outside the scroll view: inside it, every row fits.
+        // Full labels when they fit; then the permission and the effort as
+        // icons only, so the model keeps its name; a scrolling row if even
+        // that is too wide. Outside the scroll view: inside it, every row fits.
         ViewThatFits(in: .horizontal) {
-            if !compact { row(condensed: false).fixedSize() }
+            if !compact {
+                row(condensed: false).fixedSize()
+                row(condensed: true).fixedSize()
+            }
             scroller
         }
         // The row takes the room between + and Send, as the scroll view did.
@@ -738,25 +748,36 @@ struct ModeChips: View {
     }
 
     private func row(condensed: Bool) -> some View {
-        GlassEffectContainer(spacing: Space.xs) {
-            HStack(spacing: Space.xs) {
-                chips(condensed: condensed)
-            }
-            .padding(.vertical, Space.xxs)
-            .padding(.trailing, Space.s)
-        }
+        HStack(spacing: 0) { chips(condensed: condensed) }
     }
 
     @ViewBuilder private func chips(condensed: Bool) -> some View {
-        if composer.showsInteractionMode || planning {
-            chip(selected: planning, tint: Tint.plan, action: togglePlan) {
-                Image(systemName: "list.bullet.clipboard")
-                if !condensed { Text("Plan") }
+        if planning {
+            chip(tint: Tint.plan, action: togglePlan) {
+                Text("Plan")
+                Image(systemName: "xmark").font(.caption2.weight(.semibold))
             }
             .accessibilityLabel("Plan first")
-            .accessibilityValue(planning ? "On" : "Off")
-            .accessibilityAddTraits(planning ? .isSelected : [])
+            .accessibilityValue("On")
+            .accessibilityHint("Leaves plan mode")
         }
+
+        let mode = composer.runtimeMode
+        let label = composer.runtimeModes.first { $0.value == mode }?.label ?? mode
+        chip(action: { open(.permissions) }) {
+            Image(systemName: ModeInfo.permissionIcon(mode))
+                .foregroundStyle(mode == "full-access" ? AnyShapeStyle(Tint.caution) : AnyShapeStyle(.secondary))
+            if !condensed { Text(ModeInfo.permissionShort(mode, label: label)) }
+        }
+        .accessibilityLabel("Permissions")
+        .accessibilityValue(label)
+
+        chip(action: { open(.model) }) {
+            if compact { Image(systemName: "cpu") }
+            if !compact { Text(composer.selectedModel?.label ?? "Model").lineLimit(1) }
+        }
+        .accessibilityLabel("Model")
+        .accessibilityValue(composer.selectedModel?.label ?? "None")
 
         if !composer.efforts.isEmpty {
             let index = composer.efforts.firstIndex { $0.value == composer.selectedEffort } ?? -1
@@ -768,23 +789,6 @@ struct ModeChips: View {
             .accessibilityValue(index >= 0 ? composer.efforts[index].label : "Default")
         }
 
-        let mode = composer.runtimeMode
-        let label = composer.runtimeModes.first { $0.value == mode }?.label ?? mode
-        chip(selected: mode == "full-access", tint: Tint.caution, action: { open(.permissions) }) {
-            Image(systemName: ModeInfo.permissionIcon(mode))
-            // Only the mode that needs noticing spells itself out.
-            if !compact, mode == "full-access" { Text(ModeInfo.permissionShort(mode, label: label)) }
-        }
-        .accessibilityLabel("Permissions")
-        .accessibilityValue(label)
-
-        chip(action: { open(.model) }) {
-            Image(systemName: "cpu")
-            if !compact { Text(composer.selectedModel?.label ?? "Model").lineLimit(1) }
-        }
-        .accessibilityLabel("Model")
-        .accessibilityValue(composer.selectedModel?.label ?? "None")
-
         if !composer.limitsChip.isEmpty {
             // An account window nearly used up: which, and when it refills.
             chip(action: { showingLimits = true }) {
@@ -792,12 +796,10 @@ struct ModeChips: View {
                 if !compact { Text(composer.limitsChip).lineLimit(1) }
             }
             .popover(isPresented: $showingLimits) {
-                VStack(alignment: .leading, spacing: Space.m) {
-                    OptionHeader("Usage Limits", "gauge.with.dots.needle.67percent")
-                    LimitWindowsList(windows: composer.limits)
+                ComposerLimitsPopover(windows: composer.limits) {
+                    showingLimits = false
+                    openLimits()
                 }
-                .padding(Space.l)
-                .frame(width: 300)
                 .presentationCompactAdaptation(.popover)
             }
             .accessibilityLabel("Usage limits")
@@ -805,17 +807,16 @@ struct ModeChips: View {
         }
     }
 
-    private func chip(selected: Bool = false, tint: Color? = nil, action: @escaping () -> Void, @ViewBuilder content: () -> some View) -> some View {
+    private func chip(tint: Color? = nil, action: @escaping () -> Void, @ViewBuilder content: () -> some View) -> some View {
         Button(action: action) {
             HStack(spacing: Space.xs) { content() }
                 .font(.footnote.weight(.medium))
-                .foregroundStyle(selected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
-                .padding(.horizontal, Space.m)
-                .frame(minHeight: Size.chip)
-                .contentShape(Capsule())
+                .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.secondary))
+                .padding(.horizontal, Space.s)
+                .frame(minWidth: Size.chip, minHeight: Size.tap)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .glassChip(tint: tint, selected: selected)
     }
 }
 

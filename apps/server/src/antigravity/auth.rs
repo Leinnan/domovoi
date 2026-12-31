@@ -576,12 +576,8 @@ async fn sign_in(c: &Arc<Controller>, flow_id: &str, method: AuthMethod) -> Resu
         publish_catalog(&c.instance, &l, &session).await;
         if l.method().uses_browser() {
             // Read the account's quota while this authenticated agent is still alive.
-            let _ = super::limits::refresh_now(
-                &c.instance,
-                Duration::ZERO,
-                Duration::from_secs(5),
-            )
-            .await;
+            let _ = super::limits::refresh_now(&c.instance, Duration::ZERO, Duration::from_secs(5))
+                .await;
         }
         Ok(session["sessionId"].as_str().map(str::to_owned))
     }
@@ -700,7 +696,9 @@ pub async fn cancel(instance: &str, owner: &str, flow_id: &str) -> Result<AuthSt
     let known = crate::util::locked(&c.inner)
         .flow
         .as_ref()
-        .is_some_and(|f| f.id == flow_id && f.owner == owner && tokio::time::Instant::now() < f.expires);
+        .is_some_and(|f| {
+            f.id == flow_id && f.owner == owner && tokio::time::Instant::now() < f.expires
+        });
     if !known {
         return Err(error(
             instance,

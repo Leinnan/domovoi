@@ -24,6 +24,7 @@ pub mod codex;
 pub mod endpoint;
 pub mod failures;
 pub mod migrate;
+pub mod omlx;
 pub mod presets;
 pub mod reports;
 mod rpc;
@@ -31,10 +32,11 @@ pub mod store;
 pub mod usage;
 
 use domovoi_model::typed::{
-    ModelService, ModelServiceAgentCheck, ModelServiceAgentStatus, ModelServiceClaudeRoles,
-    ModelServiceCredentialPolicy, ModelServiceDiscoverInput, ModelServiceDiscovered,
-    ModelServiceEndpoints, ModelServiceList, ModelServiceModel, ModelServiceRef,
-    ModelServiceSaveInput, ModelServiceSetDefaultInput, ModelServiceTarget, ModelServiceTestResult,
+    DetectedModelServiceList, ModelService, ModelServiceAgentCheck, ModelServiceAgentStatus,
+    ModelServiceClaudeRoles, ModelServiceCredentialPolicy, ModelServiceDiscoverInput,
+    ModelServiceDiscovered, ModelServiceEndpoints, ModelServiceList, ModelServiceModel,
+    ModelServiceRef, ModelServiceSaveInput, ModelServiceSetDefaultInput, ModelServiceTarget,
+    ModelServiceTestResult,
 };
 use std::path::{Path, PathBuf};
 use store::{CredentialChange, Snapshot, Stored};
@@ -571,6 +573,11 @@ pub async fn test(
         }
     }
     Ok(ModelServiceTestResult { checks })
+}
+
+/// Explicitly probes this machine for running local oMLX servers.
+pub async fn detect_local(userdata: &Path) -> DetectedModelServiceList {
+    omlx::detect_local(userdata).await
 }
 
 /// The models a service's endpoint for one agent lists.

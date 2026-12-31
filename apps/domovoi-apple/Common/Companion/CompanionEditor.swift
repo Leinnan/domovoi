@@ -68,35 +68,7 @@ private struct CompanionAppearanceForm: View {
                 Text("Saved on this device for \(server.label). Does not change how \(server.label) appears on your other devices.")
                 #endif
             }
-            Section("Body") {
-                PaletteSwatchGrid(selection: setting(\.body))
-            }
-            .disabled(resetting)
-            Section("Eyes") {
-                eyeShapes
-                choices("Pupil size", setting(\.pupilSize), ["small", "medium", "large"])
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Pupil color")
-                    PaletteSwatchGrid(selection: setting(\.pupil), includesInk: true)
-                }
-            }
-            .disabled(resetting)
-            Section("Extras") {
-                Toggle("Antenna", isOn: setting(\.antenna))
-                choices("Ears", setting(\.ears), ["none", "round", "pointy"])
-                Toggle("Eyebrows", isOn: setting(\.eyebrows))
-            }
-            .disabled(resetting)
-            Section("Personality") {
-                choices("Energy", setting(\.energy), ["calm", "normal", "lively"])
-                choices("Blink rate", setting(\.blink), ["rare", "normal", "often"])
-                #if os(iOS)
-                Toggle("Eyes follow touches", isOn: setting(\.follow))
-                #else
-                Toggle("Eyes follow the pointer", isOn: setting(\.follow))
-                #endif
-            }
-            .disabled(resetting)
+            CompanionLookFields(look: Binding(get: { look }, set: change)).disabled(resetting)
             Section {
                 Button("Reset to Default") {
                     resetting = true
@@ -157,6 +129,44 @@ private struct CompanionAppearanceForm: View {
     }
     #endif
 
+    private func change(_ changed: CompanionLook) {
+        pendingLook = changed
+        core.update(.setCompanion(id: server.id, look: changed))
+    }
+}
+
+/// Everything about a companion's look, for a server's or a bot's.
+struct CompanionLookFields: View {
+    @Binding var look: CompanionLook
+
+    var body: some View {
+        Section("Body") {
+            PaletteSwatchGrid(selection: setting(\.body))
+        }
+        Section("Eyes") {
+            eyeShapes
+            choices("Pupil size", setting(\.pupilSize), ["small", "medium", "large"])
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Pupil color")
+                PaletteSwatchGrid(selection: setting(\.pupil), includesInk: true)
+            }
+        }
+        Section("Extras") {
+            Toggle("Antenna", isOn: setting(\.antenna))
+            choices("Ears", setting(\.ears), ["none", "round", "pointy"])
+            Toggle("Eyebrows", isOn: setting(\.eyebrows))
+        }
+        Section("Personality") {
+            choices("Energy", setting(\.energy), ["calm", "normal", "lively"])
+            choices("Blink rate", setting(\.blink), ["rare", "normal", "often"])
+            #if os(iOS)
+            Toggle("Eyes follow touches", isOn: setting(\.follow))
+            #else
+            Toggle("Eyes follow the pointer", isOn: setting(\.follow))
+            #endif
+        }
+    }
+
     private var eyeShapes: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 64))], spacing: 8) {
             ForEach(["round", "oval", "pill", "sleepy"], id: \.self) { shape in
@@ -195,12 +205,6 @@ private struct CompanionAppearanceForm: View {
     }
 
     private func setting<Value>(_ key: WritableKeyPath<CompanionLook, Value>) -> Binding<Value> {
-        Binding {
-            look[keyPath: key]
-        } set: { value in
-            let changed = with(key, setTo: value)
-            pendingLook = changed
-            core.update(.setCompanion(id: server.id, look: changed))
-        }
+        Binding { look[keyPath: key] } set: { look = with(key, setTo: $0) }
     }
 }

@@ -1,9 +1,11 @@
-//! VCS RPCs. Subscriptions poll git every few seconds and emit on change.
+//! VCS RPCs. Subscriptions are driven by the shared `WorkspaceWatcher`
+//! (`notify` events debounced per workspace root, with automatic polling fallback).
 
 use super::Never;
 use crate::state::ConnCtx;
 use crate::vcs;
 use crate::vcs_ops::sent;
+use crate::watcher::WorkspaceWatcher;
 use domovoi_model::typed::{
     VcsBranchStatus, VcsStatusLocalUpdated, VcsStatusRemoteUpdated, VcsStatusSnapshot,
     VcsStatusStreamEvent,
@@ -14,9 +16,6 @@ use futures::stream::BoxStream;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::sync::Arc;
-use std::time::Duration;
-
-const POLL: Duration = Duration::from_secs(4);
 
 #[derive(Deserialize)]
 struct CwdInput {
@@ -40,50 +39,90 @@ struct BranchCommitsInput {
     base_ref: Option<String>,
 }
 
-fn branch_stream(input: CwdInput) -> BoxStream<'static, Result<VcsBranchStatus, Never>> {
+fn branch_stream(
+    watcher: Arc<WorkspaceWatcher>,
+    input: CwdInput,
+) -> BoxStream<'static, Result<VcsBranchStatus, Never>> {
     async_stream::stream! {
-        let mut last = None;
+        let guard = watcher.acquire(&input.cwd).await;
+        let mut rx = guard.subscribe_branch();
+        let initial = guard.get_or_refresh_branch(false).await;
+        let mut last = initial.branch.clone();
+        yield Ok(initial.branch);
         loop {
-            let now = vcs::branch_status(&input.cwd).await;
-            if last.as_ref() != Some(&now) {
-                yield Ok(now.clone());
-                last = Some(now);
+            if rx.changed().await.is_err() {
+                return;
             }
-            tokio::time::sleep(POLL).await;
+            let next = rx.borrow_and_update().clone();
+            if let Some(now) = next
+                && now.branch != last
+            {
+                last = now.branch.clone();
+                yield Ok(now.branch);
+            }
         }
     }
     .boxed()
 }
 
-fn status_stream(input: CwdInput) -> BoxStream<'static, Result<VcsStatusStreamEvent, Never>> {
+fn status_stream(
+    watcher: Arc<WorkspaceWatcher>,
+    input: CwdInput,
+) -> BoxStream<'static, Result<VcsStatusStreamEvent, Never>> {
     async_stream::stream! {
-        let mut local = vcs::local_status(&input.cwd).await;
-        let mut remote = vcs::remote_status(&input.cwd).await;
-        yield Ok(VcsStatusStreamEvent::Snapshot(VcsStatusSnapshot { local: local.clone(), remote: remote.clone() }));
+        let guard = watcher.acquire(&input.cwd).await;
+        let mut rx = guard.subscribe_vcs();
+        let initial = guard.get_or_refresh_vcs(false).await;
+        let mut local = initial.local.clone();
+        let mut remote = initial.remote.clone();
+        yield Ok(VcsStatusStreamEvent::Snapshot(VcsStatusSnapshot {
+            local: initial.local,
+            remote: initial.remote,
+        }));
         loop {
-            tokio::time::sleep(POLL).await;
-            let l = vcs::local_status(&input.cwd).await;
-            if l != local {
-                yield Ok(VcsStatusStreamEvent::LocalUpdated(VcsStatusLocalUpdated { local: l.clone() }));
-                local = l;
+            if rx.changed().await.is_err() {
+                return;
             }
-            let r = vcs::remote_status(&input.cwd).await;
-            if r != remote {
-                yield Ok(VcsStatusStreamEvent::RemoteUpdated(VcsStatusRemoteUpdated { remote: r.clone() }));
-                remote = r;
+            let next = rx.borrow_and_update().clone();
+            if let Some(snapshot) = next {
+                if snapshot.local != local {
+                    local = snapshot.local.clone();
+                    yield Ok(VcsStatusStreamEvent::LocalUpdated(VcsStatusLocalUpdated {
+                        local: snapshot.local,
+                    }));
+                }
+                if snapshot.remote != remote {
+                    remote = snapshot.remote.clone();
+                    yield Ok(VcsStatusStreamEvent::RemoteUpdated(VcsStatusRemoteUpdated {
+                        remote: snapshot.remote,
+                    }));
+                }
             }
         }
     }
     .boxed()
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeListEntry {
+    path: String,
+    branch: Option<String>,
+    head: Option<String>,
+    main: bool,
+    detached: bool,
+    prunable: bool,
 }
 
 pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
-    r.stream("subscribeVcsBranch", |_, input: CwdInput| {
-        branch_stream(input)
-    })
-    .stream("subscribeVcsStatus", |_, input: CwdInput| {
-        status_stream(input)
-    })
+    r.stream(
+        "subscribeVcsBranch",
+        |ctx: Arc<ConnCtx>, input: CwdInput| branch_stream(ctx.state.watcher.clone(), input),
+    )
+    .stream(
+        "subscribeVcsStatus",
+        |ctx: Arc<ConnCtx>, input: CwdInput| status_stream(ctx.state.watcher.clone(), input),
+    )
     .unary(
         "vcs.listRefs",
         |_: Arc<ConnCtx>, input: ListRefsInput| async move {
@@ -95,6 +134,24 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
                 )
                 .await,
             )
+        },
+    )
+    .unary(
+        "vcs.listWorktrees",
+        |_: Arc<ConnCtx>, input: CwdInput| async move {
+            let entries = vcs::list_worktrees(&input.cwd)
+                .await
+                .into_iter()
+                .map(|wt| WorktreeListEntry {
+                    path: wt.path,
+                    branch: wt.branch,
+                    head: wt.head,
+                    main: wt.main,
+                    detached: wt.detached,
+                    prunable: wt.prunable,
+                })
+                .collect::<Vec<_>>();
+            Ok::<_, Never>(entries)
         },
     )
     .unary("server.discoverSourceControl", |_, _: IgnoredAny| async {

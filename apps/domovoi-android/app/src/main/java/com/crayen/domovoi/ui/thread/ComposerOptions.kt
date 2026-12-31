@@ -191,7 +191,7 @@ fun ComposerOptionsSheet(core: Core, focus: ComposerOption, manageModels: () -> 
                     }
                 }
             }
-            modelItems(composer, core::update) { option ->
+            modelItems(ModelChoices(composer.modelQuery, composer.showHiddenModels, composer.favoriteModels, composer.modelGroups), core::update) { option ->
                 core.update(selectEvent(option))
                 onDismiss()
             }
@@ -211,7 +211,7 @@ fun ComposerOptionsSheet(core: Core, focus: ComposerOption, manageModels: () -> 
 
 /** A model option: a switch, or a choice that opens its list. */
 @Composable
-private fun TraitRow(t: TraitView, set: (String) -> Unit) {
+internal fun TraitRow(t: TraitView, set: (String) -> Unit) {
     var picking by remember { mutableStateOf(false) }
     val description: (@Composable () -> Unit)? = t.description.takeIf { it.isNotEmpty() }?.let { { Text(it) } }
     when (t.kind) {
@@ -258,9 +258,17 @@ private fun selectEvent(option: com.crayen.domovoi.app.ModelOption): Event {
     }
 }
 
+/** The models a list offers: the composer's, or a bot's form's. */
+internal class ModelChoices(
+    val modelQuery: String,
+    val showHiddenModels: Boolean,
+    val favoriteModels: List<com.crayen.domovoi.app.ModelRowView>,
+    val modelGroups: List<com.crayen.domovoi.app.ModelGroupView>,
+)
+
 /** Favorites first, then the other models by provider; "Show N hidden" under a provider with hidden models. */
-private fun LazyListScope.modelItems(
-    composer: com.crayen.domovoi.app.ComposerView,
+internal fun LazyListScope.modelItems(
+    composer: ModelChoices,
     update: (Event) -> Unit,
     pick: (com.crayen.domovoi.app.ModelOption) -> Unit,
 ) {

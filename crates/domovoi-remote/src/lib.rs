@@ -46,8 +46,18 @@ pub const ALPN: &[u8] = b"domovoi/http/1";
 /// takes its socket through HTTP as before.
 pub const RPC_ALPN: &[u8] = b"domovoi/rpc/1";
 
-/// How long a QUIC path may stay silent; keep-alives keep it well under.
-const KEEP_ALIVE: Duration = Duration::from_secs(15);
+/// Documented 0-RTT policy: `iroh 1.7.0` enables TLS early data in `tls.rs`,
+/// while `noq 1.7.0` warns PQC handshakes break 0-RTT and `Hello.bearer` /
+/// `wsTicket` / mutating HTTP requests must not be sent over replayable 0-RTT.
+/// Keep full 1-RTT handshakes until PQC 0-RTT and replay-safe scoping land.
+pub const ZERO_RTT_POLICY: &str = "disabled_replay_and_pqc";
+
+/// How long a QUIC path may stay silent before timing out; keep-alives run
+/// well below a third of this so a single dropped packet never kills the link.
+const KEEP_ALIVE: Duration = Duration::from_secs(8);
+const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Concurrent bidirectional streams allowed per peer connection.
+const MAX_CONCURRENT_BIDI_STREAMS: u32 = 256;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -94,9 +104,15 @@ pub(crate) async fn bind(
     network: &Network,
     alpns: Vec<Vec<u8>>,
 ) -> Result<Endpoint, Error> {
-    let transport = QuicTransportConfig::builder()
+    let mut builder = QuicTransportConfig::builder()
         .keep_alive_interval(KEEP_ALIVE)
-        .build();
+        .max_concurrent_bidi_streams(iroh::endpoint::VarInt::from_u32(
+            MAX_CONCURRENT_BIDI_STREAMS,
+        ));
+    if let Ok(idle) = MAX_IDLE_TIMEOUT.try_into() {
+        builder = builder.max_idle_timeout(Some(idle));
+    }
+    let transport = builder.build();
     let builder = match network {
         Network::Internet { relays } if relays.is_empty() => Endpoint::builder(presets::N0),
         Network::Internet { relays } => {

@@ -263,6 +263,7 @@ pub(super) async fn generate(
         ),
         investigate: false,
         attended: true,
+        plan_allowed: false,
     };
     let answer: Value = text_gen::generate_draft(request, service)
         .await

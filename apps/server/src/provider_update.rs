@@ -1073,13 +1073,9 @@ mod tests {
         );
         assert!(definition("antigravity").is_some());
         assert_eq!(
-            action(
-                "antigravity",
-                "/u/.local/bin/agy",
-                "/u/.local/bin/agy"
-            )
-            .unwrap()
-            .args,
+            action("antigravity", "/u/.local/bin/agy", "/u/.local/bin/agy")
+                .unwrap()
+                .args,
             vec!["update"]
         );
         assert_eq!(

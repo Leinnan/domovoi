@@ -2,7 +2,8 @@
 //! while a client watches, every few minutes from what already runs (Codex's
 //! `account/rateLimits/read` on the app-server of its turns, Antigravity's
 //! quota service), and as the providers report them while they run (Claude's
-//! `rate_limit_event`, Codex's `account/rateLimits/updated`, what pi's requests
+//! `rate_limit_event` and the quota its adapter reads through an open
+//! session, Codex's `account/rateLimits/updated`, what pi's requests
 //! bring back for the accounts it is signed in to). Each update
 //! replaces the windows it names; the provider list shows the latest. Kept in
 //! a file, so a restarted server shows them (with when they were checked)
@@ -239,22 +240,142 @@ fn window(
     }
 }
 
-fn claude_period(
-    rate_limit_type: &str,
-) -> Option<(ServerProviderUsageWindowKind, &'static str, u64)> {
+fn claude_period(rate_limit_type: &str) -> Option<(ServerProviderUsageWindowKind, String, u64)> {
+    use ServerProviderUsageWindowKind::{Session, Weekly};
     match rate_limit_type {
-        "five_hour" => Some((
-            ServerProviderUsageWindowKind::Session,
-            "Session",
-            SESSION_MINS,
+        "five_hour" => Some((Session, "Session".into(), SESSION_MINS)),
+        "seven_day" => Some((Weekly, "Weekly".into(), WEEK_MINS)),
+        CLAUDE_WITH_EXTRA => Some((
+            Weekly,
+            "Weekly \u{b7} extra usage included".into(),
+            WEEK_MINS,
         )),
-        "seven_day" => Some((ServerProviderUsageWindowKind::Weekly, "Weekly", WEEK_MINS)),
-        _ => None,
+        id => {
+            let model: Vec<String> = claude_window_model(id)?
+                .split('-')
+                .map(|word| {
+                    let mut letters = word.chars();
+                    letters
+                        .next()
+                        .map(|first| first.to_uppercase().chain(letters).collect())
+                        .unwrap_or_default()
+                })
+                .collect();
+            Some((
+                Weekly,
+                format!("Weekly \u{b7} {}", model.join(" ")),
+                WEEK_MINS,
+            ))
+        }
     }
 }
 
-/// The windows a Claude `rate_limit_info` reports (utilization 0-1), for its
-/// five-hour and weekly limits. Claude
+/// Claude's weekly window counted with extra usage. What it means for work
+/// still allowed is not said, so it is shown and holds nothing back.
+const CLAUDE_WITH_EXTRA: &str = "seven_day_overage_included";
+/// Claude's monthly spend limit for use past the plan's limits. Used up, the
+/// plan's own windows still count.
+const CLAUDE_EXTRA: &str = "extra_usage";
+
+/// The model a Claude weekly window is for (`seven_day_opus`: `opus`), as
+/// model ids write it; none for a window of all models.
+pub fn claude_window_model(window_id: &str) -> Option<String> {
+    window_id
+        .strip_prefix("seven_day_")
+        .filter(|model| !model.is_empty() && window_id != CLAUDE_WITH_EXTRA)
+        .map(|model| model.to_ascii_lowercase().replace('_', "-"))
+}
+
+/// Whether a full window stops work at all.
+pub fn holds_back(window_id: &str) -> bool {
+    window_id != CLAUDE_EXTRA && window_id != CLAUDE_WITH_EXTRA
+}
+
+/// Whether a window limits work with `model`.
+pub fn applies_to_model(window_id: &str, model: &str) -> bool {
+    match claude_window_model(window_id) {
+        Some(of) => model.to_ascii_lowercase().contains(&of),
+        None => antigravity_pool_matches(window_id, model),
+    }
+}
+
+/// Whether a Claude plan's weekly limits leave room for background work with
+/// `model`, which stops at `percent` of any of them. `unread`: nothing is
+/// known of them, which leaves none.
+pub fn claude_week_room(
+    windows: &[ServerProviderUsageWindow],
+    model: &str,
+    percent: u64,
+    unread: bool,
+) -> Result<(), String> {
+    let weeks: Vec<&ServerProviderUsageWindow> = windows
+        .iter()
+        .filter(|w| w.kind == ServerProviderUsageWindowKind::Weekly)
+        .filter(|w| holds_back(&w.id) && applies_to_model(&w.id, model))
+        .collect();
+    if unread && weeks.is_empty() {
+        return Err("Domovoi could not read how much of your Claude plan's week is left, so background work did not start on it.".into());
+    }
+    let used = |w: &ServerProviderUsageWindow| w.used_percent.as_f64().unwrap_or(0.0);
+    let Some(over) = weeks
+        .into_iter()
+        .filter(|w| used(w) >= percent as f64)
+        .max_by(|a, b| used(a).total_cmp(&used(b)))
+    else {
+        return Ok(());
+    };
+    let resets = over
+        .resets_at
+        .as_ref()
+        .map(|at| format!(" It resets at {}.", at.as_str()))
+        .unwrap_or_default();
+    Err(format!(
+        "{:.0}% of your Claude plan's \"{}\" allowance is used, and background work stops at {percent}% to leave you the rest.{resets} Set an account for background work, or change the share, under Settings.",
+        used(over).floor(),
+        over.label
+    ))
+}
+
+/// The windows of a Claude adapter's quota (`quota/status` and
+/// `quota/status_update`): the plan's, each model's week, and extra usage. A
+/// meter without a percentage says nothing to show.
+pub fn claude_quota_windows(status: &Value) -> Vec<ServerProviderUsageWindow> {
+    let mut out = vec![];
+    for pool in status["pools"].as_array().into_iter().flatten() {
+        let pool_id = pool["poolId"].as_str().unwrap_or_default();
+        for meter in pool["meters"].as_array().into_iter().flatten() {
+            let Some(used) = meter["usedPercent"].as_f64() else {
+                continue;
+            };
+            let resets_at = meter["resetsAt"]
+                .as_str()
+                .and_then(crate::time_fmt::millis_from_iso)
+                .map(|at| Timestamp::from(crate::time_fmt::iso_from_millis(at)));
+            // A model's week is a pool of its own, its meter `seven_day`.
+            let id = match pool_id {
+                "plan" => meter["meterId"].as_str().unwrap_or_default(),
+                other => other,
+            };
+            if id == CLAUDE_EXTRA {
+                let mut extra = window(
+                    id,
+                    ServerProviderUsageWindowKind::Monthly,
+                    "Extra usage",
+                    used,
+                    resets_at,
+                    MONTH_MINS,
+                );
+                extra.window_duration_mins = None;
+                out.push(extra);
+            } else if let Some((kind, label, mins)) = claude_period(id) {
+                out.push(window(id, kind, &label, used, resets_at, mins));
+            }
+        }
+    }
+    out
+}
+
+/// The windows a Claude `rate_limit_info` reports (utilization 0-1). Claude
 /// Code sends the top-level `utilization` only past a warning threshold; every
 /// event names its windows' use in `unifiedWindows`.
 pub fn claude_windows(info: &Value) -> Vec<ServerProviderUsageWindow> {
@@ -268,20 +389,24 @@ pub fn claude_windows(info: &Value) -> Vec<ServerProviderUsageWindow> {
         out.push(window(
             id,
             kind,
-            label,
+            &label,
             used * 100.0,
             iso_from_epoch_seconds(&w["resetsAt"]),
             mins,
         ));
     }
-    if let (Some(id), Some(used)) = (info["rateLimitType"].as_str(), info["utilization"].as_f64())
+    // A limit that blocks is full, whether or not its use is given.
+    let used = info["utilization"]
+        .as_f64()
+        .or_else(|| claude_blocked(info).then_some(1.0));
+    if let (Some(id), Some(used)) = (info["rateLimitType"].as_str(), used)
         && let Some((kind, label, mins)) = claude_period(id)
         && !out.iter().any(|w| w.id == id)
     {
         out.push(window(
             id,
             kind,
-            label,
+            &label,
             used * 100.0,
             iso_from_epoch_seconds(&info["resetsAt"]),
             mins,
@@ -401,7 +526,7 @@ pub fn pi_windows(status: &Value) -> Vec<ServerProviderUsageWindow> {
         out.push(window(
             id,
             kind,
-            label,
+            &label,
             used * 100.0,
             header("reset").and_then(iso_from_seconds),
             mins,
@@ -499,7 +624,10 @@ pub fn antigravity_model_pool(model: &str) -> Option<&'static str> {
 /// Whether an Antigravity window applies to `model` (unknown pools or models
 /// conservatively match).
 pub fn antigravity_pool_matches(window_id: &str, model: &str) -> bool {
-    match (antigravity_window_pool(window_id), antigravity_model_pool(model)) {
+    match (
+        antigravity_window_pool(window_id),
+        antigravity_model_pool(model),
+    ) {
         (Some(w_pool), Some(m_pool)) => w_pool == m_pool,
         _ => true,
     }
@@ -511,15 +639,47 @@ pub fn exhausted_reset_at(instance: &str) -> Option<Timestamp> {
     exhausted_reset_at_for_model(instance, None)
 }
 
-/// Like [`exhausted_reset_at`], scoped to the given model's quota pool when
-/// the provider meters model families separately (Antigravity `gemini-*` vs `3p-*`).
+/// What a limit that stopped `model` on `instance` holds back: the model's own
+/// quota (Antigravity's pools; a Claude model's week, where that and no limit
+/// of all models is full), or none for the whole instance.
+pub fn limited_scope(instance: &str, model: &str) -> Option<String> {
+    let full: Vec<String> = get(instance)
+        .into_iter()
+        .flat_map(|limits| limits.windows.iter().cloned().collect::<Vec<_>>())
+        .filter(|w| {
+            w.used_percent
+                .as_f64()
+                .is_some_and(|p| p >= EXHAUSTED_PERCENT)
+        })
+        .filter(|w| holds_back(&w.id))
+        .map(|w| w.id)
+        .collect();
+    let own = full
+        .iter()
+        .filter(|id| applies_to_model(id, model))
+        .find_map(|id| claude_window_model(id));
+    let all_models = full
+        .iter()
+        .any(|id| claude_window_model(id).is_none() && antigravity_window_pool(id).is_none());
+    own.filter(|_| !all_models)
+        .or_else(|| antigravity_model_pool(model).map(str::to_owned))
+}
+
+/// Like [`exhausted_reset_at`], scoped to the given model's quota where the
+/// provider meters model families separately (Antigravity `gemini-*` vs
+/// `3p-*`, Claude's week for one model).
 pub fn exhausted_reset_at_for_model(instance: &str, model: Option<&str>) -> Option<Timestamp> {
     let limits = get(instance)?;
     limits
         .windows
         .iter()
-        .filter(|w| w.used_percent.as_f64().is_some_and(|p| p >= EXHAUSTED_PERCENT))
-        .filter(|w| model.is_none_or(|m| antigravity_pool_matches(&w.id, m)))
+        .filter(|w| {
+            w.used_percent
+                .as_f64()
+                .is_some_and(|p| p >= EXHAUSTED_PERCENT)
+        })
+        .filter(|w| holds_back(&w.id))
+        .filter(|w| model.is_none_or(|m| applies_to_model(&w.id, m)))
         .filter_map(|w| w.resets_at.clone())
         // A window already past its reset is open again.
         .filter(|r| {
@@ -579,10 +739,81 @@ mod tests {
             !claude_blocked(&json!({ "status": "rejected", "overageStatus": "allowed" })),
             "overage carries on"
         );
-        assert!(
-            claude_windows(&json!({ "rateLimitType": "seven_day_opus", "utilization": 0.5 }))
-                .is_empty()
+        let opus =
+            claude_windows(&json!({ "rateLimitType": "seven_day_opus", "utilization": 0.5 }));
+        assert_eq!(opus[0].label, "Weekly \u{b7} Opus");
+        // A limit that blocks is full, even where its use is left out.
+        let rejected = json!({ "status": "rejected", "rateLimitType": "seven_day_opus", "overageStatus": "rejected" });
+        assert_eq!(
+            claude_windows(&rejected)[0].used_percent.as_f64(),
+            Some(100.0)
         );
+        assert!(
+            claude_windows(&json!({ "rateLimitType": "overage", "utilization": 0.5 })).is_empty()
+        );
+    }
+
+    #[test]
+    fn a_full_week_of_one_claude_model_leaves_the_others() {
+        let soon = crate::time_fmt::iso_from_millis(crate::time_fmt::now_millis() + 3_600_000);
+        let meter =
+            |id: &str, used: f64| json!({ "meterId": id, "usedPercent": used, "resetsAt": soon });
+        let status = |week: f64| {
+            json!({ "pools": [
+                { "poolId": "plan", "state": "available", "meters": [meter("five_hour", 12.5), meter("seven_day", week), { "meterId": "seven_day_overage_included" }] },
+                { "poolId": "seven_day_opus", "state": "exhausted", "meters": [meter("seven_day", 100.0)] },
+                { "poolId": "extra_usage", "state": "exhausted", "meters": [{ "meterId": "monthly_cap", "usedPercent": 100, "used": 12.4, "unit": "USD" }] },
+                { "poolId": "tomorrow_s", "meters": [meter("odd", 100.0)] },
+            ] })
+        };
+        let id = "claude-test-models";
+        merge(id, claude_quota_windows(&status(40.0)));
+        let shown: Vec<(String, String)> = get(id)
+            .unwrap()
+            .windows
+            .iter()
+            .map(|w| (w.id.clone(), w.label.clone()))
+            .collect();
+        let pair = |id: &str, label: &str| (id.to_owned(), label.to_owned());
+        assert_eq!(
+            shown,
+            [
+                pair("five_hour", "Session"),
+                pair("seven_day", "Weekly"),
+                pair("seven_day_opus", "Weekly \u{b7} Opus"),
+                pair("extra_usage", "Extra usage"),
+            ]
+        );
+        let limited = |model: &str| crate::failover::global().is_limited_for_model(id, model);
+        assert!(limited("claude-opus-5-5"));
+        assert!(!limited("claude-sonnet-5-5"), "only Opus's week is full");
+        assert_eq!(
+            limited_scope(id, "claude-opus-5-5").as_deref(),
+            Some("opus")
+        );
+        assert!(exhausted_reset_at_for_model(id, Some("claude-opus-5-5")).is_some());
+        assert_eq!(
+            exhausted_reset_at_for_model(id, Some("claude-sonnet-5-5")),
+            None
+        );
+
+        merge(id, claude_quota_windows(&status(100.0)));
+        assert!(
+            limited("claude-sonnet-5-5"),
+            "the week of all models is full"
+        );
+        merge(
+            id,
+            claude_quota_windows(&json!({ "pools": [
+                { "poolId": "plan", "meters": [meter("seven_day", 1.0)] },
+                { "poolId": "seven_day_opus", "meters": [meter("seven_day", 0.0)] },
+            ] })),
+        );
+        assert!(
+            !limited("claude-opus-5-5"),
+            "a fresh reading opens it again"
+        );
+        clear(id);
     }
 
     #[test]

@@ -65,6 +65,18 @@ enum TranscriptTextScale: String, CaseIterable, Identifiable {
         }
     }
 
+    #if os(macOS)
+    /// The Mac's prose size against `ChatMetrics.body`: 13, 14, 16 and 18 pt.
+    var factor: CGFloat {
+        switch self {
+        case .small: 13 / ChatMetrics.body
+        case .default: 1
+        case .large: 1.12
+        case .extraLarge: 1.26
+        }
+    }
+    #endif
+
     var dynamicTypeSize: DynamicTypeSize {
         switch self {
         case .small: .small
@@ -78,7 +90,33 @@ enum TranscriptTextScale: String, CaseIterable, Identifiable {
 enum AppPreferenceKeys {
     static let appearance = "appAppearance"
     static let transcriptTextScale = "transcriptTextScale"
+    static let keepWorkOpen = "keepWorkOpen"
+    static let readingLine = Reading.lineKey
+    static let readingWidth = Reading.widthKey
+    static let readingCode = Reading.codeKey
 }
+
+extension Reading {
+    #if os(macOS)
+    static var codeFont: Font { .system(size: codeSize, design: .monospaced) }
+    #else
+    static let codeFont = TypeRole.stepMono
+    #endif
+}
+
+#if os(macOS)
+/// Draws its content anew when a reading choice changes: every measured height
+/// and cached line of the conversation belongs to the old one.
+struct ReadingModifier: ViewModifier {
+    @AppStorage(AppPreferenceKeys.readingLine) private var line = Reading.Line.standard.rawValue
+    @AppStorage(AppPreferenceKeys.readingWidth) private var width = Reading.Width.standard.rawValue
+    @AppStorage(AppPreferenceKeys.readingCode) private var code = Reading.Code.standard.rawValue
+
+    func body(content: Content) -> some View {
+        content.id("\(line)-\(width)-\(code)")
+    }
+}
+#endif
 
 /// Applies the device-local appearance override across the app and its windows.
 struct AppAppearanceModifier: ViewModifier {
@@ -111,7 +149,7 @@ struct TranscriptTextScaleModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         #if os(macOS)
-        content.dynamicTypeSize(scale.dynamicTypeSize)
+        content.dynamicTypeSize(scale.dynamicTypeSize).environment(\.proseScale, scale.factor)
         #else
         content
         #endif

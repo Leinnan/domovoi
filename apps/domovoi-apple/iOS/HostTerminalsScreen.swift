@@ -17,6 +17,12 @@ struct HostTerminalsScreen: View {
     @State private var renaming: String?
     /// A standalone shell's screen, pushed over the list.
     @State private var detail = false
+    /// A new or reopened shell was requested; push into it when selected.
+    @State private var awaitingNew = false
+    @State private var selectedBefore: String?
+    /// The shell a destructive confirmation is open about.
+    @State private var stopping: WorkspaceTerminalEntryView?
+    @State private var removing: WorkspaceTerminalEntryView?
     /// The screen's text in a sheet, to select part of it.
     @State private var selecting: String?
     /// 11 points at the default text size, following the user's setting.
@@ -32,81 +38,112 @@ struct HostTerminalsScreen: View {
     }
     private var screen: TerminalScreenView? { workspace.screens.first }
 
-    private var font: UIFont { UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular) }
-    private var cell: CGSize {
-        let size = ("M" as NSString).size(withAttributes: [.font: font])
-        return CGSize(width: ceil(size.width * 100) / 100, height: ceil(font.lineHeight))
-    }
+    private var cell: CGSize { MevTerminalFont.cellSize(for: MevTerminalFont.font(size: fontSize)) }
 
     var body: some View {
-        Group {
-            if !workspace.asked {
-                ContentUnavailableView("Terminals", systemImage: "terminal", description: Text("Asking the server for its terminals…"))
-            } else if !workspace.available {
-                ContentUnavailableView(
-                    "Needs a newer server",
-                    systemImage: "terminal",
-                    description: Text("Update the server to see and keep shells here.")
-                )
-            } else {
-                list
+        content
+            .navigationTitle("Terminals")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { actionsMenu }
+            .onChange(of: workspace.selected) { _, next in
+                if awaitingNew, let next, next != selectedBefore {
+                    awaitingNew = false
+                    detail = true
+                }
+                selectedBefore = next
             }
+            .confirmationDialog("Stop this shell?", isPresented: asking($stopping), presenting: stopping) { entry in
+                Button("Stop Shell", role: .destructive) { core.update(.workspaceStop(terminalId: entry.id)) }
+            } message: { entry in
+                Text("“\(entry.name)” and its processes end. Its record stays on the server.")
+            }
+            .confirmationDialog("Remove this shell's record?", isPresented: asking($removing), presenting: removing) { entry in
+                Button("Remove", role: .destructive) {
+                    core.update(.workspaceRemove(terminalId: entry.id))
+                    if selected?.id == entry.id { detail = false }
+                }
+            } message: { entry in
+                Text("The record of “\(entry.name)” is deleted from the server.")
+            }
+            .alert("Rename Terminal", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+                TextField("Terminal name", text: Binding(get: { renaming ?? "" }, set: { renaming = $0 }))
+                Button("Cancel", role: .cancel) { renaming = nil }
+                Button("Rename") {
+                    let label = (renaming ?? "").trimmingCharacters(in: .whitespaces)
+                    if !label.isEmpty, let entry = selected {
+                        core.update(.workspaceRename(terminalId: entry.id, label: label))
+                    }
+                    renaming = nil
+                }
+            }
+            .sheet(item: Binding(get: { selecting.map(WorkspaceSelectableText.init) }, set: { selecting = $0?.text })) { item in
+                SelectTextSheet(text: item.text)
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if !workspace.asked {
+            ContentUnavailableView("Terminals", systemImage: "terminal", description: Text("Asking the server for its terminals…"))
+        } else if !workspace.available {
+            ContentUnavailableView(
+                "Needs a newer server",
+                systemImage: "terminal",
+                description: Text("Update the server to see and keep shells here.")
+            )
+        } else {
+            list
         }
-        .navigationTitle("Terminals")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            Menu {
-                if let entry = selected, let screen {
-                    if entry.running {
-                        if screen.watching {
-                            Button("Take Control", systemImage: "hand.tap") {
-                                typing = false
-                                core.update(.workspaceTakeControl(terminalId: entry.id))
-                            }
-                        } else {
-                            Button("Watch", systemImage: "eye") { core.update(.workspaceWatch(terminalId: entry.id)) }
-                        }
-                        Button("Detach", systemImage: "eject") { core.update(.workspaceDetach(terminalId: entry.id)) }
-                        Button("Stop Shell", systemImage: "stop.circle", role: .destructive) {
-                            core.update(.workspaceStop(terminalId: entry.id))
+    }
+
+    @ViewBuilder
+    private var actionsMenu: some View {
+        Menu {
+            if let entry = selected, let screen {
+                if entry.running {
+                    if screen.watching {
+                        Button("Take Control", systemImage: "hand.tap") {
+                            typing = false
+                            core.update(.workspaceTakeControl(terminalId: entry.id))
                         }
                     } else {
-                        Button("Open Fresh Shell", systemImage: "terminal") {
-                            core.update(.workspaceReopenFresh(terminalId: entry.id))
-                        }
-                        Button("Remove", systemImage: "trash", role: .destructive) {
-                            core.update(.workspaceRemove(terminalId: entry.id))
-                        }
+                        Button("Watch", systemImage: "eye") { core.update(.workspaceWatch(terminalId: entry.id)) }
                     }
-                    Button("Copy Screen", systemImage: "doc.on.doc") { Platform.copy(screen.plainText) }
-                    Button("Select Text…", systemImage: "selection.pin.in.out") { selecting = screen.plainText }
-                    Button("Rename…", systemImage: "pencil") { renaming = entry.name }
-                    Section("Text Size") {
-                        Button("Larger", systemImage: "textformat.size.larger") { textScale = min(2, textScale + 0.15) }
-                            .disabled(textScale >= 2)
-                        Button("Smaller", systemImage: "textformat.size.smaller") { textScale = max(0.6, textScale - 0.15) }
-                            .disabled(textScale <= 0.6)
-                        if textScale != 1 { Button("Default", systemImage: "arrow.counterclockwise") { textScale = 1 } }
+                    Button("Detach", systemImage: "eject") {
+                        core.update(.workspaceDetach(terminalId: entry.id))
+                        detail = false
+                    }
+                    Button("Stop Shell", systemImage: "stop.circle", role: .destructive) {
+                        stopping = entry
+                    }
+                } else {
+                    Button("Open Fresh Shell", systemImage: "terminal") {
+                        awaitingNew = true
+                        selectedBefore = workspace.selected
+                        core.update(.workspaceReopenFresh(terminalId: entry.id))
+                    }
+                    Button("Remove", systemImage: "trash", role: .destructive) {
+                        removing = entry
                     }
                 }
-            } label: { Image(systemName: "ellipsis.circle") }
-                .accessibilityLabel("Terminal actions")
-                .disabled(selected == nil)
-        }
-        .alert("Rename Terminal", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-            TextField("Terminal name", text: Binding(get: { renaming ?? "" }, set: { renaming = $0 }))
-            Button("Cancel", role: .cancel) { renaming = nil }
-            Button("Rename") {
-                let label = (renaming ?? "").trimmingCharacters(in: .whitespaces)
-                if !label.isEmpty, let entry = selected {
-                    core.update(.workspaceRename(terminalId: entry.id, label: label))
+                Button("Copy Screen", systemImage: "doc.on.doc") { Platform.copy(screen.plainText) }
+                Button("Select Text…", systemImage: "selection.pin.in.out") { selecting = screen.plainText }
+                Button("Rename…", systemImage: "pencil") { renaming = entry.name }
+                Section("Text Size") {
+                    Button("Larger", systemImage: "textformat.size.larger") { textScale = min(2, textScale + 0.15) }
+                        .disabled(textScale >= 2)
+                    Button("Smaller", systemImage: "textformat.size.smaller") { textScale = max(0.6, textScale - 0.15) }
+                        .disabled(textScale <= 0.6)
+                    if textScale != 1 { Button("Default", systemImage: "arrow.counterclockwise") { textScale = 1 } }
                 }
-                renaming = nil
             }
-        }
-        .sheet(item: Binding(get: { selecting.map(WorkspaceSelectableText.init) }, set: { selecting = $0?.text })) { item in
-            SelectTextSheet(text: item.text)
-        }
+        } label: { Image(systemName: "ellipsis.circle") }
+            .accessibilityLabel("Terminal actions")
+            .disabled(selected == nil)
+    }
+
+    private func asking(_ entry: Binding<WorkspaceTerminalEntryView?>) -> Binding<Bool> {
+        Binding(get: { entry.wrappedValue != nil }, set: { if !$0 { entry.wrappedValue = nil } })
     }
 
     private var list: some View {
@@ -117,6 +154,8 @@ struct HostTerminalsScreen: View {
                 Button("New Terminal") {
                     let trimmedName = name.trimmingCharacters(in: .whitespaces)
                     let trimmedCwd = cwd.trimmingCharacters(in: .whitespaces)
+                    awaitingNew = true
+                    selectedBefore = workspace.selected
                     core.update(.workspaceDraft(name: trimmedName, cwd: trimmedCwd))
                     core.update(.workspaceNewTerminal)
                     name = ""
@@ -185,9 +224,13 @@ struct HostTerminalsScreen: View {
                     Text("thread").font(TypeRole.meta).foregroundStyle(.secondary)
                 }
                 if !entry.running {
-                    Text("ended").font(TypeRole.meta).foregroundStyle(.secondary)
+                    let ended = entry.restored ? "restored" : entry.exitCode.map { "ended (\($0))" } ?? "ended"
+                    Text(ended).font(TypeRole.meta).foregroundStyle(.secondary)
                 } else if entry.open && entry.watching {
                     Text("watching").font(TypeRole.meta).foregroundStyle(.secondary)
+                }
+                if let agent = entry.agent {
+                    Text(agent.label).font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if !entry.subtitle.isEmpty {
                     Text(entry.subtitle).font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(1)
@@ -204,22 +247,12 @@ struct HostTerminalsScreen: View {
     private func screenView(_ screen: TerminalScreenView) -> some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                Color(uiColor: .systemBackground)
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(screen.lines.enumerated()), id: \.offset) { _, line in
-                        Text(terminalAttributed(line, fontSize: fontSize))
-                            .font(Font(font))
-                            .frame(height: cell.height, alignment: .leading)
-                            .fixedSize()
-                    }
+                MevTerminalGridView(model: MevTerminalGridModel(screen), fontSize: MevTerminalFont.clamp(fontSize), focused: typing, inset: inset) { rows, cols in
+                    resize(rows, cols, screen)
                 }
-                .padding(inset)
-                if screen.cursorVisible {
-                    Rectangle()
-                        .fill(Color.accentColor.opacity(typing ? 0.7 : 0.35))
-                        .frame(width: cell.width, height: cell.height)
-                        .offset(x: inset + CGFloat(screen.cursorCol) * cell.width, y: inset + CGFloat(screen.cursorRow) * cell.height)
-                }
+                // The grid measures when it appears: again for another
+                // terminal, or one taken over from watching.
+                .id("\(screen.id) \(screen.watching)")
                 TerminalKeyInput(active: $typing, cellHeight: cell.height, readOnly: screen.watching || screen.exited) { key, text, ctrl, alt in
                     core.update(.workspaceKey(key: key, text: text, ctrl: ctrl, alt: alt))
                 } paste: { text in
@@ -243,11 +276,31 @@ struct HostTerminalsScreen: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     .accessibilityLabel("Back to the live screen")
                 }
+                if screen.watching && !screen.exited {
+                    HStack(spacing: Space.s) {
+                        Text("Watching").font(TypeRole.meta)
+                        Button("Take Control") {
+                            if let entry = selected {
+                                typing = false
+                                core.update(.workspaceTakeControl(terminalId: entry.id))
+                            }
+                        }
+                        .font(TypeRole.meta.weight(.semibold))
+                        .buttonStyle(.borderless)
+                    }
+                    .padding(.horizontal, Space.m)
+                    .frame(minHeight: Size.chip)
+                    .glassChip()
+                    .padding(Space.s)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                }
                 if screen.exited {
                     HStack(spacing: Space.s) {
-                        Text(screen.hasSavedScreen ? "Last saved screen" : "Shell ended").font(TypeRole.meta)
+                        Text(screen.hasSavedScreen ? "Last saved screen" : screen.restored ? "Ended after server restart" : "Shell ended").font(TypeRole.meta)
                         Button("Open Fresh Shell") {
                             if let entry = selected {
+                                awaitingNew = true
+                                selectedBefore = workspace.selected
                                 core.update(.workspaceReopenFresh(terminalId: entry.id))
                             }
                         }
@@ -262,19 +315,13 @@ struct HostTerminalsScreen: View {
                 }
             }
             .clipped()
-            .onAppear { resize(geo.size, screen) }
-            .onChange(of: geo.size) { _, size in resize(size, screen) }
-            .onChange(of: screen.id) { _, _ in resize(geo.size, screen) }
-            .onChange(of: screen.watching) { _, _ in resize(geo.size, screen) }
-            .onChange(of: fontSize) { _, _ in resize(geo.size, screen) }
         }
     }
 
-    private func resize(_ size: CGSize, _ screen: TerminalScreenView) {
-        // A size mid-layout can be infinite or NaN, which a UInt32 can't hold.
-        guard size.width.isFinite, size.height.isFinite else { return }
-        let cols = UInt32(min(max(20, (size.width - 2 * inset) / cell.width), 1000))
-        let rows = UInt32(min(max(4, (size.height - 2 * inset) / cell.height), 500))
+    private func resize(_ rows: Int, _ cols: Int, _ screen: TerminalScreenView) {
+        guard !screen.watching else { return }
+        // A phone's smallest: what the shell can still be read in.
+        let cols = UInt32(max(20, cols)), rows = UInt32(max(4, rows))
         guard cols != screen.cols || rows != screen.rows else { return }
         core.update(.workspaceResize(terminalId: screen.id, rows: rows, cols: cols))
     }

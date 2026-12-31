@@ -65,9 +65,33 @@ pub fn appends_system_prompt(init: &Value) -> bool {
 /// `_meta` for `session/new` and `session/resume`: the instructions about
 /// Domovoi's tools as a system prompt addition, when the agent takes one.
 /// The agent keeps none of it between processes, so every activation sends it.
-pub fn session_meta(init: &Value, instructions: Option<&str>) -> Option<Value> {
-    let append = instructions.filter(|_| appends_system_prompt(init))?;
-    Some(json!({ "antigravity": { "systemPrompt": { "append": append } } }))
+///
+/// `eager` names a server whose tools the agent has at hand from the start:
+/// since 1.5.26 it loads a client's only once it looks for them. The user's
+/// own stay so, as many tools would crowd each other out.
+pub fn session_meta(
+    init: &Value,
+    instructions: Option<&str>,
+    eager: Option<&str>,
+) -> Option<Value> {
+    let mut meta = json!({});
+    if let Some(append) = instructions.filter(|_| appends_system_prompt(init)) {
+        meta["systemPrompt"] = json!({ "append": append });
+    }
+    if let Some(server) = eager {
+        meta["eagerMcpServers"] = json!([server]);
+    }
+    (meta != json!({})).then(|| json!({ "antigravity": meta }))
+}
+
+/// `session/fork`'s parameters: `params` for a copy of `session` that ends
+/// with the turn holding `message`. The nesting matters: agy ignores a key it
+/// does not know, and then copies the whole session.
+pub fn fork_params(params: &Value, session: &str, message: &str) -> Value {
+    let mut params = params.clone();
+    params["sessionId"] = json!(session);
+    params["_meta"]["jetbrains"]["air"]["fork"]["messageId"] = json!(message);
+    params
 }
 
 /// A select option's choices, groups flattened.
@@ -709,8 +733,10 @@ pub fn question_answer(
 }
 
 /// The answers an approval offers, as the client shows them; "Allow for
-/// this thread" carries the agent's security warning.
-pub fn approval_options(params: &Value) -> Vec<ApprovalOption> {
+/// this thread" carries the agent's security warning. The agent itself mostly
+/// offers no lasting answer: Domovoi keeps it, when the request says what it
+/// is for (`keepable`).
+pub fn approval_options(params: &Value, keepable: bool) -> Vec<ApprovalOption> {
     if is_question(params) {
         return vec![];
     }
@@ -731,8 +757,9 @@ pub fn approval_options(params: &Value) -> Vec<ApprovalOption> {
             warning: None,
         });
     }
-    if let Some(always) = with("allow_always") {
-        let warning = &always["_meta"]["agy.security.warning"];
+    let always = with("allow_always");
+    if keepable && (always.is_some() || with("allow_once").is_some()) {
+        let warning = always.map_or(&Value::Null, |o| &o["_meta"]["agy.security.warning"]);
         let text = [warning["message"].as_str(), warning["title"].as_str()]
             .into_iter()
             .flatten()
@@ -769,6 +796,20 @@ pub fn prompt_usage(usage: &Value) -> Option<(u64, u64, u64, u64)> {
     let thought = usage["thoughtTokens"].as_u64().unwrap_or(0);
     let input = input + cached;
     Some((input, cached.min(input), output, thought.min(output)))
+}
+
+/// The answer of a turn that took another prompt while it ran. Each answer
+/// counts what the agent wrote since the one before; the input is the last's,
+/// which holds the conversation so far.
+pub fn merged_answer(before: &Value, mut last: Value) -> Value {
+    for key in ["outputTokens", "thoughtTokens"] {
+        if let (Some(earlier), Some(later)) =
+            (before["usage"][key].as_u64(), last["usage"][key].as_u64())
+        {
+            last["usage"][key] = json!(earlier + later);
+        }
+    }
+    last
 }
 
 /// The real path of `requested` when it is inside one of `roots` (every
@@ -1003,19 +1044,29 @@ mod tests {
             question_answer(&ask, Some(&by_id)).unwrap()["outcome"]["optionId"],
             "o1"
         );
-        assert!(approval_options(&ask).is_empty());
+        assert!(approval_options(&ask, true).is_empty());
 
         let approve = json!({ "toolCall": { "toolCallId": "call-1", "title": "rm" }, "options": [
             { "optionId": "y", "name": "Allow", "kind": "allow_once" },
             { "optionId": "a", "name": "Always", "kind": "allow_always", "_meta": { "agy.security.warning": { "message": " Runs any command " } } },
             { "optionId": "n", "name": "No", "kind": "reject_once" }] });
         assert!(question(&approve).is_none());
-        let options = serde_json::to_value(approval_options(&approve)).unwrap();
+        let options = serde_json::to_value(approval_options(&approve, true)).unwrap();
         assert_eq!(
             options,
             json!([{ "decision": "accept", "label": "Allow once" }, { "decision": "acceptForSession", "label": "Allow for this thread", "warning": "Runs any command" },
             { "decision": "decline", "label": "Deny" }, { "decision": "cancel", "label": "Cancel" }])
         );
+        // As agy offers it: a lasting answer is Domovoi's, when it can keep one.
+        let once = json!({ "options": [{ "optionId": "allow", "kind": "allow_once" }, { "optionId": "deny", "kind": "reject_once" }] });
+        let decisions = |keepable| {
+            approval_options(&once, keepable)
+                .into_iter()
+                .map(|o| o.decision)
+                .collect::<Vec<_>>()
+        };
+        assert!(decisions(true).contains(&ApprovalDecision::AcceptForSession));
+        assert!(!decisions(false).contains(&ApprovalDecision::AcceptForSession));
     }
 
     #[test]
@@ -1034,11 +1085,15 @@ mod tests {
         assert_eq!(params["info"], params["clientInfo"]);
         let init = json!({ "agentCapabilities": { "_meta": { "antigravity": { "systemPrompt": { "append": true } } } } });
         assert_eq!(
-            session_meta(&init, Some("tools")).unwrap(),
+            session_meta(&init, Some("tools"), None).unwrap(),
             json!({ "antigravity": { "systemPrompt": { "append": "tools" } } })
         );
-        assert_eq!(session_meta(&json!({}), Some("tools")), None);
-        assert_eq!(session_meta(&init, None), None);
+        assert_eq!(session_meta(&json!({}), Some("tools"), None), None);
+        assert_eq!(
+            session_meta(&json!({}), None, Some("domovoi")),
+            Some(json!({ "antigravity": { "eagerMcpServers": ["domovoi"] } }))
+        );
+        assert_eq!(session_meta(&init, None, None), None);
     }
 
     #[test]
@@ -1058,6 +1113,16 @@ mod tests {
             Some((10, 0, 4, 4))
         );
         assert_eq!(prompt_usage(&json!({})), None);
+    }
+
+    #[test]
+    fn a_steered_turn_counts_all_it_wrote_and_its_last_input() {
+        let answer = |input: u64, output: u64, stop: &str| json!({ "stopReason": stop, "usage": { "inputTokens": input, "outputTokens": output, "thoughtTokens": 5 } });
+        let merged = merged_answer(&answer(100, 20, "end_turn"), answer(110, 30, "cancelled"));
+        assert_eq!(merged["stopReason"], "cancelled");
+        assert_eq!(prompt_usage(&merged["usage"]), Some((110, 0, 50, 10)));
+        let bare = json!({ "stopReason": "end_turn" });
+        assert_eq!(merged_answer(&answer(1, 2, "end_turn"), bare.clone()), bare);
     }
 
     #[test]
@@ -1176,8 +1241,7 @@ mod tests {
             "a relative path escaping the workspace is rejected"
         );
         assert!(
-            read_text_file(&json!({ "path": "relative/a.txt" }), &roots, None)
-                .is_err(),
+            read_text_file(&json!({ "path": "relative/a.txt" }), &roots, None).is_err(),
             "relative to the first root when cwd is omitted"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1247,10 +1311,19 @@ mod tests {
         );
         let with_auto = json!({ "id": "mode", "category": "mode", "type": "select", "currentValue": "default",
             "options": [{ "value": "default", "name": "Default" }, { "value": "auto", "name": "Auto" }] });
-        assert_eq!(resolved_mode_for_option_with(&with_auto, "auto", "default"), "auto");
-        assert_eq!(resolved_mode_for_option_with(&with_plan, "auto", "default"), "default");
+        assert_eq!(
+            resolved_mode_for_option_with(&with_auto, "auto", "default"),
+            "auto"
+        );
+        assert_eq!(
+            resolved_mode_for_option_with(&with_plan, "auto", "default"),
+            "default"
+        );
         let s_with_auto =
             json!({ "modes": { "availableModes": [{ "id": "default" }, { "id": "auto" }] } });
-        assert_eq!(resolved_mode_for_session_with(&s_with_auto, "auto", "default"), "auto");
+        assert_eq!(
+            resolved_mode_for_session_with(&s_with_auto, "auto", "default"),
+            "auto"
+        );
     }
 }

@@ -23,6 +23,7 @@ struct Shown {
     tasks: Vec<ScheduledTaskView>,
     runs: (String, Vec<ScheduledRunView>),
     deliveries: (String, Vec<WebhookDeliveryView>),
+    delivery: (String, String),
     zone: String,
     filter: &'static str,
     query: String,
@@ -86,6 +87,10 @@ impl ScheduledPage {
             deliveries: (
                 view.webhook_deliveries_task.clone(),
                 view.webhook_deliveries.clone(),
+            ),
+            delivery: (
+                view.webhook_delivery_id.clone(),
+                view.webhook_delivery_text.clone(),
             ),
             zone: view.scheduled_time_zone.clone(),
             filter: self.filter,
@@ -427,6 +432,23 @@ fn webhook(parent: Rid, task: &ScheduledTaskView, shown: &Shown, actions: &Actio
         word(line, &delivery.method, 12.0, "meta");
         wide(line, &delivery.detail, 12.0, "muted");
         word(line, &delivery.received, 11.5, "muted");
+        let open = shown.delivery.0 == delivery.id;
+        chip(
+            line,
+            if open { "Hide" } else { "Details" },
+            actions,
+            Action::core(Event::LoadWebhookDelivery {
+                id: task.id.clone(),
+                delivery_id: if open {
+                    String::new()
+                } else {
+                    delivery.id.clone()
+                },
+            }),
+        );
+        if open {
+            note(parent, &shown.delivery.1, "meta");
+        }
     }
 }
 

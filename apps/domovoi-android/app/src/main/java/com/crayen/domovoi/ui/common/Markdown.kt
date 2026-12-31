@@ -1,5 +1,13 @@
 package com.crayen.domovoi.ui.common
 
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.foundation.layout.Spacer
+import com.crayen.domovoi.ui.theme.ChatMetrics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -42,6 +50,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -126,8 +135,9 @@ private fun styledMarkdown(
                     fontStyle = if (run.italic) FontStyle.Italic else null,
                     textDecoration = if (run.strike) TextDecoration.LineThrough else null,
                     fontFamily = if (run.code) Mono else null,
-                    background = if (run.code) colors.surfaceContainerHighest else Color.Unspecified,
                 )) {
+                    // `ProseText` draws the tile behind it.
+                    val code = if (run.code) pushStringAnnotation(INLINE_CODE, "") else null
                     val link = run.link
                     val wsLink = run.workspaceLink
                     when {
@@ -141,10 +151,42 @@ private fun styledMarkdown(
                         )) { append(run.text) }
                         else -> append(run.text)
                     }
+                    if (code != null) pop(code)
                 }
             }
         }
     }
+}
+
+private const val INLINE_CODE = "inline-code"
+
+/** Text with a rounded tile behind its inline code. */
+@Composable
+private fun ProseText(text: AnnotatedString, style: TextStyle, modifier: Modifier = Modifier, color: Color = Color.Unspecified, fontWeight: FontWeight? = null, textAlign: TextAlign? = null) {
+    val codes = remember(text) { text.getStringAnnotations(INLINE_CODE, 0, text.length) }
+    if (codes.isEmpty()) {
+        Text(text, style = style, color = color, fontWeight = fontWeight, textAlign = textAlign, modifier = modifier)
+        return
+    }
+    val tile = MaterialTheme.colorScheme.surfaceContainerHighest
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    Text(
+        text, style = style, color = color, fontWeight = fontWeight, textAlign = textAlign, onTextLayout = { layout = it },
+        modifier = modifier.drawBehind {
+            // The layout may be of the text before this one for a frame while it streams.
+            val laid = layout?.takeIf { it.layoutInput.text == text } ?: return@drawBehind
+            val radius = CornerRadius(ChatMetrics.codeRadius.toPx())
+            for (code in codes) for (line in laid.getLineForOffset(code.start)..laid.getLineForOffset(code.end - 1)) {
+                val from = maxOf(code.start, laid.getLineStart(line))
+                val to = minOf(code.end, laid.getLineEnd(line, visibleEnd = true)) - 1
+                if (to < from) continue
+                val first = laid.getBoundingBox(from)
+                val last = laid.getBoundingBox(to)
+                val left = minOf(first.left, last.left)
+                drawRoundRect(tile, Offset(left - 1.dp.toPx(), first.top + 2.dp.toPx()), Size(maxOf(first.right, last.right) - left + 2.dp.toPx(), first.height - 4.dp.toPx()), radius)
+            }
+        },
+    )
 }
 
 /** The core's markdown blocks; a caret after the last while it streams. */
@@ -158,10 +200,11 @@ fun MarkdownBlocks(
     /** Who wrote this ("Agent"): a screen reader says it before the first block. */
     speaker: String? = null,
 ) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(Space.s + Space.xxs)) {
+    Column(modifier) {
         var i = 0
         while (i < blocks.size) {
             val block = blocks[i]
+            if (i > 0) Spacer(Modifier.height(gapBetween(blocks[i - 1], block)))
             if (block.kind == "table_row") {
                 val start = i
                 i++
@@ -179,6 +222,26 @@ fun MarkdownBlocks(
             i++
         }
     }
+}
+
+/** The room between two blocks: a heading is closer to what it is over, and a list holds together. */
+private fun gapBetween(above: MarkdownBlock, below: MarkdownBlock): Dp = when {
+    below.kind == "heading" -> ChatMetrics.headingAbove
+    above.kind == "heading" -> ChatMetrics.headingBelow
+    above.kind == "list_item" && below.kind == "list_item" -> ChatMetrics.listGap
+    else -> ChatMetrics.paragraphGap
+}
+
+/** Headings step down to the body's size, never under it. */
+@Composable
+private fun headingStyle(level: UInt): TextStyle {
+    val (size, line) = when {
+        level <= 1u -> ChatMetrics.heading1 to 28.sp
+        level == 2u -> ChatMetrics.heading2 to 26.sp
+        level == 3u -> ChatMetrics.heading3 to 24.sp
+        else -> ChatMetrics.heading4 to 24.sp
+    }
+    return MaterialTheme.typography.titleLarge.copy(fontSize = size, lineHeight = line)
 }
 
 @Composable
@@ -199,15 +262,11 @@ private fun MarkdownBlockView(
     // without the caret while it streams. Other blocks are read as drawn (their links stay links).
     val spoken = if (speaker != null || caret) Modifier.semantics { contentDescription = if (speaker != null) "$speaker: ${text.text}" else text.text } else Modifier
     when (block.kind) {
-        "heading" -> Text(
+        "heading" -> ProseText(
             shown,
-            style = when {
-                block.level <= 1u -> MaterialTheme.typography.titleLarge
-                block.level == 2u -> MaterialTheme.typography.titleMedium
-                else -> MaterialTheme.typography.titleSmall
-            },
+            style = headingStyle(block.level),
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.widthIn(max = 680.dp).padding(top = Space.xs).semantics { heading() }.then(spoken),
+            modifier = Modifier.widthIn(max = ChatMetrics.column).semantics { heading() }.then(spoken),
         )
         "code", "html_source", "html_document", "svg_document" -> {
             val artifactId = block.artifactId
@@ -251,14 +310,14 @@ private fun MarkdownBlockView(
                     },
                 ),
             )
-            Text(shown, style = body, modifier = Modifier.widthIn(max = 680.dp).then(spoken))
+            ProseText(shown, style = body, modifier = Modifier.widthIn(max = ChatMetrics.column).then(spoken))
         }
-        "quote" -> Row(Modifier.widthIn(max = 680.dp).padding(start = Space.s * (block.quoteDepth.toInt() - 1).coerceIn(0, 5)).height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+        "quote" -> Row(Modifier.widthIn(max = ChatMetrics.column).padding(start = Space.s * (block.quoteDepth.toInt() - 1).coerceIn(0, 5)).height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
             Box(Modifier.width(3.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small))
-            Text(shown, style = body, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = spoken)
+            ProseText(shown, style = body, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = spoken)
         }
         "rule" -> HorizontalDivider(Modifier.padding(vertical = Space.xs))
-        else -> Text(shown, style = body, modifier = Modifier.widthIn(max = 680.dp).then(spoken))
+        else -> ProseText(shown, style = body, modifier = Modifier.widthIn(max = ChatMetrics.column).then(spoken))
     }
 }
 
@@ -298,7 +357,7 @@ private fun MarkdownTable(rows: List<MarkdownBlock>, onWorkspaceArtifact: ((Stri
                 Row(Modifier.background(bg)) {
                     texts[index].forEachIndexed { column, cell ->
                         val head = heads?.get(column)?.text?.takeIf { !row.header && it.isNotEmpty() && cell.isNotEmpty() }
-                        Text(
+                        ProseText(
                             cell,
                             style = style,
                             fontWeight = if (row.header) FontWeight.SemiBold else FontWeight.Normal,

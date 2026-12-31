@@ -487,6 +487,18 @@ struct PrepareInput {
     mode: String,
 }
 
+/// What `git.trustFolder` is asked with: a checkout that holds a fork's code.
+#[derive(Deserialize)]
+struct TrustInput {
+    cwd: String,
+}
+
+/// Why the folder is still held back, after `git.trustFolder`: nothing, then.
+#[derive(serde::Serialize)]
+struct TrustAnswer {
+    untrusted: Option<domovoi_model::typed::VcsUntrustedFolder>,
+}
+
 /// t3code's `sanitizeBranchFragment` (ASCII).
 pub fn sanitize_branch_fragment(raw: &str) -> String {
     let trim_set = |c: char| matches!(c, '.' | '/' | '_' | '-') || c.is_whitespace();
@@ -615,6 +627,32 @@ async fn prepare_pull_request_thread(
         head_repository,
         resolved: pull_request,
     } = pr;
+    let base_branch = pull_request.base_branch.clone();
+    let url = pull_request.url.clone();
+    // A fork's code: the folder's own hooks and instructions wait for a
+    // person's trust.
+    let hold = async |path: &str, branch: &str, own_folder: bool| {
+        if !cross {
+            return;
+        }
+        let remote = primary_remote(cwd)
+            .await
+            .map_or_else(|| "origin".to_owned(), |(name, _)| name);
+        let head = match &pr_head {
+            Some(head) => head.clone(),
+            None => head_sha(path).await.unwrap_or_default(),
+        };
+        let checkout = crate::folder_trust::Checkout {
+            path: path.to_owned(),
+            pull_request: number,
+            url: url.clone(),
+            branch: branch.to_owned(),
+            head,
+            base: format!("refs/remotes/{remote}/{base_branch}"),
+            own_folder,
+        };
+        crate::folder_trust::record(state.store.db(), &checkout);
+    };
     let prepared = |branch: String, worktree_path: Option<String>, on_head: bool| {
         GitPreparePullRequestThreadResult {
             pull_request: pull_request.clone(),
@@ -657,11 +695,10 @@ async fn prepare_pull_request_thread(
         })?;
         let status = status_details(cwd).await?;
         let on_head = pr_head.is_some() && head_sha(cwd).await == pr_head;
-        return Ok(prepared(
-            status.branch.unwrap_or(head_branch),
-            None,
-            on_head,
-        ));
+        let branch = status.branch.unwrap_or(head_branch);
+        let top = git(cwd, &["rev-parse", "--show-toplevel"]).await.stdout;
+        hold(crate::util::without_line_ending(&top), &branch, false).await;
+        return Ok(prepared(branch, None, on_head));
     }
     let local: Vec<String> = git(
         cwd,
@@ -683,6 +720,7 @@ async fn prepare_pull_request_thread(
         } else if line.strip_prefix("branch refs/heads/") == Some(branch.as_str()) {
             if let Some(path) = current.clone().filter(|p| Path::new(p) != Path::new(cwd)) {
                 let on_head = pr_head.is_some() && head_sha(&path).await == pr_head;
+                hold(&path, &branch, true).await;
                 return Ok(prepared(branch, Some(path), on_head));
             }
         }
@@ -723,6 +761,7 @@ async fn prepare_pull_request_thread(
     )
     .await?;
     let on_head = pr_head.is_some() && head_sha(&path_str).await == pr_head;
+    hold(&path_str, &branch, true).await;
     Ok(prepared(branch, Some(path_str), on_head))
 }
 
@@ -969,6 +1008,7 @@ async fn generate_pr_content(
         model_backend: crate::model_services::claude::default_binding(),
         investigate: false,
         attended: true,
+        plan_allowed: false,
     })
     .await?;
     let title = answer
@@ -2497,6 +2537,16 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
         "git.preparePullRequestThread",
         |ctx: Arc<ConnCtx>, input: PrepareInput| {
             prepare_pull_request_thread(ctx.state.clone(), input)
+        },
+    )
+    .unary(
+        "git.trustFolder",
+        |ctx: Arc<ConnCtx>, input: TrustInput| async move {
+            crate::folder_trust::trust(ctx.state.store.db(), &input.cwd)
+                .await
+                .map_err(|e| manager_error("trustFolder", &input.cwd, e.to_string()))?;
+            let untrusted = crate::folder_trust::untrusted(ctx.state.store.db(), &input.cwd).await;
+            Ok::<_, Failure>(TrustAnswer { untrusted })
         },
     )
     .unary(

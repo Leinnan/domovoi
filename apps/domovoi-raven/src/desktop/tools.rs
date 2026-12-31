@@ -23,6 +23,8 @@ pub enum ToolOp {
     RemoveVariable(usize),
     /// A variable became sensitive, or no longer is.
     Sensitive(usize),
+    /// Sends the pasted address of a server's sign-in.
+    CompleteSignIn(String),
 }
 
 struct Variable {
@@ -43,6 +45,7 @@ struct Form {
     args: Rid,
     url_part: Rid,
     url: Rid,
+    client_id: Rid,
     variables_title: Rid,
     variables: Rid,
     rows: Vec<Variable>,
@@ -58,6 +61,8 @@ pub struct Tools {
     editor_scroll: Rid,
     editor: Rid,
     form: Option<Form>,
+    /// The field for a sign-in's pasted address, and its server.
+    paste: Option<(String, Rid)>,
     previous: Option<(ToolsView, bool)>,
 }
 
@@ -107,6 +112,7 @@ impl Tools {
             editor_scroll,
             editor,
             form: None,
+            paste: None,
             previous: None,
         }
     }
@@ -135,9 +141,19 @@ impl Tools {
                 if self.form.take().is_some() {
                     unsafe { Rwidget_clear_children(self.editor) };
                 }
+                // What was pasted outlives the redraw.
+                let typed = self
+                    .paste
+                    .take()
+                    .map(|(server, field)| (server, input_text(field)));
                 redraw(self.list, self.scroll, || {
-                    draw(self.list, view, connected, actions);
+                    self.paste = draw(self.list, view, connected, actions);
                 });
+                if let (Some((server, field)), Some((was, text))) = (&self.paste, &typed)
+                    && server == was
+                {
+                    unsafe { Rtext_input_set_text(*field, string(text).as_ptr()) };
+                }
             }
         }
         self.previous = Some((view.clone(), connected));
@@ -146,8 +162,17 @@ impl Tools {
     /// Does what a button of the editor asks for; the draft to save, if it
     /// was that one.
     pub fn op(&mut self, op: ToolOp, actions: &Actions) -> Option<Event> {
+        if let ToolOp::CompleteSignIn(server) = &op {
+            let (_, field) = self.paste.as_ref().filter(|(name, _)| name == server)?;
+            return Some(Event::AgentTools {
+                action: "completeSignIn".into(),
+                name: server.clone(),
+                value: input_text(*field),
+            });
+        }
         let form = self.form.as_mut()?;
         match op {
+            ToolOp::CompleteSignIn(_) => {}
             ToolOp::Save => {
                 return Some(Event::SaveToolServer {
                     draft: form.draft(),
@@ -187,10 +212,11 @@ impl NewVariable for ToolVariableView {
     }
 }
 
-fn draw(list: Rid, view: &ToolsView, connected: bool, actions: &Actions) {
+/// The list; the field it has for a pasted address, if it has one.
+fn draw(list: Rid, view: &ToolsView, connected: bool, actions: &Actions) -> Option<(String, Rid)> {
     if !connected {
         note(list, "Connect to the server to manage its tools.", "muted");
-        return;
+        return None;
     }
     if !view.supported {
         note(
@@ -198,7 +224,7 @@ fn draw(list: Rid, view: &ToolsView, connected: bool, actions: &Actions) {
             "Update Domovoi on this server to manage its tools.",
             "muted",
         );
-        return;
+        return None;
     }
     let scope = row(list, SPACE_SM);
     word(scope, "Settings for", 13.0, "");
@@ -218,7 +244,7 @@ fn draw(list: Rid, view: &ToolsView, connected: bool, actions: &Actions) {
 
     if view.import_open {
         draw_import(list, view, actions);
-        return;
+        return None;
     }
 
     let servers = card_column(list, SPACE_SM);
@@ -231,8 +257,12 @@ fn draw(list: Rid, view: &ToolsView, connected: bool, actions: &Actions) {
     if !view.loaded {
         note(servers, "Loading tools…", "muted");
     }
+    let mut paste = None;
     for server in &view.servers {
         server_row(servers, server, actions);
+        if let Some(field) = sign_in_block(servers, server, actions) {
+            paste = Some((server.name.clone(), field));
+        }
     }
     let buttons = wrap_row(servers);
     name(
@@ -245,7 +275,7 @@ fn draw(list: Rid, view: &ToolsView, connected: bool, actions: &Actions) {
     );
 
     if view.skills.is_empty() {
-        return;
+        return paste;
     }
     let skills = card_column(list, SPACE_SM);
     heading(skills, "Skills");
@@ -273,6 +303,55 @@ fn draw(list: Rid, view: &ToolsView, connected: bool, actions: &Actions) {
             );
         }
     }
+    paste
+}
+
+/// A sign-in under way or just failed; the field for a pasted address.
+fn sign_in_block(parent: Rid, server: &ToolServerRowView, actions: &Actions) -> Option<Rid> {
+    let sign_in = server.sign_in.as_ref()?;
+    let block = add(parent, panel(R_WIDGET_VBOX, SPACE_SM));
+    let named = |what: &str| format!("tools-{what}:{}", server.name);
+    let cancel = |line: Rid, title: &str| {
+        let cancel = chip(line, title, actions, act("cancelSignIn", &server.name, ""));
+        name(cancel, &named("sign-in-cancel"));
+    };
+    if !sign_in.error.is_empty() {
+        note(block, &sign_in.error, "error-text");
+    }
+    let mut field = None;
+    if sign_in.waiting {
+        note(
+            block,
+            "Sign in on the page. A browser on another device ends on an address it cannot open: paste it here.",
+            "muted",
+        );
+        let line = row(block, SPACE_SM);
+        let open = chip(
+            line,
+            "Open sign-in page",
+            actions,
+            Action::OpenUrl(sign_in.url.clone()),
+        );
+        name(open, &named("sign-in-open"));
+        let pasted = fill(line, input("Paste the address", ""));
+        unsafe { Rwidget_set_accessible_name(pasted, c"Sign-in address".as_ptr()) };
+        name(pasted, &named("sign-in-address"));
+        chip(
+            line,
+            "Complete",
+            actions,
+            Action::Tool(ToolOp::CompleteSignIn(server.name.clone())),
+        );
+        cancel(line, "Cancel");
+        field = Some(pasted);
+    } else if sign_in.error.is_empty() {
+        let line = row(block, SPACE_SM);
+        word(line, "Starting the sign-in…", 12.0, "muted");
+        cancel(line, "Cancel");
+    } else {
+        cancel(wrap_row(block), "Dismiss");
+    }
+    field
 }
 
 /// A switch that says what it is, with the detail under it.
@@ -301,6 +380,22 @@ fn server_row(parent: Rid, server: &ToolServerRowView, actions: &Actions) {
     );
     if server.inherited {
         word(line, "From all projects", 12.0, "muted");
+    }
+    if !server.auth_label.is_empty() {
+        word(line, &server.auth_label, 12.0, "muted");
+    }
+    let busy = server
+        .sign_in
+        .as_ref()
+        .is_some_and(|sign_in| sign_in.waiting || sign_in.error.is_empty());
+    let (action, title) = match server.auth.as_str() {
+        "required" | "expired" => ("signIn", "Sign in"),
+        "signedIn" => ("signOut", "Sign out"),
+        _ => ("", ""),
+    };
+    if !action.is_empty() && !busy {
+        let sign = chip(line, title, actions, act(action, &server.name, ""));
+        name(sign, &format!("tools-{action}:{}", server.name));
     }
     if server.switched_here {
         chip(
@@ -412,6 +507,12 @@ fn build(column: Rid, editor: &ToolEditorView, actions: &Actions) -> Form {
     }
     let url_part = add(column, panel(R_WIDGET_VBOX, SPACE_SM));
     let url = field(url_part, "Address", "https://example.com/mcp", &editor.url);
+    let client_id = field(
+        url_part,
+        "OAuth client ID (only for a server that registers no apps by itself)",
+        "",
+        &editor.oauth_client_id,
+    );
 
     let variables_title = caption(column, "");
     let variables = add(column, panel(R_WIDGET_VBOX, SPACE_SM));
@@ -431,6 +532,7 @@ fn build(column: Rid, editor: &ToolEditorView, actions: &Actions) -> Form {
         args,
         url_part,
         url,
+        client_id,
         variables_title,
         variables,
         rows: Vec::new(),
@@ -514,6 +616,7 @@ impl Form {
             command: input_text(self.command),
             args: editor_text(self.args),
             url: input_text(self.url),
+            oauth_client_id: input_text(self.client_id),
             variables: self
                 .rows
                 .iter()

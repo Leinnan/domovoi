@@ -532,6 +532,12 @@ struct Payload {
     internal_chat_message_metadata_passthrough: Option<Value>,
 }
 
+fn present_value<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<Value>>, D::Error> {
+    Option::<Value>::deserialize(d).map(Some)
+}
+
 /// t3code's `TranscriptRecord`: the fields of Claude and Codex lines it reads.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -546,6 +552,11 @@ struct Record {
     is_sidechain: Option<bool>,
     is_meta: Option<bool>,
     is_compact_summary: Option<bool>,
+    /// Claude Code: `worktree-state` record payload (`Some(None)` on exit).
+    #[serde(default, deserialize_with = "present_value")]
+    worktree_session: Option<Option<Value>>,
+    /// Claude Code: `relocated` record target cwd.
+    relocated_cwd: Option<String>,
     /// Claude Code: who wrote a user record (`{"kind": "human"}` for the
     /// person; `task-notification` and others for the harness).
     origin: Option<Value>,
@@ -1139,10 +1150,203 @@ fn should_retain(source: Source, r: &Record) -> bool {
     }
 }
 
+/// The current working folder of a session and any Claude worktree metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SessionLocation {
+    pub cwd: String,
+    pub session_id: Option<String>,
+    /// From Claude's `worktree-state.worktreeSession.originalCwd` (or `preEnterOriginalCwd`).
+    pub original_cwd: Option<String>,
+    /// From Claude's `worktree-state.worktreeSession.worktreeBranch`.
+    pub worktree_branch: Option<String>,
+    /// True when `cwd` came from an explicit `worktree-state` or `relocated` record
+    /// (strong signal); false when it came only from a plain transcript `cwd` (weak).
+    pub explicit_state: bool,
+}
+
+impl SessionLocation {
+    pub(crate) fn plain(cwd: impl Into<String>) -> Self {
+        Self {
+            cwd: cwd.into(),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WtState {
+    Active {
+        path: String,
+        branch: Option<String>,
+        original_cwd: Option<String>,
+    },
+    Exited,
+}
+
+fn nonblank_str(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_worktree_state(v: &Value) -> Option<WtState> {
+    if v["type"] != "worktree-state" {
+        return None;
+    }
+    match v.get("worktreeSession") {
+        Some(Value::Null) => Some(WtState::Exited),
+        Some(Value::Object(ws)) => {
+            let path = ws
+                .get("worktreePath")
+                .and_then(nonblank_str)?;
+            let branch = ws.get("worktreeBranch").and_then(nonblank_str);
+            let original_cwd = ws
+                .get("originalCwd")
+                .and_then(nonblank_str)
+                .or_else(|| ws.get("preEnterOriginalCwd").and_then(nonblank_str));
+            Some(WtState::Active {
+                path,
+                branch,
+                original_cwd,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Folds transcript records in forward (oldest-to-newest) order to recover the
+/// session's current folder (last `worktree-state`, else last `relocatedCwd`,
+/// else last non-sidechain `cwd`; Codex: last `turn_context.cwd`).
+#[derive(Default)]
+struct LocationFold {
+    session_id: Option<String>,
+    wt_state: Option<WtState>,
+    relocated_cwd: Option<String>,
+    last_cwd: Option<String>,
+    turn_context_cwd: Option<String>,
+    first_cwd: Option<String>,
+}
+
+impl LocationFold {
+    fn feed_record(&mut self, source: Source, r: &Record) {
+        if let Some(id) = r
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.session_id = Some(id.to_owned());
+        }
+        match source {
+            Source::Claude => {
+                if r.kind() == "worktree-state"
+                    && let Some(ws_opt) = &r.worktree_session
+                {
+                    match ws_opt {
+                        None => self.wt_state = Some(WtState::Exited),
+                        Some(ws) => {
+                            if let Some(path) = ws.get("worktreePath").and_then(nonblank_str) {
+                                let branch = ws.get("worktreeBranch").and_then(nonblank_str);
+                                let original_cwd = ws
+                                    .get("originalCwd")
+                                    .and_then(nonblank_str)
+                                    .or_else(|| {
+                                        ws.get("preEnterOriginalCwd").and_then(nonblank_str)
+                                    });
+                                self.wt_state = Some(WtState::Active {
+                                    path,
+                                    branch,
+                                    original_cwd,
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(rel) = r
+                    .relocated_cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.relocated_cwd = Some(rel.to_owned());
+                }
+                if r.is_sidechain != Some(true)
+                    && let Some(c) = r.cwd()
+                {
+                    self.last_cwd = Some(c);
+                }
+            }
+            Source::Codex => {
+                if let Some(c) = r.cwd() {
+                    if self.first_cwd.is_none() {
+                        self.first_cwd = Some(c.clone());
+                    }
+                    if r.kind() == "turn_context" {
+                        self.turn_context_cwd = Some(c.clone());
+                    }
+                    self.last_cwd = Some(c);
+                }
+            }
+            Source::Pi | Source::OpenCode => {
+                if let Some(c) = r.cwd() {
+                    self.last_cwd = Some(c);
+                }
+            }
+        }
+    }
+
+    fn finish(self, source: Source) -> Option<SessionLocation> {
+        match source {
+            Source::Claude => {
+                let (cwd, original_cwd, worktree_branch, explicit_state) = match self.wt_state {
+                    Some(WtState::Active {
+                        path,
+                        branch,
+                        original_cwd,
+                    }) => (path, original_cwd, branch, true),
+                    Some(WtState::Exited) => match self.relocated_cwd {
+                        Some(rel) => (rel, None, None, true),
+                        None => (self.last_cwd?, None, None, true),
+                    },
+                    None => match self.relocated_cwd {
+                        Some(rel) => (rel, None, None, true),
+                        None => (self.last_cwd?, None, None, false),
+                    },
+                };
+                Some(SessionLocation {
+                    cwd,
+                    session_id: self.session_id,
+                    original_cwd,
+                    worktree_branch,
+                    explicit_state,
+                })
+            }
+            Source::Codex => {
+                let cwd = self.turn_context_cwd.or(self.last_cwd).or(self.first_cwd)?;
+                Some(SessionLocation {
+                    cwd,
+                    session_id: self.session_id,
+                    original_cwd: None,
+                    worktree_branch: None,
+                    explicit_state: false,
+                })
+            }
+            Source::Pi | Source::OpenCode => Some(SessionLocation {
+                cwd: self.last_cwd.or(self.first_cwd)?,
+                session_id: self.session_id,
+                original_cwd: None,
+                worktree_branch: None,
+                explicit_state: false,
+            }),
+        }
+    }
+}
+
 struct Snapshot {
     records: Vec<Record>,
     dropped: usize,
-    cwd: Option<String>,
+    location: Option<SessionLocation>,
     fields: ClaudeFields,
 }
 
@@ -1203,7 +1407,7 @@ fn read_transcript(path: &Path, expected: &Identity, source: Source) -> Option<S
     let mut records = vec![];
     let mut window = ClaudeWindow::default();
     let (mut history_bytes, mut count) = (0usize, 0usize);
-    let mut cwd = None;
+    let mut loc_fold = LocationFold::default();
     let mut fields = ClaudeFields::default();
     let mut line = Vec::new();
     loop {
@@ -1221,9 +1425,7 @@ fn read_transcript(path: &Path, expected: &Identity, source: Source) -> Option<S
         let Ok(r) = serde_json::from_str::<Record>(text.trim_end_matches(['\n', '\r'])) else {
             continue;
         };
-        if cwd.is_none() {
-            cwd = r.cwd();
-        }
+        loc_fold.feed_record(source, &r);
         if source == Source::Claude {
             fields = fold_claude_fields(fields, &r);
         }
@@ -1250,7 +1452,7 @@ fn read_transcript(path: &Path, expected: &Identity, source: Source) -> Option<S
     Some(Snapshot {
         records,
         dropped,
-        cwd,
+        location: loc_fold.finish(source),
         fields,
     })
 }
@@ -1265,6 +1467,7 @@ struct Transcript {
     home: PathBuf,
     identity: Identity,
     project_roots: Option<Vec<String>>,
+    location: Option<SessionLocation>,
 }
 
 struct Discovery {
@@ -1308,6 +1511,7 @@ impl Discovery {
             home: home.to_path_buf(),
             identity,
             project_roots: None,
+            location: None,
         });
     }
 }
@@ -1608,90 +1812,298 @@ struct MetadataBudget {
     truncated: bool,
 }
 
-enum CwdRead {
-    Found(String),
+enum LocationRead {
+    Found(SessionLocation),
     /// A Codex subagent rollout, never offered.
     Excluded,
     Missing,
 }
 
-/// `extractCwd` on one raw line.
-fn extract_cwd(line: &str, source: Source) -> CwdRead {
-    let Ok(v) = serde_json::from_str::<Value>(line) else {
-        return CwdRead::Missing;
-    };
-    if !v.is_object() {
-        return CwdRead::Missing;
-    }
-    if let Some(c) = v["cwd"].as_str().filter(|c| !c.trim().is_empty()) {
-        return CwdRead::Found(c.to_owned());
-    }
-    let payload = &v["payload"];
-    if payload.is_object() {
-        if source == Source::Codex && v["type"] == "session_meta" {
-            if let Some(src) = payload["source"].as_object() {
-                if src.contains_key("subagent") || src.contains_key("subAgent") {
-                    return CwdRead::Excluded;
-                }
-            }
-        }
-        if let Some(c) = payload["cwd"].as_str().filter(|c| !c.trim().is_empty()) {
-            return CwdRead::Found(c.to_owned());
-        }
-    }
-    CwdRead::Missing
+fn is_codex_subagent(v: &Value) -> bool {
+    v["type"] == "session_meta"
+        && v["payload"]["source"].as_object().is_some_and(|src| {
+            src.contains_key("subagent") || src.contains_key("subAgent")
+        })
 }
 
-/// `readCwd`: the first cwd within the transcript's first MiB.
-fn read_cwd(t: &Transcript, source: Source, budget: &mut MetadataBudget) -> CwdRead {
+/// Reads the current location of a transcript from its tail within the byte
+/// and record budgets. For Codex, also peeks at the head `session_meta` when
+/// the file is larger than one scan chunk so subagent rollouts stay excluded.
+fn read_location(t: &Transcript, source: Source, budget: &mut MetadataBudget) -> LocationRead {
     if t.identity.size == 0 {
-        return CwdRead::Missing;
+        return LocationRead::Missing;
     }
     if budget.bytes == 0 || budget.records == 0 {
         budget.truncated = true;
-        return CwdRead::Missing;
+        return LocationRead::Missing;
     }
+    let Ok(mut file) = std::fs::File::open(&t.path) else {
+        return LocationRead::Missing;
+    };
+
+    // For large Codex rollouts, check the first chunk for `session_meta` (subagent flag + fallback cwd).
+    let mut head_cwd: Option<String> = None;
+    let tail_cap = MAX_TRANSCRIPT_SCAN_BYTES
+        .min(t.identity.size)
+        .min(budget.bytes);
+    if source == Source::Codex && t.identity.size > tail_cap {
+        let peek = (64 * 1024u64).min(t.identity.size).min(budget.bytes);
+        let mut hbuf = Vec::with_capacity(peek as usize);
+        if (&file).take(peek).read_to_end(&mut hbuf).is_ok() {
+            budget.bytes = budget.bytes.saturating_sub(hbuf.len() as u64);
+            let htext = String::from_utf8_lossy(&hbuf);
+            if let Some(first_line) = htext.split('\n').next()
+                && let Ok(v) = serde_json::from_str::<Value>(first_line.trim())
+                && v.is_object()
+            {
+                if is_codex_subagent(&v) {
+                    return LocationRead::Excluded;
+                }
+                head_cwd = v["payload"]["cwd"].as_str().filter(|c| !c.trim().is_empty()).map(str::to_owned);
+            }
+        }
+        if budget.bytes == 0 || budget.records == 0 {
+            budget.truncated = true;
+            return match head_cwd {
+                Some(cwd) => LocationRead::Found(SessionLocation::plain(cwd)),
+                None => LocationRead::Missing,
+            };
+        }
+    }
+
     let want = MAX_TRANSCRIPT_SCAN_BYTES
         .min(t.identity.size)
         .min(budget.bytes);
+    let start = t.identity.size - want;
     let mut buf = Vec::with_capacity(want as usize);
-    let Ok(file) = std::fs::File::open(&t.path) else {
-        return CwdRead::Missing;
-    };
-    if file.take(want).read_to_end(&mut buf).is_err() {
-        return CwdRead::Missing;
+    if file.seek(SeekFrom::Start(start)).is_err() || (&file).take(want).read_to_end(&mut buf).is_err()
+    {
+        return LocationRead::Missing;
     }
-    budget.bytes -= buf.len() as u64;
+    budget.bytes = budget.bytes.saturating_sub(buf.len() as u64);
     let text = String::from_utf8_lossy(&buf);
-    let mut parts: Vec<&str> = text.split('\n').collect();
-    let remaining = parts.pop().unwrap_or("");
+    let body = if start > 0 {
+        // A tail read may start mid-line; skip the partial first line.
+        text.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
+    } else {
+        &text
+    };
+
     let mut records = 0usize;
-    let mut reserve = |budget: &mut MetadataBudget| {
+    let mut session_id: Option<String> = None;
+    let mut wt_state: Option<WtState> = None;
+    let mut relocated_cwd: Option<String> = None;
+    let mut last_cwd: Option<String> = None;
+    let mut turn_context_cwd: Option<String> = None;
+    let mut excluded = false;
+
+    for raw in body.split('\n').rev() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
         if records == MAX_METADATA_RECORDS_PER_TRANSCRIPT || budget.records == 0 {
             budget.truncated = true;
-            return false;
+            break;
         }
         records += 1;
         budget.records -= 1;
-        true
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if !v.is_object() {
+            continue;
+        }
+        if session_id.is_none() {
+            session_id = v.get("sessionId").and_then(nonblank_str);
+        }
+        match source {
+            Source::Claude => {
+                if wt_state.is_none() {
+                    wt_state = parse_worktree_state(&v);
+                }
+                if relocated_cwd.is_none() {
+                    relocated_cwd = v.get("relocatedCwd").and_then(nonblank_str);
+                }
+                if last_cwd.is_none() && v["isSidechain"] != true {
+                    last_cwd = v.get("cwd").and_then(nonblank_str);
+                }
+            }
+            Source::Codex => {
+                if is_codex_subagent(&v) {
+                    excluded = true;
+                }
+                let p_cwd = v["payload"].get("cwd").and_then(nonblank_str);
+                let top_cwd = v.get("cwd").and_then(nonblank_str);
+                if turn_context_cwd.is_none() && v["type"] == "turn_context" {
+                    turn_context_cwd = top_cwd.clone().or_else(|| p_cwd.clone());
+                }
+                if last_cwd.is_none() {
+                    last_cwd = top_cwd.or(p_cwd);
+                }
+            }
+            Source::Pi | Source::OpenCode => {
+                if last_cwd.is_none() {
+                    last_cwd = v.get("cwd").and_then(nonblank_str);
+                }
+            }
+        }
+    }
+    if excluded {
+        return LocationRead::Excluded;
+    }
+    let found = match source {
+        Source::Claude => match wt_state {
+            Some(WtState::Active {
+                path,
+                branch,
+                original_cwd,
+            }) => Some(SessionLocation {
+                cwd: path,
+                session_id,
+                original_cwd,
+                worktree_branch: branch,
+                explicit_state: true,
+            }),
+            Some(WtState::Exited) => relocated_cwd.or(last_cwd).map(|cwd| SessionLocation {
+                cwd,
+                session_id,
+                original_cwd: None,
+                worktree_branch: None,
+                explicit_state: true,
+            }),
+            None => match relocated_cwd {
+                Some(cwd) => Some(SessionLocation {
+                    cwd,
+                    session_id,
+                    original_cwd: None,
+                    worktree_branch: None,
+                    explicit_state: true,
+                }),
+                None => last_cwd.map(|cwd| SessionLocation {
+                    cwd,
+                    session_id,
+                    original_cwd: None,
+                    worktree_branch: None,
+                    explicit_state: false,
+                }),
+            },
+        },
+        Source::Codex => turn_context_cwd
+            .or(last_cwd)
+            .or(head_cwd)
+            .map(|cwd| SessionLocation {
+                cwd,
+                session_id,
+                original_cwd: None,
+                worktree_branch: None,
+                explicit_state: false,
+            }),
+        Source::Pi | Source::OpenCode => last_cwd.map(|cwd| SessionLocation {
+            cwd,
+            session_id,
+            original_cwd: None,
+            worktree_branch: None,
+            explicit_state: false,
+        }),
     };
-    for line in parts {
-        if !reserve(budget) {
-            return CwdRead::Missing;
-        }
-        match extract_cwd(line.trim(), source) {
-            CwdRead::Missing => {}
-            found => return found,
+    if let Some(loc) = found {
+        return LocationRead::Found(loc);
+    }
+    // If a large file's tail held no cwd lines at all, fall back to its head.
+    if start > 0 && budget.bytes > 0 && budget.records > 0 {
+        let hwant = MAX_TRANSCRIPT_SCAN_BYTES
+            .min(start)
+            .min(budget.bytes);
+        let mut hbuf = Vec::with_capacity(hwant as usize);
+        if file.seek(SeekFrom::Start(0)).is_ok() && (&file).take(hwant).read_to_end(&mut hbuf).is_ok()
+        {
+            budget.bytes = budget.bytes.saturating_sub(hbuf.len() as u64);
+            let htext = String::from_utf8_lossy(&hbuf);
+            let mut fold = LocationFold::default();
+            for raw in htext.split('\n') {
+                let line = raw.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if records == MAX_METADATA_RECORDS_PER_TRANSCRIPT || budget.records == 0 {
+                    budget.truncated = true;
+                    break;
+                }
+                records += 1;
+                budget.records -= 1;
+                if let Ok(r) = serde_json::from_str::<Record>(line) {
+                    if source == Source::Codex
+                        && let Ok(v) = serde_json::from_str::<Value>(line)
+                        && is_codex_subagent(&v)
+                    {
+                        return LocationRead::Excluded;
+                    }
+                    fold.feed_record(source, &r);
+                }
+            }
+            if let Some(loc) = fold.finish(source) {
+                return LocationRead::Found(loc);
+            }
         }
     }
-    if (buf.len() as u64) < t.identity.size {
+    if start > 0 {
         budget.truncated = true;
-        return CwdRead::Missing;
     }
-    if remaining.is_empty() || !reserve(budget) {
-        return CwdRead::Missing;
+    LocationRead::Missing
+}
+
+/// Reads the current location from the tail of a Claude transcript file, if present.
+pub(crate) fn read_location_from_path(path: &Path, source: Source) -> Option<SessionLocation> {
+    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    let ident = identity(path, &meta);
+    let t = Transcript {
+        path: path.to_path_buf(),
+        mtime_ms: ident.mtime_ms.unwrap_or(0),
+        instance: source.as_str().to_owned(),
+        home: PathBuf::new(),
+        identity: ident,
+        project_roots: None,
+        location: None,
+    };
+    let mut budget = MetadataBudget {
+        bytes: MAX_TRANSCRIPT_SCAN_BYTES,
+        records: MAX_METADATA_RECORDS_PER_TRANSCRIPT,
+        truncated: false,
+    };
+    match read_location(&t, source, &mut budget) {
+        LocationRead::Found(loc) => Some(loc),
+        LocationRead::Excluded | LocationRead::Missing => None,
     }
-    extract_cwd(remaining.trim(), source)
+}
+
+/// Finds the newest transcript file for a Claude session under `config_dir` and
+/// reads its tail-resolved location (`worktree-state`, `relocatedCwd`, or last
+/// non-sidechain `cwd`).
+pub(crate) fn read_claude_transcript_location(
+    config_dir: &Path,
+    session_id: &str,
+) -> Option<SessionLocation> {
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    let name = format!("{session_id}.jsonl");
+    let newest = std::fs::read_dir(config_dir.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path().join(&name))
+        .filter(|p| p.is_file())
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok()?;
+            Some((millis(m.modified()).unwrap_or(0), m.len(), p))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))?
+        .2;
+    read_location_from_path(&newest, Source::Claude)
 }
 
 /// Sessions grouped by provider instance and working directory.
@@ -1714,6 +2126,10 @@ pub struct ImportSource {
     pub provider: String,
     pub provider_instance_id: String,
     pub provider_session_id: String,
+    /// Current session cwd as resolved by the tail-aware location reader;
+    /// absent on imports recorded before linked-worktree resolution existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_cwd: Option<String>,
 }
 
 /// Recorded imports: (thread id, cwd, source).
@@ -1829,24 +2245,82 @@ fn collect_candidates(env: &ScanEnv, store: &Store) -> Result<Collected, Failure
             truncated: false,
         };
         let mut groups: Vec<RawCandidate> = vec![];
-        for t in transcripts {
-            // Unchanged imported Claude transcripts keep their import cwd without a read.
+        // Relocated Claude sessions exist in both project folders under one session id.
+        // Deduplicate by (instance, session_id), keeping the newest (largest on tie).
+        let mut merged_claude: HashMap<(String, String), (Transcript, SessionLocation)> =
+            HashMap::new();
+        let mut resolved_items: Vec<(Transcript, SessionLocation)> = vec![];
+        for mut t in transcripts {
+            // Unchanged imported Claude transcripts with a tail-resolved cwd skip re-reading.
             let known = (source != Source::Codex)
                 .then(|| imported_by_file.get(&(t.instance.clone(), t.identity.file_path.clone())))
                 .flatten()
                 .and_then(|list| {
-                    list.iter()
-                        .find(|(_, s)| s.provider == source.as_str() && s.identity == t.identity)
-                        .map(|(c, _)| c.clone())
+                    list.iter().find_map(|(_, s)| {
+                        (s.provider == source.as_str()
+                            && s.identity == t.identity
+                            && s.resolved_cwd
+                                .as_deref()
+                                .is_some_and(|c| Path::new(c).is_dir()))
+                        .then(|| SessionLocation {
+                            cwd: s.resolved_cwd.clone().unwrap_or_default(),
+                            session_id: Some(s.provider_session_id.clone()),
+                            original_cwd: None,
+                            worktree_branch: None,
+                            explicit_state: false,
+                        })
+                    })
                 });
-            let cwd = match known {
-                Some(c) => c,
-                None => match read_cwd(&t, source, &mut budget) {
-                    CwdRead::Found(c) => c,
-                    CwdRead::Excluded | CwdRead::Missing => continue,
+            let loc = match known {
+                Some(loc) => loc,
+                None => match read_location(&t, source, &mut budget) {
+                    LocationRead::Found(loc) => loc,
+                    LocationRead::Excluded | LocationRead::Missing => continue,
                 },
             };
-            let cwd = project_cwd(env, &cwd, t.project_roots.as_deref());
+            let cwd = project_cwd(env, &loc.cwd, t.project_roots.as_deref());
+            let mut loc = SessionLocation { cwd, ..loc };
+            if source == Source::Claude {
+                // Skip excluded directories (home, app data, missing folders without origin)
+                // before deduplicating by session id, so a scratch copy can never shadow a real session.
+                if resolve_session_project(env, &loc).is_none() {
+                    continue;
+                }
+                let sid = loc
+                    .session_id
+                    .clone()
+                    .or_else(|| {
+                        t.path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_default();
+                if loc.session_id.is_none() && !sid.is_empty() {
+                    loc.session_id = Some(sid.clone());
+                }
+                t.location = Some(loc.clone());
+                if !sid.is_empty() {
+                    let key = (t.instance.clone(), sid);
+                    match merged_claude.get(&key) {
+                        Some((prev, _))
+                            if (prev.mtime_ms, prev.identity.size)
+                                >= (t.mtime_ms, t.identity.size) =>
+                        {
+                            continue;
+                        }
+                        _ => {
+                            merged_claude.insert(key, (t, loc));
+                            continue;
+                        }
+                    }
+                }
+            }
+            t.location = Some(loc.clone());
+            resolved_items.push((t, loc));
+        }
+        resolved_items.extend(merged_claude.into_values());
+        for (t, loc) in resolved_items {
+            let cwd = loc.cwd;
             match groups
                 .iter_mut()
                 .find(|g| g.instance == t.instance && g.cwd == cwd)
@@ -1961,6 +2435,7 @@ fn origin_url_from_git_config(config: &str) -> Option<String> {
 }
 
 /// `isBareGitConfig` (single-line values).
+#[cfg(test)]
 fn is_bare_git_config(config: &str) -> bool {
     let header = regex!(r"^\[\s*([^\]]*?)\s*\](.*)$");
     let bare_re = regex!(r"(?i)^bare\s*(?:=(.*)|[#;].*)?$");
@@ -2062,73 +2537,12 @@ fn repository_path(url: &str) -> Option<String> {
     (!path.is_empty()).then(|| path.to_owned())
 }
 
-enum GitIdentity {
-    Repository(AgentSessionProjectGit),
-    /// A linked worktree; `git` is its repository's, when that could be read.
-    Worktree {
-        main_checkout: Option<PathBuf>,
-        git: Option<AgentSessionProjectGit>,
-    },
-    NotGit,
-}
-
 fn git_object(config: &str) -> AgentSessionProjectGit {
     let origin = origin_url_from_git_config(config);
     AgentSessionProjectGit {
         remote_key: origin.as_deref().map(remote_key),
         repository: origin.as_deref().and_then(repository_path),
     }
-}
-
-/// `readGitIdentities` for one directory.
-fn git_identity(dir: &Path) -> GitIdentity {
-    let git_path = dir.join(".git");
-    let Ok(meta) = std::fs::metadata(&git_path) else {
-        return GitIdentity::NotGit;
-    };
-    let (git_dir, linked) = if meta.is_dir() {
-        (git_path, false)
-    } else {
-        let text = read_small_file(&git_path);
-        let target = text
-            .lines()
-            .find_map(|l| l.strip_prefix("gitdir:"))
-            .map(str::trim)
-            .filter(|t| !t.is_empty());
-        let Some(target) = target else {
-            return GitIdentity::NotGit;
-        };
-        let git_dir = resolve(&dir.join(target).to_string_lossy());
-        let is_worktree =
-            regex!(r"[\\/]worktrees[\\/][^\\/]+[\\/]?$").is_match(&git_dir.to_string_lossy());
-        if is_worktree {
-            let common = read_small_file(&git_dir.join("commondir"))
-                .trim()
-                .to_owned();
-            if common.is_empty() {
-                return GitIdentity::Worktree {
-                    main_checkout: None,
-                    git: None,
-                };
-            }
-            (resolve(&git_dir.join(common).to_string_lossy()), true)
-        } else {
-            (git_dir, false)
-        }
-    };
-    let config = read_small_file(&git_dir.join("config"));
-    let git = git_object(&config);
-    // Bare repositories have no main checkout; their worktrees stand alone.
-    if linked && !is_bare_git_config(&config) {
-        let main = (!config.is_empty() && git_dir.file_name().is_some_and(|n| n == ".git"))
-            .then(|| git_dir.parent().map(Path::to_path_buf))
-            .flatten();
-        return GitIdentity::Worktree {
-            main_checkout: main,
-            git: Some(git),
-        };
-    }
-    GitIdentity::Repository(git)
 }
 
 /// `projectDirectoryStats`: an existing, non-excluded directory (symlink targets re-checked).
@@ -2150,27 +2564,114 @@ struct Merged {
     git: Option<AgentSessionProjectGit>,
 }
 
-/// The project a session directory belongs to: (identity key, path, git).
-fn session_project(
+/// Resolved project placement for a session location.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedProject {
+    pub key: String,
+    pub path: PathBuf,
+    pub git: Option<AgentSessionProjectGit>,
+    /// Linked worktree path when importing into a worktree (not a plain subfolder).
+    pub worktree_path: Option<String>,
+    /// Checked-out branch of the linked worktree, if any.
+    pub branch: Option<String>,
+    /// Original lost worktree `(path, branch)` when imported into root via `originalCwd`.
+    pub gone_worktree: Option<(String, Option<String>)>,
+}
+
+/// Resolves a session location via `domovoi_vcs::checkout_of`.
+/// - Linked worktrees count toward their main checkout from any depth, with
+///   exclusions applied to the main checkout rather than the worktree itself.
+/// - Plain subfolders of a main checkout keep today's behavior.
+/// - Gone worktrees with `originalCwd` resolve into the original project with
+///   `gone_worktree` set. Gone folders without `originalCwd` return `None`.
+pub(crate) fn resolve_session_project(
     env: &ScanEnv,
-    resolved: &Path,
-) -> Option<(String, PathBuf, Option<AgentSessionProjectGit>)> {
-    if !project_directory(env, resolved) {
+    loc: &SessionLocation,
+) -> Option<ResolvedProject> {
+    let expanded = expand_home(loc.cwd.trim(), &env.home);
+    if !Path::new(&expanded).is_absolute() {
         return None;
     }
-    match git_identity(resolved) {
-        // A linked worktree's sessions count toward its main checkout's project.
-        GitIdentity::Worktree { main_checkout, git } => {
-            let main = main_checkout.filter(|m| project_directory(env, m))?;
-            Some((directory_identity(&main), main, git))
+    let resolved = resolve(&expanded);
+    if std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()) {
+        if let Some(checkout) = domovoi_vcs::checkout_of(&resolved) {
+            let config = read_small_file(&checkout.common_dir.join("config"));
+            let git = Some(git_object(&config));
+            if checkout.linked {
+                if let Some(main) = checkout.main_checkout() {
+                    if !project_directory(env, &main) {
+                        return None;
+                    }
+                    return Some(ResolvedProject {
+                        key: directory_identity(&main),
+                        path: main,
+                        git,
+                        worktree_path: Some(checkout.top.to_string_lossy().into_owned()),
+                        branch: checkout.branch,
+                        gone_worktree: None,
+                    });
+                }
+                // Bare repository worktree stands alone.
+                if !project_directory(env, &checkout.top) {
+                    return None;
+                }
+                return Some(ResolvedProject {
+                    key: directory_identity(&checkout.top),
+                    path: checkout.top,
+                    git,
+                    worktree_path: None,
+                    branch: checkout.branch,
+                    gone_worktree: None,
+                });
+            }
+            // Main checkout (root or plain subfolder): keep today's behavior.
+            if !project_directory(env, &resolved) {
+                return None;
+            }
+            return Some(ResolvedProject {
+                key: directory_identity(&resolved),
+                path: resolved,
+                git,
+                worktree_path: None,
+                branch: None,
+                gone_worktree: None,
+            });
         }
-        GitIdentity::Repository(git) => Some((
-            directory_identity(resolved),
-            resolved.to_path_buf(),
-            Some(git),
-        )),
-        GitIdentity::NotGit => Some((directory_identity(resolved), resolved.to_path_buf(), None)),
+        if !project_directory(env, &resolved) {
+            return None;
+        }
+        let config = read_small_file(&resolved.join(".git/config"));
+        let git = (!config.is_empty()).then(|| git_object(&config));
+        return Some(ResolvedProject {
+            key: directory_identity(&resolved),
+            path: resolved,
+            git,
+            worktree_path: None,
+            branch: None,
+            gone_worktree: None,
+        });
     }
+    // The session's folder is gone. Attribute only when Claude recorded originalCwd.
+    let orig = loc.original_cwd.as_deref()?;
+    let orig_expanded = expand_home(orig.trim(), &env.home);
+    if !Path::new(&orig_expanded).is_absolute() {
+        return None;
+    }
+    let orig_resolved = resolve(&orig_expanded);
+    if !std::fs::metadata(&orig_resolved).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let mut orig_project = resolve_session_project(env, &SessionLocation::plain(orig))?;
+    if directory_identity(&orig_project.path) == directory_identity(&resolved) {
+        return None;
+    }
+    orig_project.worktree_path = None;
+    orig_project.branch = None;
+    orig_project.gone_worktree = Some((
+        resolved.to_string_lossy().into_owned(),
+        loc.worktree_branch.clone(),
+    ));
+    Some(orig_project)
 }
 
 /// `scan`: candidate projects, newest activity first.
@@ -2188,55 +2689,44 @@ pub(crate) fn scan_with_opencode(
         truncated,
     } = collect_candidates(env, store)?;
     let truncated = truncated || opencode.is_some_and(|snapshot| snapshot.truncated);
-    // Counted as import takes them: the last 30 days, at the project root
-    // itself (sessions in a linked worktree show the project but are not imported).
+    // Counted as import takes them: the last 30 days, including linked-worktree
+    // sessions and gone-worktree sessions with `originalCwd`.
     let now = crate::time_fmt::now_millis();
     let cutoff = now - RECENT_THREAD_WINDOW_MS;
     let mut merged: Vec<(String, Merged)> = vec![];
-    let mut projects: HashMap<PathBuf, Option<(String, PathBuf, Option<AgentSessionProjectGit>)>> =
-        HashMap::new();
-    let file_activity = raw.iter().map(|candidate| {
-        (
-            candidate.cwd.as_str(),
-            candidate.source,
-            candidate.last_active_ms,
-            candidate
-                .transcripts
-                .iter()
-                .filter(|t| t.mtime_ms >= cutoff && t.mtime_ms <= now)
-                .count(),
-        )
+    let mut projects: HashMap<(String, Option<String>), Option<ResolvedProject>> = HashMap::new();
+    let file_activity = raw.iter().flat_map(|candidate| {
+        candidate.transcripts.iter().map(move |t| {
+            let loc = t
+                .location
+                .clone()
+                .unwrap_or_else(|| SessionLocation::plain(&candidate.cwd));
+            let count = usize::from(t.mtime_ms >= cutoff && t.mtime_ms <= now);
+            (loc, candidate.source, t.mtime_ms, count)
+        })
     });
     let open_code_activity = opencode
         .into_iter()
         .flat_map(|snapshot| &snapshot.sessions)
         .map(|session| {
             (
-                session.location.directory.as_str(),
+                SessionLocation::plain(session.location.directory.as_str()),
                 Source::OpenCode,
                 session.time.updated,
                 usize::from(session.time.updated <= now),
             )
         });
-    for (cwd, source, last_active_ms, count) in file_activity.chain(open_code_activity) {
-        let expanded = expand_home(cwd.trim(), &env.home);
-        if !Path::new(&expanded).is_absolute() {
-            continue;
-        }
-        let resolved = resolve(&expanded);
+    for (loc, source, last_active_ms, count) in file_activity.chain(open_code_activity) {
+        let cache_key = (loc.cwd.clone(), loc.original_cwd.clone());
         let project = projects
-            .entry(resolved.clone())
-            .or_insert_with(|| session_project(env, &resolved))
+            .entry(cache_key)
+            .or_insert_with(|| resolve_session_project(env, &loc))
             .clone();
-        let Some((key, path, git)) = project else {
+        let Some(rp) = project else {
             continue;
         };
-        let importable = if directory_identity(&resolved) == key {
-            count.min(MAX_IMPORT_TRANSCRIPTS)
-        } else {
-            0
-        };
-        match merged.iter_mut().find(|(k, _)| *k == key) {
+        let importable = count.min(MAX_IMPORT_TRANSCRIPTS);
+        match merged.iter_mut().find(|(k, _)| *k == rp.key) {
             Some((_, m)) => {
                 if !m.sources.contains(&source) {
                     m.sources.push(source);
@@ -2245,13 +2735,13 @@ pub(crate) fn scan_with_opencode(
                 m.last_active_ms = m.last_active_ms.max(last_active_ms);
             }
             None => merged.push((
-                key,
+                rp.key,
                 Merged {
-                    path,
+                    path: rp.path,
                     sources: vec![source],
                     thread_count: importable,
                     last_active_ms,
-                    git,
+                    git: rp.git,
                 },
             )),
         }
@@ -2306,10 +2796,44 @@ pub(crate) fn scan_with_opencode(
 // ---- import ----
 
 enum Recent {
-    Importable(Box<ParsedThread>, ImportSource),
+    Importable(Box<ParsedThread>, ImportSource, ThreadPlacementOwned),
     AlreadyImported(ImportSource),
     Duplicate(ImportSource),
     Skipped,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ThreadPlacementOwned {
+    worktree_path: Option<String>,
+    branch: Option<String>,
+    gone_worktree: Option<(String, Option<String>)>,
+}
+
+impl ThreadPlacementOwned {
+    fn from_resolved(rp: &ResolvedProject) -> Self {
+        Self {
+            worktree_path: rp.worktree_path.clone(),
+            branch: rp.branch.clone(),
+            gone_worktree: rp.gone_worktree.clone(),
+        }
+    }
+
+    fn borrowed(&self) -> ThreadPlacement<'_> {
+        ThreadPlacement {
+            worktree_path: self.worktree_path.as_deref(),
+            branch: self.branch.as_deref(),
+            gone_worktree: self
+                .gone_worktree
+                .as_ref()
+                .map(|(p, b)| (p.as_str(), b.as_deref())),
+        }
+    }
+}
+
+pub(crate) struct ThreadPlacement<'a> {
+    pub worktree_path: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub gone_worktree: Option<(&'a str, Option<&'a str>)>,
 }
 
 /// Codex's saved chat names (`session_index.jsonl`; the newest nonempty name wins).
@@ -2364,20 +2888,25 @@ fn recent_threads(
     let now = crate::time_fmt::now_millis();
     let cutoff = now - RECENT_THREAD_WINDOW_MS;
     let Collected { candidates, .. } = collect_candidates(env, store)?;
-    let mut eligible: Vec<(&RawCandidate, &Transcript)> = vec![];
+    let mut eligible: Vec<(&RawCandidate, &Transcript, ResolvedProject)> = vec![];
     for c in &candidates {
-        let expanded = expand_home(c.cwd.trim(), &env.home);
-        if !Path::new(&expanded).is_absolute()
-            || directory_identity(&resolve(&expanded)) != root_identity
+        for t in c
+            .transcripts
+            .iter()
+            .filter(|t| t.mtime_ms >= cutoff && t.mtime_ms <= now)
         {
-            continue;
+            let loc = t
+                .location
+                .clone()
+                .unwrap_or_else(|| SessionLocation::plain(&c.cwd));
+            let Some(rp) = resolve_session_project(env, &loc) else {
+                continue;
+            };
+            if rp.key != root_identity {
+                continue;
+            }
+            eligible.push((c, t, rp));
         }
-        eligible.extend(
-            c.transcripts
-                .iter()
-                .filter(|t| t.mtime_ms >= cutoff && t.mtime_ms <= now)
-                .map(|t| (c, t)),
-        );
     }
     eligible.sort_by(|a, b| {
         b.1.mtime_ms
@@ -2389,7 +2918,7 @@ fn recent_threads(
     let mut names: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
     let (mut bytes_left, mut transcripts_left) = (MAX_IMPORT_BYTES, MAX_IMPORT_TRANSCRIPTS);
     let mut out = vec![];
-    for (c, t) in eligible {
+    for (c, t, pre_rp) in eligible {
         let file_path = t.path.to_string_lossy();
         let done: Vec<&ImportSource> = completed
             .iter()
@@ -2404,10 +2933,11 @@ fn recent_threads(
             continue;
         };
         let ident = identity(&t.path, &meta);
-        if let Some(s) = done
-            .into_iter()
-            .find(|s| s.provider == c.source.as_str() && s.identity == ident)
-        {
+        if let Some(s) = done.into_iter().find(|s| {
+            s.provider == c.source.as_str()
+                && s.identity == ident
+                && s.resolved_cwd.is_some()
+        }) {
             if seen_sessions.insert((
                 s.provider_instance_id.clone(),
                 s.provider_session_id.clone(),
@@ -2431,10 +2961,12 @@ fn recent_threads(
                 out.push(Recent::Skipped);
                 continue;
             };
-            let expanded = expand_home(project_cwd(env, &cwd, None).trim(), &env.home);
-            if !Path::new(&expanded).is_absolute()
-                || directory_identity(&resolve(&expanded)) != root_identity
-            {
+            let loc = SessionLocation::plain(project_cwd(env, &cwd, None));
+            let Some(rp) = resolve_session_project(env, &loc) else {
+                out.push(Recent::Skipped);
+                continue;
+            };
+            if rp.key != root_identity {
                 out.push(Recent::Skipped);
                 continue;
             }
@@ -2443,6 +2975,7 @@ fn recent_threads(
                 provider: c.source.as_str().into(),
                 provider_instance_id: c.instance.clone(),
                 provider_session_id: thread.provider_session_id.clone(),
+                resolved_cwd: Some(loc.cwd),
             };
             if !seen_sessions.insert((
                 thread.provider_instance_id.clone(),
@@ -2451,24 +2984,24 @@ fn recent_threads(
                 out.push(Recent::Duplicate(source));
                 continue;
             }
-            out.push(Recent::Importable(Box::new(thread), source));
+            out.push(Recent::Importable(
+                Box::new(thread),
+                source,
+                ThreadPlacementOwned::from_resolved(&rp),
+            ));
             continue;
         }
         let Some(snap) = read_transcript(&t.path, &ident, c.source) else {
             out.push(Recent::Skipped);
             continue;
         };
-        let Some(cwd) = snap.cwd.as_deref() else {
+        let Some(mut loc) = snap.location else {
             out.push(Recent::Skipped);
             continue;
         };
-        let expanded = expand_home(
-            project_cwd(env, cwd, t.project_roots.as_deref()).trim(),
-            &env.home,
-        );
-        if !Path::new(&expanded).is_absolute()
-            || directory_identity(&resolve(&expanded)) != root_identity
-        {
+        loc.cwd = project_cwd(env, &loc.cwd, t.project_roots.as_deref());
+        let rp = resolve_session_project(env, &loc).unwrap_or(pre_rp);
+        if rp.key != root_identity {
             out.push(Recent::Skipped);
             continue;
         }
@@ -2500,6 +3033,7 @@ fn recent_threads(
             provider: c.source.as_str().into(),
             provider_instance_id: c.instance.clone(),
             provider_session_id: thread.provider_session_id.clone(),
+            resolved_cwd: Some(loc.cwd),
         };
         if !seen_sessions.insert((
             thread.provider_instance_id.clone(),
@@ -2508,7 +3042,11 @@ fn recent_threads(
             out.push(Recent::Duplicate(source));
             continue;
         }
-        out.push(Recent::Importable(Box::new(thread), source));
+        out.push(Recent::Importable(
+            Box::new(thread),
+            source,
+            ThreadPlacementOwned::from_resolved(&rp),
+        ));
     }
     Ok(out)
 }
@@ -2520,7 +3058,7 @@ fn is_claude_session_id(id: &str) -> bool {
 
 fn default_model(source: Source) -> &'static str {
     match source {
-        Source::Claude => "claude-opus-5-5",
+        Source::Claude => "claude-opus-5-6",
         Source::Codex => "gpt-6-astra",
         Source::Pi => crate::providers::PI_DEFAULT_MODEL,
         Source::OpenCode => "default",
@@ -2832,6 +3370,10 @@ fn append_new_messages(
 
 /// Writes one imported thread. `Ok(Some(counted))`, or `Ok(None)` when
 /// another thread already owns the session.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "import record, placement and optional OpenCode details"
+)]
 fn write_thread(
     store: &Store,
     project_id: &str,
@@ -2840,6 +3382,7 @@ fn write_thread(
     source: &ImportSource,
     runtime_mode: RuntimeMode,
     open_code: Option<&opencode::TranscriptDetails>,
+    placement: ThreadPlacement<'_>,
 ) -> Result<Option<bool>, String> {
     if thread.source == Source::Claude && !is_claude_session_id(&thread.provider_session_id) {
         return Err(format!(
@@ -2857,7 +3400,7 @@ fn write_thread(
         .native_id
         .as_ref()
         .unwrap_or(&thread.provider_session_id);
-    if let Some(existing) = store.app_thread(&thread_id).map_err(|e| e.to_string())? {
+    if let Some(mut existing) = store.app_thread(&thread_id).map_err(|e| e.to_string())? {
         if existing.project_id.as_str() != project_id {
             return Err(format!(
                 "Imported thread '{thread_id}' belongs to project '{}', not '{project_id}'.",
@@ -2874,6 +3417,33 @@ fn write_thread(
         if existing.deleted_at.is_some() {
             record_import(store, &thread_id, cwd, source).map_err(|e| e.to_string())?;
             return Ok(Some(false));
+        }
+        // Already-imported root threads that belong in a linked worktree are
+        // fixed on the next import only if Domovoi never ran them.
+        if existing.worktree_path.is_none()
+            && let Some(wt) = placement.worktree_path
+            && store
+                .records::<Run>(&thread_id)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        {
+            existing.worktree_path = Some(wt.to_owned());
+            existing.branch = placement.branch.map(str::to_owned);
+            let origin = Origin {
+                driver: None,
+                provider_instance_id: Some(thread.provider_instance_id.clone()),
+                command_id: None,
+            };
+            store
+                .append_event(
+                    &thread_id,
+                    EventBody::Thread {
+                        change: ThreadChange::MetadataUpdated,
+                        thread: Box::new(existing.clone()),
+                    },
+                    &origin,
+                )
+                .map_err(|e| e.to_string())?;
         }
         // Other recorded transcripts mean this one changed after the import:
         // work went on in the terminal. While Domovoi has not run the thread, the
@@ -2951,8 +3521,10 @@ fn write_thread(
         } else {
             InteractionMode::Default
         },
-        branch: None,
-        worktree_path: None,
+        branch: placement.branch.map(str::to_owned),
+        worktree_path: placement.worktree_path.map(str::to_owned),
+        worktree_adopted: None,
+        detected_workspace: None,
         base_branch: None,
         linked_pull_request: None,
         pull_requests: Some(vec![]),
@@ -2988,6 +3560,7 @@ fn write_thread(
         pin_order_key: Some(None),
         active_order_key: None,
         tags: None,
+        tag_ids: None,
         last_visited_at: Some(None),
         opens: None,
         title_regeneration: None,
@@ -3021,6 +3594,7 @@ fn write_thread(
         context_usage: None,
         native_metadata: None,
         goal: None,
+        session_cwd: None,
         created_at: created.clone(),
         updated_at: updated,
     };
@@ -3028,6 +3602,28 @@ fn write_thread(
         change: ThreadChange::Created,
         thread: Box::new(app_thread),
     }];
+    if let Some((lost_path, lost_branch)) = placement.gone_worktree {
+        let shared = imported_item(
+            format!("{IMPORT_EVENT_PREFIX}:gone-worktree:{thread_id}"),
+            &thread_id,
+            0,
+            &created,
+        );
+        let message = match lost_branch {
+            Some(branch) => format!(
+                "Original worktree is no longer present: {lost_path} (branch: {branch}). Imported into the project root."
+            ),
+            None => format!(
+                "Original worktree is no longer present: {lost_path}. Imported into the project root."
+            ),
+        };
+        events.push(EventBody::TurnItemUpdated(
+            turn_item!(SystemNotice(SystemNoticeItem), shared, {
+                message: message,
+                source: Some("Domovoi".to_owned()),
+            }),
+        ));
+    }
     let omitted = thread.omitted_message_count;
     if omitted > 0 {
         let what = if omitted == 1 {
@@ -3161,7 +3757,7 @@ pub fn import_recent(
                 }
             }
             // Imports run in full access (t3code's default without a policy ceiling).
-            Recent::Importable(thread, s) => match write_thread(
+            Recent::Importable(thread, s, placement) => match write_thread(
                 store,
                 project_id,
                 root,
@@ -3169,6 +3765,7 @@ pub fn import_recent(
                 &s,
                 RuntimeMode::FullAccess,
                 None,
+                placement.borrowed(),
             ) {
                 Ok(Some(true)) => {
                     imported_threads.insert(thread_id_of(&s));
@@ -3493,6 +4090,7 @@ mod tests {
 
     fn project_shell(id: &str, root: &Path) -> crate::wire::shell::ProjectShell {
         crate::wire::shell::ProjectShell {
+            tag_ids: None,
             id: id.into(),
             title: "calc".into(),
             has_custom_title: false,
@@ -3506,6 +4104,7 @@ mod tests {
             scripts: vec![],
             pinned_at: None,
             archived_at: None,
+            bot_id: None,
             created_at: "t".into(),
             updated_at: "t".into(),
         }
@@ -4218,5 +4817,349 @@ mod tests {
         let thread = parse_transcript(&meta(Source::Claude), &text).unwrap();
         let texts: Vec<&str> = thread.messages.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(texts, ["Add mul"]);
+    }
+
+    fn git_cmd(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn worktree_sessions_merge_relocated_copies_and_import_into_worktree() {
+        let root = std::env::temp_dir().join(format!(
+            "domovoi-wt-import-{}",
+            crate::util::new_uuid()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let base_dir = root.join("domovoi-home");
+        let worktrees_dir = base_dir.join("worktrees");
+        let project = root.join("work/calc");
+        std::fs::create_dir_all(&project).unwrap();
+        git_cmd(&project, &["init", "-q", "-b", "main"]);
+        git_cmd(&project, &["commit", "-q", "--allow-empty", "-m", "init"]);
+
+        // Place the linked worktree inside Domovoi's excluded worktrees_dir;
+        // exclusions must apply to the main checkout, not the worktree.
+        let wt = worktrees_dir.join("calc/wt-one");
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        git_cmd(
+            &project,
+            &["worktree", "add", "-q", "-b", "feat/wt-one", wt.to_str().unwrap()],
+        );
+        let wt_sub = wt.join("sub/dir");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        let real_wt = std::fs::canonicalize(&wt).unwrap();
+        let real_project = std::fs::canonicalize(&project).unwrap();
+
+        let sid = "2b5d6a8e-1c2f-4a3b-9d4e-5f6a7b8c9d0e";
+        let root_proj_dir = home.join(".claude/projects/-work-calc");
+        let wt_proj_dir = home.join(".claude/projects/-wt-one");
+        std::fs::create_dir_all(&root_proj_dir).unwrap();
+        std::fs::create_dir_all(&wt_proj_dir).unwrap();
+
+        // Older copy in the root project folder (first cwd is root).
+        let old_copy = root_proj_dir.join(format!("{sid}.jsonl"));
+        std::fs::write(
+            &old_copy,
+            lines(&[
+                json!({ "type": "user", "cwd": real_project, "sessionId": sid, "timestamp": "2026-11-13T10:00:00Z", "message": { "role": "user", "content": "Start in root" } }),
+                json!({ "type": "assistant", "cwd": real_project, "timestamp": "2026-11-13T10:00:02Z", "message": { "role": "assistant", "model": "claude-haiku-5-5", "content": [{ "type": "text", "text": "Ok" }] } }),
+            ]),
+        )
+        .unwrap();
+        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::File::options()
+            .write(true)
+            .open(&old_copy)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+
+        // Newer relocated copy with worktree-state and a subfolder cwd.
+        let new_copy = wt_proj_dir.join(format!("{sid}.jsonl"));
+        std::fs::write(
+            &new_copy,
+            lines(&[
+                json!({ "type": "user", "cwd": real_project, "sessionId": sid, "timestamp": "2026-11-13T10:00:00Z", "message": { "role": "user", "content": "Start in root" } }),
+                json!({ "type": "worktree-state", "sessionId": sid, "worktreeSession": {
+                    "originalCwd": real_project,
+                    "worktreePath": real_wt,
+                    "worktreeBranch": "feat/wt-one"
+                } }),
+                json!({ "type": "relocated", "sessionId": sid, "relocatedCwd": wt_sub }),
+                json!({ "type": "assistant", "cwd": wt_sub, "timestamp": "2026-11-13T10:01:00Z", "message": { "role": "assistant", "model": "claude-haiku-5-5", "content": [{ "type": "text", "text": "In worktree" }] } }),
+            ]),
+        )
+        .unwrap();
+
+        let env = ScanEnv {
+            homes: vec![(Source::Claude, "claudeAgent".into(), home.join(".claude"))],
+            base_dir,
+            worktrees_dir,
+            temp_dir: root.join("tmp"),
+            no_import: BTreeSet::new(),
+            home,
+        };
+        let store = Store::new(Db::open_in_memory().unwrap());
+        let scanned = scan(&env, &store).unwrap();
+        assert_eq!(scanned.candidates.len(), 1);
+        assert_eq!(
+            scanned.candidates[0].thread_count, 1,
+            "relocated duplicate must count once and be importable"
+        );
+
+        store
+            .create_project(project_shell("p1", &real_project), None)
+            .unwrap();
+        let res = import_recent(&env, &store, "p1", None).unwrap();
+        assert_eq!(res.imported_count, 1);
+
+        let tid = format!("import:claudeAgent:{sid}");
+        let thread = store.app_thread(&tid).unwrap().unwrap();
+        assert_eq!(
+            thread.worktree_path.as_deref(),
+            Some(real_wt.to_string_lossy().as_ref())
+        );
+        assert_eq!(thread.branch.as_deref(), Some("feat/wt-one"));
+        let msgs = store.records::<ConversationMessage>(&tid).unwrap();
+        assert_eq!(msgs.last().unwrap().text, "In worktree");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gone_worktree_imports_to_root_with_notice_and_codex_gone_skips() {
+        let root = std::env::temp_dir().join(format!(
+            "domovoi-wt-gone-{}",
+            crate::util::new_uuid()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let project = root.join("work/calc");
+        std::fs::create_dir_all(&project).unwrap();
+        git_cmd(&project, &["init", "-q", "-b", "main"]);
+        git_cmd(&project, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let real_project = std::fs::canonicalize(&project).unwrap();
+        let gone_wt = root.join("work/calc/.claude/worktrees/deleted-wt");
+
+        let claude_sid = "3b5d6a8e-1c2f-4a3b-9d4e-5f6a7b8c9d0e";
+        let claude_dir = home.join(".claude/projects/-work-calc");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join(format!("{claude_sid}.jsonl")),
+            lines(&[
+                json!({ "type": "user", "cwd": real_project, "sessionId": claude_sid, "timestamp": "2026-11-13T10:00:00Z", "message": { "role": "user", "content": "Working in worktree" } }),
+                json!({ "type": "worktree-state", "sessionId": claude_sid, "worktreeSession": {
+                    "originalCwd": real_project,
+                    "worktreePath": gone_wt,
+                    "worktreeBranch": "feat/deleted"
+                } }),
+                json!({ "type": "assistant", "cwd": gone_wt, "timestamp": "2026-11-13T10:00:05Z", "message": { "role": "assistant", "model": "claude-haiku-5-5", "content": [{ "type": "text", "text": "Done" }] } }),
+            ]),
+        )
+        .unwrap();
+
+        // A Codex session whose folder is gone with no originalCwd stays skipped.
+        let codex_day = home.join(".codex/sessions/2026/11/13");
+        std::fs::create_dir_all(&codex_day).unwrap();
+        std::fs::write(
+            codex_day.join(format!("rollout-2026-11-13T09-00-00-{CODEX_SESSION}.jsonl")),
+            codex_rollout(&gone_wt.to_string_lossy(), false),
+        )
+        .unwrap();
+
+        let env = ScanEnv {
+            homes: vec![
+                (Source::Claude, "claudeAgent".into(), home.join(".claude")),
+                (Source::Codex, "codex".into(), home.join(".codex")),
+            ],
+            base_dir: root.join("domovoi-home"),
+            worktrees_dir: root.join("domovoi-home/worktrees"),
+            temp_dir: root.join("tmp"),
+            no_import: BTreeSet::new(),
+            home,
+        };
+        let store = Store::new(Db::open_in_memory().unwrap());
+        let scanned = scan(&env, &store).unwrap();
+        assert_eq!(scanned.candidates.len(), 1);
+        assert_eq!(scanned.candidates[0].thread_count, 1);
+        assert_eq!(scanned.candidates[0].sources, vec![AgentSessionSource::ClaudeAgent]);
+
+        store
+            .create_project(project_shell("p1", &real_project), None)
+            .unwrap();
+        let res = import_recent(&env, &store, "p1", None).unwrap();
+        assert_eq!(res.imported_count, 1);
+        let tid = format!("import:claudeAgent:{claude_sid}");
+        let thread = store.load_thread(&tid).unwrap().unwrap();
+        assert_eq!(thread.record.worktree_path, None);
+        assert_eq!(thread.record.branch, None);
+        let notice = thread
+            .turn_items
+            .iter()
+            .find_map(|item| match item {
+                domovoi_model::typed::TurnItem::SystemNotice(n) => Some(n.message.as_str()),
+                _ => None,
+            })
+            .expect("gone worktree notice");
+        assert!(notice.contains("deleted-wt"), "{notice}");
+        assert!(notice.contains("feat/deleted"), "{notice}");
+        assert!(
+            store
+                .app_thread(&format!("import:codex:{CODEX_SESSION}"))
+                .unwrap()
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_root_import_upgraded_only_if_never_run() {
+        let root = std::env::temp_dir().join(format!(
+            "domovoi-wt-upgrade-{}",
+            crate::util::new_uuid()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let project = root.join("work/calc");
+        std::fs::create_dir_all(&project).unwrap();
+        git_cmd(&project, &["init", "-q", "-b", "main"]);
+        git_cmd(&project, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let wt = root.join("work/wt-fix");
+        git_cmd(
+            &project,
+            &["worktree", "add", "-q", "-b", "feat/fix", wt.to_str().unwrap()],
+        );
+        let real_project = std::fs::canonicalize(&project).unwrap();
+        let real_wt = std::fs::canonicalize(&wt).unwrap();
+
+        let unrun_sid = "4b5d6a8e-1c2f-4a3b-9d4e-5f6a7b8c9d0e";
+        let run_sid = "5b5d6a8e-1c2f-4a3b-9d4e-5f6a7b8c9d0e";
+        let dir = home.join(".claude/projects/-work-calc");
+        std::fs::create_dir_all(&dir).unwrap();
+        for sid in [unrun_sid, run_sid] {
+            std::fs::write(
+                dir.join(format!("{sid}.jsonl")),
+                lines(&[
+                    json!({ "type": "user", "cwd": real_project, "sessionId": sid, "timestamp": "2026-11-13T10:00:00Z", "message": { "role": "user", "content": "hi" } }),
+                    json!({ "type": "worktree-state", "sessionId": sid, "worktreeSession": {
+                        "originalCwd": real_project,
+                        "worktreePath": real_wt,
+                        "worktreeBranch": "feat/fix"
+                    } }),
+                    json!({ "type": "assistant", "cwd": real_wt, "timestamp": "2026-11-13T10:00:05Z", "message": { "role": "assistant", "model": "claude-haiku-5-5", "content": [{ "type": "text", "text": "ok" }] } }),
+                ]),
+            )
+            .unwrap();
+        }
+        let env = ScanEnv {
+            homes: vec![(Source::Claude, "claudeAgent".into(), home.join(".claude"))],
+            base_dir: root.join("domovoi-home"),
+            worktrees_dir: root.join("domovoi-home/worktrees"),
+            temp_dir: root.join("tmp"),
+            no_import: BTreeSet::new(),
+            home,
+        };
+        let store = Store::new(Db::open_in_memory().unwrap());
+        store
+            .create_project(project_shell("p1", &real_project), None)
+            .unwrap();
+
+        // Simulate legacy imports written as root threads (no resolved_cwd in ImportSource).
+        for sid in [unrun_sid, run_sid] {
+            let p = dir.join(format!("{sid}.jsonl"));
+            let ident = identity(&p, &std::fs::metadata(&p).unwrap());
+            let parsed = parse_transcript(&meta(Source::Claude), &std::fs::read_to_string(&p).unwrap()).unwrap();
+            let src = ImportSource {
+                identity: ident,
+                provider: "claudeAgent".into(),
+                provider_instance_id: "claudeAgent".into(),
+                provider_session_id: sid.into(),
+                resolved_cwd: None,
+            };
+            write_thread(
+                &store,
+                "p1",
+                &real_project.to_string_lossy(),
+                &parsed,
+                &src,
+                RuntimeMode::FullAccess,
+                None,
+                ThreadPlacement {
+                    worktree_path: None,
+                    branch: None,
+                    gone_worktree: None,
+                },
+            )
+            .unwrap();
+        }
+        // Mark run_sid as having been run by Domovoi.
+        let run_tid = format!("import:claudeAgent:{run_sid}");
+        crate::test_records::append(
+            &store,
+            &run_tid,
+            "run.created",
+            crate::test_records::run(&run_tid, "r1", "completed"),
+            &Origin::default(),
+        )
+        .unwrap();
+
+        import_recent(&env, &store, "p1", None).unwrap();
+
+        let unrun = store
+            .app_thread(&format!("import:claudeAgent:{unrun_sid}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            unrun.worktree_path.as_deref(),
+            Some(real_wt.to_string_lossy().as_ref())
+        );
+        assert_eq!(unrun.branch.as_deref(), Some("feat/fix"));
+
+        let already_run = store.app_thread(&run_tid).unwrap().unwrap();
+        assert_eq!(already_run.worktree_path, None);
+        assert_eq!(already_run.branch, None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exited_worktree_state_falls_back_to_relocated_or_last_cwd() {
+        let mut fold = LocationFold::default();
+        for v in [
+            json!({ "type": "user", "cwd": "/repo", "sessionId": "s1" }),
+            json!({ "type": "worktree-state", "sessionId": "s1", "worktreeSession": {
+                "originalCwd": "/repo",
+                "worktreePath": "/repo/.claude/worktrees/wt",
+                "worktreeBranch": "wt"
+            } }),
+            json!({ "type": "relocated", "sessionId": "s1", "relocatedCwd": "/repo/.claude/worktrees/wt" }),
+            json!({ "type": "relocated", "sessionId": "s1", "relocatedCwd": "/repo" }),
+            json!({ "type": "worktree-state", "sessionId": "s1", "worktreeSession": null }),
+            json!({ "type": "assistant", "isSidechain": true, "cwd": "/other" }),
+        ] {
+            let r: Record = serde_json::from_value(v).unwrap();
+            fold.feed_record(Source::Claude, &r);
+        }
+        let loc = fold.finish(Source::Claude).unwrap();
+        assert_eq!(loc.cwd, "/repo");
+        assert_eq!(loc.original_cwd, None);
+        assert_eq!(loc.worktree_branch, None);
     }
 }

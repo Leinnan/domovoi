@@ -4,10 +4,13 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -593,7 +596,7 @@ fun ArtifactPane(
         savePath?.let { proposed ->
             SaveArtifactDialog(proposed, onDismiss = { savePath = null }) { path ->
                 savePath = null
-                core.update(Event.SaveFile(path, active.source))
+                core.update(Event.SaveFile(path, active.source, null))
             }
         }
     }
@@ -789,11 +792,31 @@ private fun ServerArtifactWebView(url: String, onError: (String) -> Unit, diagra
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false
                 settings.domStorageEnabled = false
+                settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                val cookies = CookieManager.getInstance()
+                cookies.setAcceptCookie(false)
+                cookies.setAcceptThirdPartyCookies(this, false)
+                cookies.removeAllCookies(null)
+                clearCache(true)
                 if (diagramZoom == null) addJavascriptInterface(ArtifactErrorBridge { msg -> post { latestError(msg) } }, "DomovoiArtifact")
                 webViewClient = object : WebViewClient() {
                     override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                         failed = true
                         return true
+                    }
+
+                    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                        if (request.isForMainFrame) {
+                            failed = true
+                            latestError(error.description?.toString().orEmpty().ifBlank { "Preview failed to load" })
+                        }
+                    }
+
+                    override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                        if (request.isForMainFrame && errorResponse.statusCode >= 400) {
+                            failed = true
+                            latestError("HTTP ${errorResponse.statusCode}")
+                        }
                     }
 
                     private fun allowed(target: Uri): Boolean {

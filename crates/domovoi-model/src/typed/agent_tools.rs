@@ -104,6 +104,67 @@ pub struct McpServerEntry {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<McpTransport>,
+    /// The client ID the user registered for this server's sign-in, for one
+    /// that registers no apps by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+}
+
+/// One server by where it is defined (`tools.signIn`, `tools.awaitSignIn`,
+/// `tools.cancelSignIn`, `tools.signOut`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub name: String,
+}
+
+/// The result of `tools.signIn`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSignInStarted {
+    /// The page to open in a browser.
+    pub url: String,
+    /// Where the browser ends up: an address of the server's own machine.
+    pub redirect_uri: String,
+}
+
+/// `tools.completeSignIn`: the address a browser on another device ended on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSignInAnswer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub name: String,
+    pub address: String,
+}
+
+/// Whether a server asks for a sign-in, and has one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpAuthState {
+    /// It asks for none, or has a header of its own, or could not be asked.
+    None,
+    Required,
+    SignedIn,
+    /// It was signed in, and the sign-in no longer works.
+    Expired,
+}
+
+/// `tools.serverAuth`: the servers defined in one place.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerAuthInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+/// The result of `tools.serverAuth`: the servers at a URL, by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerAuths {
+    pub servers: BTreeMap<String, McpAuthState>,
 }
 
 /// What one project sets differently.

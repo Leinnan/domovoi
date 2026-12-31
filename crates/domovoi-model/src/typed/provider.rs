@@ -345,6 +345,9 @@ pub struct ProviderThread {
         skip_serializing_if = "Option::is_none"
     )]
     pub goal: Option<Option<ProviderGoal>>,
+    /// The folder the native session currently lives in, when adopted mid-session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cwd: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

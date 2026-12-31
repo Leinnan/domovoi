@@ -18,6 +18,11 @@ enum IOSSnapshots {
         guard env["DOMOVOI_WALK"] == "1" else { return }
         let pause = Double(env["DOMOVOI_WALK_PAUSE"] ?? "") ?? 4
         #if DEBUG
+        if env["DOMOVOI_GALLERY"] != nil {
+            await settle(1)
+            if let thread = core.view.page { navigate.send([.thread(thread.id)]) }
+            return
+        }
         if let state = env["DOMOVOI_WALK_ACTIVITY"] {
             await settle(1)
             await ActivityGallery.show(state)
@@ -88,7 +93,7 @@ enum IOSSnapshots {
         navigate.send([.thread(thread.id)])
         step("thread")
         await settle(pause)
-        for screen in [Screen.diff, .terminal, .files, .git, .hostTerminals, .pullRequests, .usage, .settings, .serverSettings, .providers, .scheduledTasks, .access, .maintenance] {
+        for screen in [Screen.diff, .terminal, .files, .git, .hostTerminals, .pullRequests, .limits, .usage, .settings, .serverSettings, .providers, .scheduledTasks, .access, .maintenance] {
             navigate.send([.thread(thread.id), screen])
             step("\(screen)")
             if screen == .hostTerminals { core.update(.workspaceNewTerminal) }

@@ -29,6 +29,26 @@ enum Snapshots {
         }
         let env = ProcessInfo.processInfo.environment
         #if DEBUG
+        if env["DOMOVOI_GALLERY"] != nil {
+            for (name, width, height, look) in [
+                ("light", 1280, 1400, NSAppearance.Name.aqua), ("dark", 1280, 1400, .darkAqua), ("narrow", 760, 1000, .aqua),
+            ] {
+                NSApp.appearance = NSAppearance(named: look)
+                NSApp.windows.first { $0.isVisible }?.setFrame(NSRect(x: 60, y: 0, width: width, height: height), display: true)
+                await settle(2)
+                await capture("mac-\(name)", dir)
+                // Each step glides: the next one starts where it ends.
+                for _ in 0..<5 { MessageSteps.post(-1); await settle(0.5) }
+                await settle(1)
+                await capture("mac-\(name)-start", dir)
+                for _ in 0..<5 { MessageSteps.post(1); await settle(0.5) }
+            }
+            // Wide again, so that the sidebar is there at the next launch.
+            NSApp.windows.first { $0.isVisible }?.setFrame(NSRect(x: 60, y: 0, width: 1440, height: 900), display: true)
+            await settle(1)
+            NSApp.terminate(nil)
+            return
+        }
         if env["DOMOVOI_COMPANION_SNAPSHOTS"] == "1" {
             do { try CompanionGallery.capture(in: dir) }
             catch { print("companion gallery: \(error)") }
@@ -71,6 +91,17 @@ enum Snapshots {
             NSApp.terminate(nil)
             return
         }
+        #if DEBUG
+        if env["DOMOVOI_DIFF_SNAPSHOTS"] == "1",
+           let fixture = env["DOMOVOI_DIFF_FIXTURE"],
+           let server = env["DOMOVOI_SERVER"], let code = env["DOMOVOI_PAIRING"] {
+            core.update(.connect(serverUrl: server, pairingCode: code))
+            await wait(20) { core.view.connection.state == "connected" }
+            await captureDiffSnapshots(core, thread: nil, fixture: fixture, directory: dir)
+            NSApp.terminate(nil)
+            return
+        }
+        #endif
         let switchRuns = Int(env["DOMOVOI_THREAD_SWITCH_RUNS"] ?? "") ?? 0
         if switchRuns <= 0 { await capture("00-connect", dir) }
         core.update(.connect(serverUrl: env["DOMOVOI_SERVER"] ?? "http://127.0.0.1:13774", pairingCode: env["DOMOVOI_PAIRING"] ?? ""))
@@ -137,11 +168,19 @@ enum Snapshots {
         let pick = env["DOMOVOI_THREAD"].flatMap { id in threads.first { $0.id == id } } ?? threads.first
 
         #if DEBUG
+        if env["DOMOVOI_DIFF_SNAPSHOTS"] == "1" {
+            await captureDiffSnapshots(core, thread: pick, fixture: env["DOMOVOI_DIFF_FIXTURE"], directory: dir)
+            NSApp.terminate(nil)
+            return
+        }
+        #endif
+
+        #if DEBUG
         // The window narrowed with a thread and the side panel open: three
         // columns must never be wider than the window.
         if env["DOMOVOI_NARROW_SNAPSHOTS"] == "1", let thread = pick {
             core.update(.selectThread(threadId: thread.id))
-            await wait(10) { !(core.view.thread?.loading ?? true) }
+            await wait(10) { !(core.view.page?.loading ?? true) }
             if !core.view.panelOpen { core.update(.togglePanel) }
             core.update(.showPanel(tab: "diff"))
             // Narrowed, then widened again: the sidebar hides, then comes back.
@@ -158,7 +197,7 @@ enum Snapshots {
         #endif
         if let thread = pick {
             core.update(.selectThread(threadId: thread.id))
-            await wait(10) { !(core.view.thread?.loading ?? true) }
+            await wait(10) { !(core.view.page?.loading ?? true) }
             await settle()
             await capture("02-thread", dir)
             // The message field typed into as a person would: one line (it
@@ -220,6 +259,9 @@ enum Snapshots {
         core.update(.showRoute(route: "pull-requests"))
         await settle(4)
         await capture("09-pull-requests", dir)
+        core.update(.showRoute(route: "limits"))
+        await settle(3)
+        await capture("09a-limits", dir)
         core.update(.showRoute(route: "usage"))
         await wait(20) { !core.view.usage.loading }
         await settle(2)
@@ -292,6 +334,190 @@ enum Snapshots {
     }
 
     #if DEBUG
+    private static func captureDiffSnapshots(_ core: Core, thread: ThreadRowView?, fixture: String?, directory: URL) async {
+        if let fixture {
+            core.update(.addProject(path: fixture))
+            await wait(10) { core.view.sidebar.projects.contains { $0.workspaceRoot == fixture } }
+            if let project = core.view.sidebar.projects.first(where: { $0.workspaceRoot == fixture }) {
+                core.update(.newThread(projectId: project.id))
+                await settle(1.0)
+            }
+        } else if let thread {
+            core.update(.selectThread(threadId: thread.id))
+            await wait(10) { !(core.view.page?.loading ?? true) }
+        }
+        // First capture Files → Changes with all 3 files (PNG, SVG, .ebe) expanded.
+        if !core.view.panelOpen { core.update(.togglePanel) }
+        core.update(.showPanel(tab: "diff"))
+        await wait(15) { core.view.panelDiff.loaded && !core.view.panelDiff.files.isEmpty }
+        let diffTargets = Array(core.view.panelDiff.files.prefix(3))
+        for entry in diffTargets {
+            core.update(.setDiffFileExpanded(path: entry.path, expanded: true))
+        }
+        await wait(15) {
+            diffTargets.allSatisfy { t in
+                guard let e = core.view.panelDiff.files.first(where: { $0.path == t.path }), e.loaded else { return false }
+                return e.file?.images?.loading != true
+            }
+        }
+        await settle(1.5)
+        // Capture full DiffFileView payloads before collapsing assets/ (panel_view omits file when collapsed).
+        let loadedFiles = core.view.panelDiff.files
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        UserDefaults.standard.set(false, forKey: "diffWraps")
+        await settle(0.8)
+        await capture("diff-pane-dark", directory)
+        NSApp.appearance = NSAppearance(named: .aqua)
+        await settle(0.8)
+        await capture("diff-pane-light", directory)
+
+        // Verify wrap on -> wrap off alignment (regression test for stale rowRects!).
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        UserDefaults.standard.set(true, forKey: "diffWraps")
+        await settle(0.8)
+        await capture("diff-pane-wrap-on", directory)
+        UserDefaults.standard.set(false, forKey: "diffWraps")
+        await settle(0.8)
+        await capture("diff-pane-wrap-off", directory)
+
+        // Collapse eyes.png and eyes.svg so input.ebe (.ebe syntax + word diffs + multi-hunk) is in full view!
+        for entry in diffTargets where entry.path.hasPrefix("assets/") {
+            core.update(.setDiffFileExpanded(path: entry.path, expanded: false))
+        }
+        await settle(0.8)
+        await capture("diff-pane-ebe-dark", directory)
+        UserDefaults.standard.set(true, forKey: "diffWraps")
+        await settle(0.8)
+        await capture("diff-pane-ebe-wrap", directory)
+        UserDefaults.standard.set(false, forKey: "diffWraps")
+        NSApp.appearance = NSAppearance(named: .aqua)
+        await settle(0.8)
+        await capture("diff-pane-ebe-light", directory)
+
+        // Capture GitPane and WideDiffSheet directly using real DiffFileView data from the server!
+        if !loadedFiles.isEmpty {
+            let syntheticGit = GitPanelView(
+                loading: false,
+                isRepo: true,
+                branch: "main",
+                hasUpstream: true,
+                ahead: 2,
+                behind: 0,
+                changedFiles: loadedFiles.map { ChangedFileView(path: $0.path, insertions: $0.additions, deletions: $0.deletions) },
+                fileDiffs: loadedFiles.map { GitFileDiffView(path: $0.path, expanded: $0.path.hasSuffix(".ebe") || $0.path.hasSuffix(".png"), loading: false, error: nil, file: $0.file, truncated: false) },
+                insertions: loadedFiles.reduce(0) { $0 + $1.additions },
+                deletions: loadedFiles.reduce(0) { $0 + $1.deletions },
+                pullRequest: nil,
+                branches: ["main", "feat/diff-ui"],
+                busy: false,
+                progress: [],
+                error: nil,
+                hasRemote: true,
+                worktrees: [WorktreeView(path: fixture ?? "/repo", branch: "main", current: true, threads: ["Fix diff UI"])],
+                scripts: [],
+                commit: CommitDraftView(commitWorkspace: fixture ?? "/repo", commitRevision: 1, commitSubject: "Fix macOS diff gutter alignment", commitDescription: "", commitLocked: false, canCommit: true, commitGenerateOffered: true, canGenerateCommit: true, commitGenerateHint: nil, commitGenerating: nil, commitConfirming: false, commitError: nil)
+            )
+            let gitWin = NSWindow(
+                contentRect: NSRect(x: 100, y: 100, width: 420, height: 820),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            gitWin.isReleasedWhenClosed = false
+            gitWin.appearance = NSAppearance(named: .darkAqua)
+            gitWin.contentView = NSHostingView(rootView: GitPane(core: core, git: syntheticGit))
+            gitWin.makeKeyAndOrderFront(nil)
+            UserDefaults.standard.set(false, forKey: "gitChangesTree")
+            UserDefaults.standard.set(true, forKey: "gitCommitExpanded")
+            await settle(1.0)
+            await captureWindow(gitWin, "git-pane-flat-dark", directory)
+            gitWin.appearance = NSAppearance(named: .aqua)
+            await settle(0.8)
+            await captureWindow(gitWin, "git-pane-flat-light", directory)
+            gitWin.isReleasedWhenClosed = false
+            gitWin.appearance = NSAppearance(named: .darkAqua)
+            UserDefaults.standard.set(true, forKey: "gitChangesTree")
+            await settle(0.8)
+            await captureWindow(gitWin, "git-pane-tree-dark", directory)
+            UserDefaults.standard.set(false, forKey: "gitChangesTree")
+            gitWin.close()
+
+            if let ebe = loadedFiles.first(where: { $0.path.hasSuffix(".ebe") }), let ebeFile = ebe.file {
+                let wideWin = NSWindow(
+                    contentRect: NSRect(x: 80, y: 80, width: 1120, height: 720),
+                    styleMask: [.titled, .closable, .resizable],
+                    backing: .buffered,
+                    defer: false
+                )
+                wideWin.isReleasedWhenClosed = false
+                wideWin.appearance = NSAppearance(named: .darkAqua)
+                let items = loadedFiles.map { WideDiffItem(path: $0.path, oldPath: $0.oldPath, change: $0.change, additions: $0.additions, deletions: $0.deletions) }
+                let sheet = WideDiffSheet(
+                    title: "Changes",
+                    items: items,
+                    selectedPath: ebe.path,
+                    resolveFile: { path in
+                        let match = loadedFiles.first { $0.path == path }
+                        return (match?.file, false, nil, false)
+                    },
+                    onEnsureLoaded: { _ in }
+                )
+                UserDefaults.standard.set(true, forKey: "diffSplit")
+                UserDefaults.standard.set(false, forKey: "diffWraps")
+                wideWin.contentView = NSHostingView(rootView: sheet)
+                wideWin.makeKeyAndOrderFront(nil)
+                await settle(1.2)
+                await captureWindow(wideWin, "wide-diff-split-dark", directory)
+                UserDefaults.standard.set(true, forKey: "diffWraps")
+                await settle(1.0)
+                await captureWindow(wideWin, "wide-diff-split-wrap-dark", directory)
+                UserDefaults.standard.set(false, forKey: "diffWraps")
+                UserDefaults.standard.set(false, forKey: "diffSplit")
+                wideWin.close()
+                _ = ebeFile
+            }
+            if let png = loadedFiles.first(where: { $0.path.hasSuffix(".png") }) {
+                let imgWin = NSWindow(
+                    contentRect: NSRect(x: 80, y: 80, width: 1120, height: 720),
+                    styleMask: [.titled, .closable, .resizable],
+                    backing: .buffered,
+                    defer: false
+                )
+                imgWin.isReleasedWhenClosed = false
+                imgWin.appearance = NSAppearance(named: .darkAqua)
+                let items = loadedFiles.map { WideDiffItem(path: $0.path, oldPath: $0.oldPath, change: $0.change, additions: $0.additions, deletions: $0.deletions) }
+                let sheet = WideDiffSheet(
+                    title: "Changes",
+                    items: items,
+                    selectedPath: png.path,
+                    resolveFile: { path in
+                        let match = loadedFiles.first { $0.path == path }
+                        return (match?.file, false, nil, false)
+                    },
+                    onEnsureLoaded: { _ in }
+                )
+                imgWin.contentView = NSHostingView(rootView: sheet)
+                imgWin.makeKeyAndOrderFront(nil)
+                await settle(1.2)
+                await captureWindow(imgWin, "wide-diff-image-dark", directory)
+                imgWin.close()
+            }
+        }
+    }
+
+    private static func captureWindow(_ window: NSWindow, _ name: String, _ dir: URL) async {
+        guard let content = try? await SCShareableContent.currentProcess,
+              let sc = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) else { return }
+        let config = SCStreamConfiguration()
+        let scale = window.backingScaleFactor
+        config.width = Int(sc.frame.width * scale)
+        config.height = Int(sc.frame.height * scale)
+        config.showsCursor = false
+        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: sc), configuration: config) else { return }
+        let file = dir.appendingPathComponent("\(name).png")
+        try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: file)
+    }
+
     /// Prints the window's width and each split view's columns, outermost first.
     private static func logColumns(_ window: NSWindow, label: String) {
         func splits(in view: NSView) -> [NSSplitView] {

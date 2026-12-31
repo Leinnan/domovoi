@@ -1,0 +1,60 @@
+[package]
+name = "domovoi-sys"
+description = "What the server stands on: processes, files, time, the database and JSON-RPC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# The doc comments' code blocks are examples to read, not tests.
+doctest = false
+
+[features]
+# Constructors only tests use (an in-memory database), for the crates above.
+test-util = []
+
+[dependencies]
+base64.workspace = true
+dirs.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+jiff.workspace = true
+parking_lot.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+time.workspace = true
+uuid = { workspace = true, features = ["v4", "v5", "v7"] }
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
+encoding_rs = "0.8"
+ring.workspace = true
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+sysinfo.workspace = true
+rusqlite = { workspace = true, features = ["hooks", "trace"] }

@@ -32,6 +32,12 @@ pub struct ProjectShell {
     pub scripts: Vec<ProjectScript>,
     pub pinned_at: Option<String>,
     pub archived_at: Option<String>,
+    /// The bot whose workspace this is (`crate::bots::workspace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    /// Ids of the user tags on this project; its threads inherit them in search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_ids: Option<Vec<String>>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -78,6 +84,9 @@ pub struct ProjectRecord {
     pub scripts: Vec<ProjectScript>,
     pub pinned_at: Option<String>,
     pub archived_at: Option<String>,
+    /// Ids of the user tags on the project (`TagDefinition.id`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_ids: Option<Vec<String>>,
     pub created_at: String,
     pub updated_at: String,
     pub deleted_at: Option<String>,
@@ -98,6 +107,7 @@ impl From<&ProjectShell> for ProjectRecord {
             scripts: p.scripts.clone(),
             pinned_at: p.pinned_at.clone(),
             archived_at: p.archived_at.clone(),
+            tag_ids: p.tag_ids.clone(),
             created_at: p.created_at.clone(),
             updated_at: p.updated_at.clone(),
             deleted_at: None,
@@ -159,4 +169,23 @@ pub enum ShellStreamItem {
         #[serde(rename = "threadId")]
         thread_id: String,
     },
+}
+
+/// The folders of the projects marked to be fast-forwarded at startup
+/// (`autoPull`, or the `defaultAutoPull` / `projectAutoPullOverrides` settings).
+pub fn auto_pull_roots<'a>(
+    projects: &'a [ProjectShell],
+    settings: &domovoi_model::typed::ServerSettings,
+) -> Vec<&'a str> {
+    let overrides = settings.project_auto_pull_overrides.as_ref();
+    projects
+        .iter()
+        .filter(|p| p.archived_at.is_none() && p.bot_id.is_none())
+        .filter(|p| {
+            overrides
+                .and_then(|overrides| overrides.get(p.id.as_str()).copied())
+                .unwrap_or(p.auto_pull || settings.default_auto_pull == Some(true))
+        })
+        .map(|p| p.workspace_root.as_str())
+        .collect()
 }

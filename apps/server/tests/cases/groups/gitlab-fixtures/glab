@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 # Stand-in for the GitLab CLI in the `prs-gitlab-*` and `issues-gitlab*` RPC groups:
-# answers the commands domovoi-server runs (`apps/server/src/glab.rs`, the merge request
+# answers the commands domovoi-server runs (`crates/domovoi-vcs/src/glab.rs`, the merge request
 # driver `rpc/source_control/gitlab.rs` and the issue tracker `rpc/issues/gitlab.rs`) from
 # the projects in `$DIR/glab-data/projects/<group>_<project>.json`, in the shapes GitLab's
 # REST and GraphQL APIs answer with. Writes change those files, so a later read sees them.

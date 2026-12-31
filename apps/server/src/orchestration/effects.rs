@@ -143,7 +143,7 @@ pub fn fail_run_with(
         updated_at: ts.clone(),
     };
     let item = turn_item!(Error(ErrorItem), shared, {
-        failure: ProviderFailure { class, message: message.to_owned(), code: None, retryable: Some(false), reset_at: reset_at.map(Some) },
+        failure: ProviderFailure { class, message: message.to_owned(), code: crate::claude_acp::account::failure_code(message).map(str::to_owned), retryable: Some(false), reset_at: reset_at.map(Some) },
         retry: None,
     });
     let _ = store.append_event(thread_id, EventBody::TurnItemUpdated(item), &o);
@@ -367,11 +367,32 @@ pub async fn finalize_run(orch: &Orchestrator, thread_id: &str, run_id: &str) {
         }
     }
     let _ = orch.start_next_queued(thread_id).await;
+    crate::workspace_identity::sync_thread_branch(orch, thread_id).await;
     crate::mcp::deliver_completion(orch, thread_id, run_id).await;
 }
 
 /// Records a visible notice when stopping a single subagent fails.
 fn record_stop_subagent_notice(store: &Store, thread_id: &str, native_id: &str, message: &str) {
+    record_notice(
+        store,
+        thread_id,
+        &format!("subagent-stop-err:{}", enc(native_id)),
+        "Subagent stop failed",
+        message,
+        TurnItemStatus::Failed,
+    );
+}
+
+/// Puts a note from Domovoi in the thread's latest run; a thread that has not
+/// run has nowhere to show one.
+pub(crate) fn record_notice(
+    store: &Store,
+    thread_id: &str,
+    id: &str,
+    title: &str,
+    message: &str,
+    status: TurnItemStatus,
+) {
     let Ok(outline) = store.thread_outline(thread_id) else {
         return;
     };
@@ -380,7 +401,7 @@ fn record_stop_subagent_notice(store: &Store, thread_id: &str, native_id: &str, 
     };
     let ts = Timestamp::from(crate::time_fmt::iso_now());
     let shared = Shared {
-        id: format!("turn-item:subagent-stop-err:{}", enc(native_id)).into(),
+        id: format!("turn-item:{id}").into(),
         thread_id: thread_id.into(),
         run_id: Some(run.id.clone()),
         node_id: run.root_node_id.clone(),
@@ -389,8 +410,8 @@ fn record_stop_subagent_notice(store: &Store, thread_id: &str, native_id: &str, 
         native_item_ref: None,
         parent_item_id: None,
         ordinal: next_item_ordinal(store, thread_id, run.ordinal),
-        status: TurnItemStatus::Failed,
-        title: Some("Subagent stop failed".to_owned()),
+        status,
+        title: Some(title.to_owned()),
         started_at: Some(ts.clone()),
         completed_at: Some(ts.clone()),
         updated_at: ts,

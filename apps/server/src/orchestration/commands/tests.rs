@@ -8,7 +8,7 @@ use domovoi_model::typed::command::{
     MessageDispatch, QueueResume, QueuedMessagePromoteToSteer, QueuedRunCancel, QueuedRunEdit,
     QueuedRunReorder, RunInterrupt, ThreadActiveReorder, ThreadArchive, ThreadAutoSettleSet,
     ThreadDelete, ThreadFork, ThreadMarkUnread, ThreadMergeBack, ThreadMetadataUpdate,
-    ThreadPinReorder, ThreadRuntimeModeSet, ThreadSnooze, ThreadTagSet,
+    ThreadPinReorder, ThreadRuntimeModeSet, ThreadSnooze, ThreadTagSet, ThreadTagsSet,
     ThreadTitleRegenerationComplete, ThreadUnsnooze, ThreadVisit, ThreadWorkspaceMove,
     TitleRegenerationOutcome,
 };
@@ -26,6 +26,7 @@ fn setup() -> (Orchestrator, mpsc::UnboundedReceiver<Effect>) {
     store
         .create_project(
             ProjectShell {
+                tag_ids: None,
                 id: "p".into(),
                 title: "p".into(),
                 has_custom_title: false,
@@ -39,6 +40,7 @@ fn setup() -> (Orchestrator, mpsc::UnboundedReceiver<Effect>) {
                 scripts: vec![],
                 pinned_at: None,
                 archived_at: None,
+                bot_id: None,
                 created_at: "t".into(),
                 updated_at: "t".into(),
             },
@@ -2625,6 +2627,115 @@ async fn the_plans_of_undone_runs_are_superseded() {
     );
 }
 
+/// A proposed plan of `t1`'s first run, waiting to be carried out.
+fn propose(o: &Orchestrator, id: &str) {
+    use domovoi_model::typed::{PlanArtifact, PlanStatus, ProposedPlan};
+    let plan = PlanArtifact::ProposedPlan(ProposedPlan {
+        id: id.into(),
+        thread_id: "t1".into(),
+        run_id: Some(super::run_id("t1", 1).into()),
+        node_id: "n".into(),
+        status: PlanStatus::Active,
+        detail_in_turn_item: None,
+        markdown: "# Plan".into(),
+    });
+    let body = EventBody::PlanUpdated(Box::new(plan));
+    o.store
+        .append_event("t1", body, &Origin::default())
+        .unwrap();
+}
+
+/// Whether plan `id` of `t1` still waits, and whether the thread lists one.
+fn waiting(o: &Orchestrator, id: &str) -> (bool, bool) {
+    use domovoi_model::typed::{PlanArtifact, PlanStatus};
+    let plan = o.store.record::<PlanArtifact>("t1", id).unwrap().unwrap();
+    let active = matches!(plan, PlanArtifact::ProposedPlan(p) if p.status == PlanStatus::Active);
+    (active, held(o, "t1").shell().has_actionable_proposed_plan)
+}
+
+async fn set_mode(o: &Orchestrator, command: &str, interaction_mode: InteractionMode) {
+    let set = domovoi_model::typed::command::ThreadInteractionModeSet {
+        command_id: command.into(),
+        thread_id: "t1".into(),
+        interaction_mode,
+    };
+    o.dispatch(set.into()).await.unwrap();
+}
+
+/// `t1` with a finished planning turn and its plan `p1`.
+async fn planned() -> (Orchestrator, mpsc::UnboundedReceiver<Effect>) {
+    let (o, fx) = setup();
+    let mut input = launch("t1");
+    input.interaction_mode = InteractionMode::Plan;
+    o.launch_thread(input).await.unwrap();
+    finish_run(&o, "t1", "Planned.");
+    propose(&o, "p1");
+    (o, fx)
+}
+
+#[tokio::test]
+async fn a_message_out_of_plan_mode_takes_the_plan_off_the_waiting_list() {
+    let (o, _fx) = planned().await;
+    let queue = DispatchMode::QueueAfterActive;
+    assert_eq!(waiting(&o, "p1"), (true, true));
+    o.dispatch(message("m2", "What is step 2?", queue.clone()))
+        .await
+        .unwrap();
+    finish_run(&o, "t1", "Explained.");
+    assert_eq!(waiting(&o, "p1"), (true, true), "still planning");
+
+    // The switch alone only hides it.
+    set_mode(&o, "off", InteractionMode::Default).await;
+    assert_eq!(waiting(&o, "p1"), (true, false));
+    set_mode(&o, "on", InteractionMode::Plan).await;
+    assert_eq!(waiting(&o, "p1"), (true, true));
+
+    set_mode(&o, "off-again", InteractionMode::Default).await;
+    o.dispatch(message("m3", "/compact", queue.clone()))
+        .await
+        .unwrap();
+    finish_run(&o, "t1", "Compacted.");
+    assert!(waiting(&o, "p1").0, "a command says nothing about the plan");
+    o.dispatch(message("m4", "Proceed with all phases", queue))
+        .await
+        .unwrap();
+    assert_eq!(waiting(&o, "p1"), (false, false));
+    set_mode(&o, "on-again", InteractionMode::Plan).await;
+    assert_eq!(waiting(&o, "p1"), (false, false), "it does not come back");
+}
+
+#[tokio::test]
+async fn a_queued_or_steered_message_implements_the_plan_too() {
+    let (o, _fx) = planned().await;
+    set_mode(&o, "off", InteractionMode::Default).await;
+    let queue = DispatchMode::QueueAfterActive;
+    o.dispatch(message("m2", "go", queue.clone()))
+        .await
+        .unwrap();
+    // Steered into the running turn.
+    propose(&o, "p2");
+    let run = super::run_id("t1", 2);
+    o.dispatch(message("m3", "and test it", steer(&run)))
+        .await
+        .unwrap();
+    assert!(!waiting(&o, "p2").0);
+    // Queued before the plan arrived.
+    o.dispatch(message("m4", "then build it", queue))
+        .await
+        .unwrap();
+    propose(&o, "p3");
+    // `finish_run` ends the newest run, and that one still waits.
+    o.store
+        .update_record::<domovoi_model::typed::Run>("t1", &run, &Origin::default(), |run| {
+            run.status = RunStatus::Completed
+        })
+        .unwrap()
+        .unwrap();
+    assert!(waiting(&o, "p3").0, "not started yet");
+    o.start_next_queued("t1").await.unwrap().expect("a run");
+    assert!(!waiting(&o, "p3").0);
+}
+
 /// A message that asks for a result as data gets a turn of its own, keeps the
 /// schema on it, and is refused when nothing could come of it.
 #[tokio::test]
@@ -2683,6 +2794,16 @@ async fn a_thread_moves_to_another_folder_between_turns() {
     let mut input = launch("t1");
     input.project_id = "a".into();
     o.launch_thread(input).await.unwrap();
+    o.dispatch(
+        ThreadTagsSet {
+            command_id: "tags-before-move".into(),
+            thread_id: "t1".into(),
+            tag_ids: vec!["tag-move".into()],
+        }
+        .into(),
+    )
+    .await
+    .unwrap();
     let go = |id: &str, project: &str, folder: Option<&str>, from: (&str, Option<&str>)| {
         o.dispatch(
             ThreadWorkspaceMove {
@@ -2717,6 +2838,11 @@ async fn a_thread_moves_to_another_folder_between_turns() {
     }
     while rx.try_recv().is_ok() {}
     go("v6", "a", Some(&there), ("a", None)).await.unwrap();
+    assert_eq!(
+        held(&o, "t1").record.tag_ids,
+        Some(vec!["tag-move".to_owned()]),
+        "tags stay on the thread across a workspace move"
+    );
     let mut left = false;
     while let Ok(effect) = rx.try_recv() {
         left |= matches!(effect, Effect::LeaveFolder { .. });
@@ -2761,4 +2887,86 @@ async fn a_thread_moves_to_another_folder_between_turns() {
     let three = diff(2, 3, DiffCall::TurnDiff).await.unwrap().diff;
     assert!(three.contains("three.txt"), "{three}");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn thread_tag_ids_are_validated_deduped_and_follow_forks_archives_and_clears() {
+    let (o, _fx) = setup();
+    o.launch_thread(launch("t1")).await.unwrap();
+    let tag_ids = |command: &str, thread: &str, ids: &[&str]| -> Command {
+        ThreadTagsSet {
+            command_id: command.into(),
+            thread_id: thread.into(),
+            tag_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        }
+        .into()
+    };
+    o.dispatch(tag_ids("s1", "t1", &["tag-a", "tag-b", "tag-a"]))
+        .await
+        .unwrap();
+    let held_ids =
+        |o: &Orchestrator, id: &str| o.store.app_thread(id).unwrap().unwrap().tag_ids.clone();
+    assert_eq!(
+        held_ids(&o, "t1"),
+        Some(vec!["tag-a".to_owned(), "tag-b".to_owned()]),
+        "ids are trimmed, deduplicated and kept in order"
+    );
+    // The shell carries the ids.
+    let shell = o.store.thread_shell("t1").unwrap().unwrap();
+    assert_eq!(
+        shell.tag_ids.as_deref(),
+        Some(&["tag-a".to_owned(), "tag-b".to_owned()][..])
+    );
+    // Setting the same ids again is idempotent.
+    o.dispatch(tag_ids("s2", "t1", &["tag-a", "tag-b"]))
+        .await
+        .unwrap();
+    assert_eq!(held_ids(&o, "t1").map(|ids| ids.len()), Some(2));
+    // Empty, over-long and control-character ids are refused.
+    let long = "x".repeat(65);
+    for bad in [vec!["   ".to_owned()], vec!["a\nb".to_owned()], vec![long]] {
+        let refused = o
+            .dispatch(
+                ThreadTagsSet {
+                    command_id: "bad".into(),
+                    thread_id: "t1".into(),
+                    tag_ids: bad,
+                }
+                .into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(refused.refusal, Refusal::InvalidTag));
+    }
+    assert_eq!(held_ids(&o, "t1").map(|ids| ids.len()), Some(2));
+
+    // Archiving keeps them and the archived shell still has them.
+    o.dispatch(
+        ThreadArchive {
+            command_id: "a1".into(),
+            thread_id: "t1".into(),
+        }
+        .into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(held_ids(&o, "t1").map(|ids| ids.len()), Some(2));
+    let archived = o.store.thread_shell("t1").unwrap().unwrap();
+    assert!(archived.archived_at.is_some());
+    assert_eq!(archived.tag_ids.as_deref().map(|ids| ids.len()), Some(2));
+
+    // A fork copies the tags once, then diverges.
+    let _ = finish_run(&o, "t1", "Done.");
+    o.dispatch(fork("f1", "t1", "t2")).await.unwrap();
+    assert_eq!(held_ids(&o, "t2"), held_ids(&o, "t1"));
+    o.dispatch(tag_ids("s3", "t2", &["tag-c"])).await.unwrap();
+    assert_eq!(
+        held_ids(&o, "t1"),
+        Some(vec!["tag-a".to_owned(), "tag-b".to_owned()])
+    );
+    assert_eq!(held_ids(&o, "t2"), Some(vec!["tag-c".to_owned()]));
+
+    // Clearing removes them.
+    o.dispatch(tag_ids("s4", "t1", &[])).await.unwrap();
+    assert_eq!(held_ids(&o, "t1"), None);
 }

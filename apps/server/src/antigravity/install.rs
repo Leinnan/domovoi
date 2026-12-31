@@ -567,7 +567,7 @@ async fn validate(exe: &Path, version: &str) -> Result<(), String> {
     let stderr_sink = stderr_buf.clone();
     let options = crate::jsonrpc::SpawnOptions {
         env,
-        remove_env: super::REMOVED_ENV.iter().map(|s| (*s).to_owned()).collect(),
+        remove_env: super::removed_env_names(),
         jsonrpc2: true,
         stderr: Some(Box::new(move |line| {
             let mut buf = crate::util::locked(&stderr_sink);
@@ -622,13 +622,17 @@ async fn install(release: Release) -> Result<(), String> {
     let mut displaced: Option<PathBuf> = None;
     if destination.exists() {
         // Installed before: proved again, else displaced and repaired with rollback.
-        let valid_existing = record(&destination).filter(|(version, _, _)| version == &release.version);
+        let valid_existing =
+            record(&destination).filter(|(version, _, _)| version == &release.version);
         if let Some((_, name, _)) = valid_existing {
             update(|s| {
                 s.phase = "verifying";
                 s.message = Some("Checking the installed runtime.".into());
             });
-            if validate(&destination.join(&name), &release.version).await.is_ok() {
+            if validate(&destination.join(&name), &release.version)
+                .await
+                .is_ok()
+            {
                 lock_release(&destination, &destination.join(&name));
                 return activate(&root, &release_id, &release.version);
             }

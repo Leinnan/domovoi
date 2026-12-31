@@ -191,3 +191,132 @@ async fn a_client_that_stops_reading_holds_up_its_streams_instead_of_queueing_wi
         "at most a queue's worth of chunks was produced ({first} values)"
     );
 }
+
+#[tokio::test]
+async fn windowed_ack_allows_multiple_chunks_in_flight() {
+    let mut h = Harness::start(ConnectionOptions {
+        max_chunk_values: 1,
+        max_unacked_chunks: 4,
+        ..Default::default()
+    });
+    h.send(req("w", "count", json!(6)));
+    for expected in 0..4 {
+        let msg = h.recv().await;
+        assert_eq!(msg["_tag"], "Chunk");
+        assert_eq!(msg["values"], json!([expected]));
+    }
+    // Fifth chunk must wait until an Ack frees a credit.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), h.from_server.next())
+            .await
+            .is_err(),
+        "window of 4 must block the 5th chunk until Ack arrives"
+    );
+    h.send(json!({"_tag": "Ack", "requestId": "w"}));
+    assert_eq!(h.recv().await["values"], json!([4]));
+    h.send(json!({"_tag": "Ack", "requestId": "w"}));
+    assert_eq!(h.recv().await["values"], json!([5]));
+    assert_eq!(h.recv().await["_tag"], "Exit");
+}
+
+#[tokio::test]
+async fn malformed_frames_do_not_stall_ping_when_queue_is_full() {
+    let (to_server, incoming) = mpsc::unbounded::<Result<String, String>>();
+    let (outgoing, mut from_server) = mpsc::channel::<String>(1);
+    let _task = tokio::spawn(serve_connection(
+        Arc::new(router()),
+        Arc::new(Ctx),
+        incoming,
+        outgoing.sink_map_err(|_| ()),
+        ConnectionOptions {
+            max_chunk_values: 1,
+            ..Default::default()
+        },
+    ));
+    // Flood malformed frames without draining `from_server`.
+    for _ in 0..200 {
+        to_server.unbounded_send(Ok("not-json".into())).unwrap();
+    }
+    // Incoming loop must still process Ping and Interrupt instead of deadlocking.
+    to_server
+        .unbounded_send(Ok(req("s", "sleep", json!(null)).to_string()))
+        .unwrap();
+    to_server
+        .unbounded_send(Ok(json!({"_tag": "Ping"}).to_string()))
+        .unwrap();
+    to_server
+        .unbounded_send(Ok(
+            json!({"_tag": "Interrupt", "requestId": "s"}).to_string()
+        ))
+        .unwrap();
+    let mut saw_interrupt = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline && !saw_interrupt {
+        let frame = tokio::time::timeout(Duration::from_secs(1), from_server.next())
+            .await
+            .expect("reader must not stall")
+            .expect("stream still open");
+        let val: Value = serde_json::from_str(&frame).unwrap();
+        if val["_tag"] == "Exit" && val["requestId"] == "s" {
+            saw_interrupt = true;
+        }
+    }
+    assert!(
+        saw_interrupt,
+        "Interrupt must finish even after malformed flood"
+    );
+    // Once drained, Ping/Pong must still answer immediately.
+    to_server
+        .unbounded_send(Ok(json!({"_tag": "Ping"}).to_string()))
+        .unwrap();
+    let mut saw_pong = false;
+    while tokio::time::Instant::now() < deadline && !saw_pong {
+        let frame = tokio::time::timeout(Duration::from_secs(1), from_server.next())
+            .await
+            .expect("ping must answer")
+            .expect("stream still open");
+        let val: Value = serde_json::from_str(&frame).unwrap();
+        if val["_tag"] == "Pong" {
+            saw_pong = true;
+        }
+    }
+    assert!(saw_pong, "Pong must arrive after queue drains");
+}
+
+#[tokio::test]
+async fn priority_pong_bypasses_normal_queue_backpressure() {
+    let router = Router::new().unary("big", |_c: Arc<Ctx>, _: Value| async move {
+        let blob = "a".repeat(256 * 1024);
+        Ok::<_, Value>(json!({"blob": blob}))
+    });
+    let (to_server, incoming) = mpsc::unbounded::<Result<String, String>>();
+    let (outgoing, mut from_server) = mpsc::unbounded::<String>();
+    tokio::spawn(serve_connection(
+        Arc::new(router),
+        Arc::new(Ctx),
+        incoming,
+        outgoing.sink_map_err(|_| ()),
+        ConnectionOptions {
+            pack: true,
+            ..Default::default()
+        },
+    ));
+    to_server
+        .unbounded_send(Ok(req("b", "big", json!(null)).to_string()))
+        .unwrap();
+    to_server
+        .unbounded_send(Ok(json!({"_tag": "Ping"}).to_string()))
+        .unwrap();
+    let mut tags = Vec::new();
+    for _ in 0..2 {
+        let raw = tokio::time::timeout(Duration::from_secs(2), from_server.next())
+            .await
+            .expect("frame arrives")
+            .expect("channel open");
+        let text = domovoi_rpc::packed::unpack(&raw).unwrap();
+        let val: Value = serde_json::from_str(&text).unwrap();
+        tags.push(val["_tag"].as_str().unwrap().to_owned());
+    }
+    tags.sort();
+    assert_eq!(tags, vec!["Exit", "Pong"]);
+}

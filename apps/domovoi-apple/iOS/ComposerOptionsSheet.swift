@@ -38,7 +38,7 @@ struct ComposerOptionsSheet: View {
                             }
                         }
                         .id(ComposerOption.permissions)
-                        ModelList(composer: composer, update: { core.update($0) }) {
+                        ModelList(choices: ModelChoices(composer), update: { core.update($0) }) {
                             if let service = $0.modelServiceId, let revision = $0.modelServiceRevision {
                                 core.update(.selectModelService(instanceId: $0.instanceId, model: $0.model, serviceId: service, serviceRevision: revision))
                             } else {

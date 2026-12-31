@@ -16,7 +16,13 @@
 use super::super::Never;
 use crate::gh;
 use crate::state::{AppState, ConnCtx};
-use domovoi_model::typed::{ProjectId, Timestamp};
+pub use domovoi_model::typed::CloneStage;
+use domovoi_model::typed::{
+    CloneProtocol, CloneRepositoryInput as CloneInput, ProjectClonePhase as ClonePhase,
+    ProjectCloneSnapshot as CloneSnapshot, ProjectCloneStartInput as CloneStartInput,
+    ProjectCloneStartResult as CloneStartResult, ProjectId,
+    SourceControlRepositoryInfo as RepositoryInfo, Timestamp,
+};
 use domovoi_rpc::Router;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -180,17 +186,6 @@ fn resolve_path(raw: &str) -> PathBuf {
 // Repository lookup / clone / publish
 // ---------------------------------------------------------------------------
 
-/// A repository on its host (`SourceControlRepositoryInfo`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RepositoryInfo {
-    /// A source control provider kind (`github`, `gitlab`, …): an open set of names.
-    provider: String,
-    name_with_owner: String,
-    url: String,
-    ssh_url: String,
-}
-
 /// `gh repo view`: the repository as GitHub names it. A field `gh` leaves out,
 /// or prints as anything but a string, is empty.
 async fn view_repository(
@@ -244,45 +239,12 @@ async fn lookup_repository(
         .map_err(|e| Failure::repository(provider, Operation::LookupRepository, e.detail))
 }
 
-/// How a client asks for a repository to be reached (`SourceControlCloneProtocol`).
-/// Any text but `ssh` and `https` is `auto`: ssh first, https when ssh is refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CloneProtocol {
-    Auto,
-    Ssh,
-    Https,
-}
-
-impl<'de> Deserialize<'de> for CloneProtocol {
-    fn deserialize<D: serde::Deserializer<'de>>(sent: D) -> Result<Self, D::Error> {
-        Ok(match String::deserialize(sent)?.as_str() {
-            "ssh" => CloneProtocol::Ssh,
-            "https" => CloneProtocol::Https,
-            _ => CloneProtocol::Auto,
-        })
-    }
-}
-
 fn select_remote_url(repository: &RepositoryInfo, protocol: Option<CloneProtocol>) -> String {
     if protocol == Some(CloneProtocol::Https) {
         repository.url.clone()
     } else {
         repository.ssh_url.clone()
     }
-}
-
-#[derive(Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-struct CloneInput {
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    repository: Option<String>,
-    #[serde(default)]
-    remote_url: Option<String>,
-    destination_path: String,
-    #[serde(default)]
-    protocol: Option<CloneProtocol>,
 }
 
 struct PreparedClone {
@@ -349,18 +311,6 @@ async fn prepare_clone(input: &CloneInput) -> Result<PreparedClone, Failure> {
         clone_url,
         repository,
     })
-}
-
-/// What `git clone` is doing (`ProjectCloneStage`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CloneStage {
-    /// Before git reports anything.
-    Connecting,
-    Counting,
-    Receiving,
-    Resolving,
-    Checkout,
 }
 
 /// One line of `git clone --progress` stderr.
@@ -875,42 +825,6 @@ async fn starred(input: StarInput, star: bool) -> bool {
 // Project clones
 // ---------------------------------------------------------------------------
 
-/// Whether a tracked clone still runs, and how it ended (`ProjectClonePhase`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum ClonePhase {
-    Running,
-    Done,
-    Failed,
-    Cancelled,
-}
-
-/// A project's clone as clients see it (`ProjectCloneSnapshot`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CloneSnapshot {
-    project_id: ProjectId,
-    /// Where the clone comes from, without credentials.
-    remote_url: String,
-    destination_path: String,
-    /// `null` for a clone asked for by URL.
-    repository: Option<RepositoryInfo>,
-    phase: ClonePhase,
-    stage: CloneStage,
-    /// How far the stage is, 0 to 100, when git says.
-    percent: Option<u64>,
-    /// What git adds to the percentage (sizes, speed), cut to `DETAIL_MAX` characters.
-    detail: Option<String>,
-    /// Git has printed nothing for a while.
-    stalled: bool,
-    /// Why the clone failed, cut to `ERROR_MAX` characters.
-    error: Option<String>,
-    started_at: Timestamp,
-    ended_at: Option<Timestamp>,
-    /// Grows with every change to any clone: the newer of two snapshots has the higher one.
-    sequence: u64,
-}
-
 struct Tracked {
     project_id: String,
     snapshot: CloneSnapshot,
@@ -970,6 +884,26 @@ fn remove(project_id: &str) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     t.clones.retain(|c| c.project_id != project_id);
     publish(&t);
+}
+
+/// A removed project's clone goes with it: it is stopped if it still runs,
+/// and no longer holds its folder against another clone.
+pub(crate) fn forget_clone(project_id: &str) {
+    let running = crate::util::locked(&TRACKER)
+        .clones
+        .iter()
+        .find(|c| c.project_id == project_id)
+        .filter(|c| c.snapshot.phase == ClonePhase::Running)
+        .and_then(|c| c.task.clone().map(|task| (task, c.destination.clone())));
+    if let Some((task, destination)) = running {
+        task.abort();
+        tokio::spawn(async move {
+            // Give git a moment to exit before removing what it wrote.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = discard_clone(&destination);
+        });
+    }
+    remove(project_id);
 }
 
 fn finish(project_id: &str, phase: ClonePhase, error: Option<String>) {
@@ -1084,15 +1018,6 @@ fn launch(state: Arc<AppState>, project_id: String) {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CloneStartInput {
-    project_id: String,
-    title: String,
-    #[serde(flatten)]
-    clone: CloneInput,
-}
-
 /// Creates the clone's project; a project already rooted there takes the clone instead.
 fn create_project(
     state: &AppState,
@@ -1115,6 +1040,7 @@ fn create_project(
     std::fs::create_dir_all(root).map_err(|_| dispatch_error("Failed to create clone project."))?;
     let now = crate::time_fmt::iso_now();
     let shell = crate::wire::shell::ProjectShell {
+        tag_ids: None,
         id: project_id.to_owned(),
         title: title.to_owned(),
         has_custom_title: false,
@@ -1128,6 +1054,7 @@ fn create_project(
         scripts: vec![],
         pinned_at: None,
         archived_at: None,
+        bot_id: None,
         created_at: now.clone(),
         updated_at: now,
     };
@@ -1139,24 +1066,12 @@ fn create_project(
     Ok(project_id.to_owned())
 }
 
-/// The result of `projectClone.start` (`ProjectCloneStartResult`).
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CloneStartResult {
-    /// The project the clone belongs to: the one asked for, or the one already on the folder.
-    project_id: ProjectId,
-    cwd: String,
-    /// Where the clone comes from, without credentials.
-    remote_url: String,
-    /// `null` for a clone asked for by URL.
-    repository: Option<RepositoryInfo>,
-}
-
 async fn clone_start(
     state: Arc<AppState>,
     input: CloneStartInput,
 ) -> Result<CloneStartResult, Failure> {
     let _lock = ACTIONS.lock().await;
+    let asked = input.project_id.as_str().to_owned();
     let provider = input
         .clone
         .provider
@@ -1176,13 +1091,13 @@ async fn clone_start(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if t.clones
             .iter()
-            .any(|c| c.project_id == input.project_id || c.destination == prepared.destination)
+            .any(|c| c.project_id == asked || c.destination == prepared.destination)
         {
             return Err(in_progress());
         }
         t.sequence += 1;
         let snapshot = CloneSnapshot {
-            project_id: ProjectId::from(input.project_id.as_str()),
+            project_id: ProjectId::from(asked.as_str()),
             remote_url: prepared.remote_url.clone(),
             destination_path: prepared.destination.to_string_lossy().into_owned(),
             repository: prepared.repository.clone(),
@@ -1197,7 +1112,7 @@ async fn clone_start(
             sequence: t.sequence,
         };
         t.clones.push(Tracked {
-            project_id: input.project_id.clone(),
+            project_id: asked.clone(),
             snapshot,
             task: None,
             clone_url: prepared.clone_url.clone(),
@@ -1205,32 +1120,23 @@ async fn clone_start(
             protocol: input.clone.protocol,
         });
     }
-    let project_id = match create_project(
-        &state,
-        &input.project_id,
-        &input.title,
-        &prepared.destination,
-    ) {
+    let project_id = match create_project(&state, &asked, &input.title, &prepared.destination) {
         Ok(id) => id,
         Err(e) => {
-            remove(&input.project_id);
+            remove(&asked);
             return Err(e);
         }
     };
-    if project_id != input.project_id {
+    if project_id != asked {
         let mut t = TRACKER
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if t.clones.iter().any(|c| c.project_id == project_id) {
-            t.clones.retain(|c| c.project_id != input.project_id);
+            t.clones.retain(|c| c.project_id != asked);
             publish(&t);
             return Err(in_progress());
         }
-        if let Some(c) = t
-            .clones
-            .iter_mut()
-            .find(|c| c.project_id == input.project_id)
-        {
+        if let Some(c) = t.clones.iter_mut().find(|c| c.project_id == asked) {
             c.project_id = project_id.clone();
             c.snapshot.project_id = ProjectId::from(project_id.as_str());
         }

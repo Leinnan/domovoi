@@ -45,6 +45,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import com.crayen.domovoi.app.Event
+import com.crayen.domovoi.app.FolderBrowserView
 import com.crayen.domovoi.core.Core
 import com.crayen.domovoi.ui.common.EmptyState
 import com.crayen.domovoi.ui.common.SectionHeader
@@ -138,8 +139,9 @@ fun FolderBrowserScreen(core: Core, nav: Navigator, onBack: () -> Unit) {
     LaunchedEffect(Unit) { core.update(Event.BrowseFolders(browser.path)) }
     val sidebar by core.view.sidebar.watch()
     // The project this folder already is, when the list shows it (`FolderBrowserScreen.existing`).
-    val existing = remember(sidebar.projects, browser.path) {
-        sidebar.projects.firstOrNull { it.workspaceRoot.trimEnd('/') == browser.path.trimEnd('/') && browser.path.isNotEmpty() }
+    val existing = remember(sidebar.projects, sidebar.hiddenProjects, browser.path) {
+        // A hidden project is still a project: its folder is not offered to be added again.
+        (sidebar.projects + sidebar.hiddenProjects).firstOrNull { it.workspaceRoot.trimEnd('/') == browser.path.trimEnd('/') && browser.path.isNotEmpty() }
     }
     // The server has it as a project already, one this list doesn't show.
     val unlisted = browser.isProject && existing == null
@@ -174,30 +176,36 @@ fun FolderBrowserScreen(core: Core, nav: Navigator, onBack: () -> Unit) {
                 AssistChip(onClick = { core.update(Event.BrowseFolders("/")) }, label = { Text("/") })
                 crumbs.forEach { (name, path) -> AssistChip(onClick = { core.update(Event.BrowseFolders(path)) }, label = { Text(name) }) }
             }
-            if (browser.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-            browser.error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(Space.l)) }
-            LazyColumn(Modifier.fillMaxSize()) {
-                if (browser.parentPath.isNotEmpty() && browser.parentPath != browser.path) item("up") {
-                    ListItem(
-                        headlineContent = { Text("Up") }, leadingContent = { Icon(Icons.Outlined.ArrowUpward, null) },
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        modifier = Modifier.clickable { core.update(Event.BrowseFolders(browser.parentPath)) },
-                    )
-                }
-                if (browser.entries.isEmpty() && !browser.loading && browser.error == null) item("empty") {
-                    Text("No folders inside", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(Space.l))
-                }
-                if (unlisted) item("unlisted") {
-                    Text("This folder is already a project.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Space.l, vertical = Space.s))
-                }
-                items(browser.entries, key = { it.fullPath }) { e ->
-                    ListItem(
-                        headlineContent = { Text(e.name) }, leadingContent = { Icon(Icons.Outlined.Folder, null, tint = MaterialTheme.colorScheme.primary) },
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        modifier = Modifier.clickable { core.update(Event.BrowseFolders(e.fullPath)) },
-                    )
-                }
-            }
+            FolderList(core, browser, note = if (unlisted) "This folder is already a project." else null)
+        }
+    }
+}
+
+/** The folders inside the one the browser shows, and the way up. */
+@Composable
+internal fun FolderList(core: Core, browser: FolderBrowserView, note: String?) {
+    if (browser.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+    browser.error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(Space.l)) }
+    LazyColumn(Modifier.fillMaxSize()) {
+        if (browser.parentPath.isNotEmpty() && browser.parentPath != browser.path) item("up") {
+            ListItem(
+                headlineContent = { Text("Up") }, leadingContent = { Icon(Icons.Outlined.ArrowUpward, null) },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable { core.update(Event.BrowseFolders(browser.parentPath)) },
+            )
+        }
+        if (browser.entries.isEmpty() && !browser.loading && browser.error == null) item("empty") {
+            Text("No folders inside", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(Space.l))
+        }
+        if (note != null) item("note") {
+            Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Space.l, vertical = Space.s))
+        }
+        items(browser.entries, key = { it.fullPath }) { e ->
+            ListItem(
+                headlineContent = { Text(e.name) }, leadingContent = { Icon(Icons.Outlined.Folder, null, tint = MaterialTheme.colorScheme.primary) },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable { core.update(Event.BrowseFolders(e.fullPath)) },
+            )
         }
     }
 }

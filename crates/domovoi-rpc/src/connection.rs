@@ -19,19 +19,26 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::Instrument;
 
 /// Messages queued for one client's socket before requests wait for it.
 const OUTBOUND_QUEUE: usize = 256;
+/// Control messages (`Pong`, `Defect`) bypass the bulk queue and large frame packing.
+const PRIORITY_QUEUE: usize = 64;
+/// Unacknowledged chunks allowed in flight when a client negotiates `windowed-ack`.
+pub const WINDOWED_ACK_CHUNKS: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct ConnectionOptions {
     /// Wait for the client's `Ack` between a stream's chunks.
     pub supports_ack: bool,
+    /// Number of unacknowledged chunks allowed in flight per stream (`1` = stop-and-wait).
+    pub max_unacked_chunks: usize,
     /// Send large frames packed ([`crate::packed`]): the client asked for it.
     pub pack: bool,
     /// Maximum values per `Chunk` message.
@@ -47,6 +54,7 @@ impl Default for ConnectionOptions {
     fn default() -> Self {
         Self {
             supports_ack: true,
+            max_unacked_chunks: 1,
             pack: false,
             max_chunk_values: 256,
             heartbeat: None,
@@ -57,6 +65,8 @@ impl Default for ConnectionOptions {
 struct Inflight {
     cancel: CancellationToken,
     ack: Arc<Notify>,
+    ack_permits: Arc<Semaphore>,
+    unacked: Arc<AtomicUsize>,
 }
 
 type InflightMap = Arc<Mutex<HashMap<RequestId, Inflight>>>;
@@ -169,9 +179,39 @@ pub async fn serve_connection<C, R, W, RE>(
     // falls behind its broadcast resyncs from the log) instead of queueing
     // without limit in this process.
     let (tx, mut rx) = mpsc::channel::<Queued>(OUTBOUND_QUEUE);
+    let (priority_tx, mut priority_rx) = mpsc::channel::<Outgoing>(PRIORITY_QUEUE);
     let pack = options.pack;
     let writer = tokio::spawn(async move {
-        while let Some(Queued { message, cancel }) = rx.recv().await {
+        let mut priority_closed = false;
+        let mut bulk_closed = false;
+        loop {
+            if priority_closed && bulk_closed {
+                break;
+            }
+            let next_queued = tokio::select! {
+                biased;
+                msg = priority_rx.recv(), if !priority_closed => match msg {
+                    Some(message) => {
+                        let frame = message.frame();
+                        if outgoing.send(frame).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    None => {
+                        priority_closed = true;
+                        continue;
+                    }
+                },
+                msg = rx.recv(), if !bulk_closed => match msg {
+                    Some(queued) => queued,
+                    None => {
+                        bulk_closed = true;
+                        continue;
+                    }
+                },
+            };
+            let Queued { message, cancel } = next_queued;
             if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
                 continue;
             }
@@ -179,11 +219,28 @@ pub async fn serve_connection<C, R, W, RE>(
             let frame = match pack {
                 false => frame,
                 true if frame.len() < crate::packed::PACK_APART_FROM => crate::packed::pack(frame),
-                true => match tokio::task::spawn_blocking(move || crate::packed::pack(frame)).await
-                {
-                    Ok(packed) => packed,
-                    Err(_) => return,
-                },
+                true => {
+                    // Pack off-thread while still servicing priority `Pong`/`Defect` frames.
+                    let mut packing =
+                        tokio::task::spawn_blocking(move || crate::packed::pack(frame));
+                    loop {
+                        tokio::select! {
+                            biased;
+                            msg = priority_rx.recv(), if !priority_closed => match msg {
+                                Some(pmsg) => {
+                                    if outgoing.send(pmsg.frame()).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                None => priority_closed = true,
+                            },
+                            packed = &mut packing => match packed {
+                                Ok(packed) => break packed,
+                                Err(_) => return,
+                            },
+                        }
+                    }
+                }
             };
             if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
                 continue;
@@ -209,14 +266,11 @@ pub async fn serve_connection<C, R, W, RE>(
         let messages = match decode_client_frame(&frame) {
             Ok(m) => m,
             Err(e) => {
-                let _ = tx
-                    .send(
-                        Outgoing::Defect {
-                            defect: Value::String(format!("Failed to decode client message: {e}")),
-                        }
-                        .into(),
-                    )
-                    .await;
+                // Never block the incoming loop: malformed frames from a stalled
+                // client must not delay `Ping`/`Ack`/`Interrupt` handling.
+                let _ = priority_tx.try_send(Outgoing::Defect {
+                    defect: Value::String(format!("Failed to decode client message: {e}")),
+                });
                 continue;
             }
         };
@@ -225,7 +279,7 @@ pub async fn serve_connection<C, R, W, RE>(
                 FromClient::Ping => {
                     // Never waits: this loop must keep reading acks. With the
                     // queue full the client is not reading pongs anyway.
-                    let _ = tx.try_send(Outgoing::Pong.into());
+                    let _ = priority_tx.try_send(Outgoing::Pong);
                 }
                 FromClient::Ack { request_id } => {
                     if let Some(entry) = inflight
@@ -233,6 +287,13 @@ pub async fn serve_connection<C, R, W, RE>(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get(&request_id)
                     {
+                        if entry
+                            .unacked
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                            .is_ok()
+                        {
+                            entry.ack_permits.add_permits(1);
+                        }
                         entry.ack.notify_one();
                     }
                 }
@@ -263,6 +324,7 @@ pub async fn serve_connection<C, R, W, RE>(
     tasks.close();
     tasks.wait().await;
     drop(tx);
+    drop(priority_tx);
     let _ = writer.await;
 }
 
@@ -278,6 +340,9 @@ fn start_request<C: Send + Sync + 'static>(
     let id = request.id.clone();
     let cancel = CancellationToken::new();
     let ack = Arc::new(Notify::new());
+    let max_unacked = options.max_unacked_chunks.max(1);
+    let ack_permits = Arc::new(Semaphore::new(max_unacked));
+    let unacked = Arc::new(AtomicUsize::new(0));
     {
         let mut map = inflight
             .lock()
@@ -291,6 +356,8 @@ fn start_request<C: Send + Sync + 'static>(
             Inflight {
                 cancel: cancel.clone(),
                 ack: ack.clone(),
+                ack_permits: ack_permits.clone(),
+                unacked: unacked.clone(),
             },
         );
     }
@@ -341,11 +408,18 @@ fn start_request<C: Send + Sync + 'static>(
                             }
                         }
                         if !values.is_empty() {
+                            if supports_ack && max_unacked > 1 {
+                                let Ok(permit) = ack_permits.acquire().await else {
+                                    break;
+                                };
+                                permit.forget();
+                                unacked.fetch_add(1, Ordering::AcqRel);
+                            }
                             let _ = tx.send(Queued {
                                 message: Outgoing::Chunk { request_id: id.clone(), values },
                                 cancel: Some(cancel.clone()),
                             }).await;
-                            if supports_ack {
+                            if supports_ack && max_unacked == 1 {
                                 ack.notified().await;
                             }
                         }

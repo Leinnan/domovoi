@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Feature parity across the native clients.
 
-Every user-facing `Event` the core takes (`apps/domovoi-core/src/app.rs`, the
+Every user-facing `Event` the core takes (`crates/domovoi-core/src/app.rs`, the
 variants before the first `#[serde(skip)]`) and every field of the view model
-(`apps/domovoi-core/src/view.rs`) should be used by each client: macOS, iOS,
+(`crates/domovoi-core/src/view.rs`) should be used by each client: macOS, iOS,
 Android, and the Raven desktop app. A name a client
 never mentions is a feature it lacks. Differences that are on purpose are listed, with the reason, in
 `tools/parity-allowlist.toml`. The check fails on any other gap, and on an
@@ -16,6 +16,8 @@ The match is by name (`.selectThread` in Swift, `Event.SelectThread` in
 Kotlin, `Event::SelectThread` in Rust; `.fieldName` or `.field_name`), so it
 finds what a client never references, not whether it uses it well.
 Generated bindings, builds, tests and snapshot fixtures are left out.
+
+It also holds each client's chat measures to the table in `docs/chat-design.md`.
 """
 
 import argparse
@@ -26,7 +28,7 @@ import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 APPS = ROOT / "apps"
-CORE = APPS / "domovoi-core" / "src"
+CORE = APPS.parent / "crates" / "domovoi-core" / "src"
 
 APPLE = APPS / "domovoi-apple"
 CLIENTS = {
@@ -86,6 +88,8 @@ def client_source(lang, dirs):
     if lang == "swift":
         # Arms that map the generated enum: not a use of the event.
         text = re.sub(r"\b(case|return) \.[a-z]\w*", "", text)
+        # Swift's own `Task.detached`, which is no use of a `detached` field.
+        text = re.sub(r"\bTask\.detached\b", "", text)
     return text
 
 
@@ -99,6 +103,61 @@ def event_pattern(lang, event):
 
 def field_pattern(lang, field):
     return r"\." + (field if lang == "rust" else camel(field)) + r"\b"
+
+
+# The chat's measures: the table, and the file each of its columns is drawn from.
+CHAT_TABLE = ROOT / "docs" / "chat-design.md"
+CHAT_METRICS = {
+    "Mac": APPLE / "Common" / "ChatMetrics.swift",
+    "iOS": APPLE / "Common" / "ChatMetrics.swift",
+    "Raven": APPS / "domovoi-raven" / "src" / "desktop" / "chat_metrics.rs",
+    "Android": APPS / "domovoi-android" / "app" / "src" / "main" / "java" / "com" / "crayen" / "domovoi" / "ui" / "theme" / "ChatMetrics.kt",
+}
+
+
+def client_metrics(client, text):
+    """The measures a client's file defines, by the name it gives them."""
+    if client == "Raven":
+        return {n.lower(): float(v) for n, v in re.findall(r"pub const (\w+): f32 = ([\d.]+);", text)}
+    if client == "Android":
+        return {n: float(v) for n, v in re.findall(r"val (\w+) = ([\d.]+)(?:f|\.dp|\.sp)?\n", text)}
+    out = {}
+    mac_only = False
+    for line in text.splitlines():
+        if line.startswith("    #if os(macOS)"):
+            mac_only = True
+        elif line.startswith("    #endif"):
+            mac_only = False
+        if mac_only and client == "iOS":
+            continue
+        if m := re.match(r"    static let (\w+): CGFloat = (?:by\(mac: ([\d.]+), iOS: ([\d.]+)\)|([\d.]+))$", line):
+            name, mac, ios, both = m.groups()
+            out[name] = float(both or (mac if client == "Mac" else ios))
+    return out
+
+
+def chat_problems():
+    rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in CHAT_TABLE.read_text().splitlines() if line.startswith("|")]
+    head = rows[0]
+    tokens = {row[0].strip("`"): row for row in rows if row[0].startswith("`")}
+    if not tokens:
+        return ["chat: docs/chat-design.md has no table of measures"], 0
+    problems = []
+    for client, path in CHAT_METRICS.items():
+        found = client_metrics(client, path.read_text())
+        column = head.index(client)
+        name = str if client == "Raven" else camel
+        for token, row in tokens.items():
+            want, has = row[column], found.pop(name(token), None)
+            if want == "–":
+                if has is not None:
+                    problems.append(f"chat {token}: {client} has {has:g}, the table has none for it")
+            elif has is None:
+                problems.append(f"chat {token}: missing in {client} ({path.relative_to(ROOT)}), the table says {want}")
+            elif has != float(want):
+                problems.append(f"chat {token}: {client} has {has:g}, the table says {want}")
+        problems += [f"chat {extra}: {client} has it, the table doesn't" for extra in found if extra not in ("bubbleFill",)]
+    return problems, len(tokens)
 
 
 def main():
@@ -140,6 +199,9 @@ def main():
     for kind, name in sorted(known - seen):
         problems.append(f"{kind} {name}: in the allowlist but not in the core any more")
 
+    chat, measures = chat_problems()
+    problems += chat
+
     for p in problems:
         print(p)
     for c in sorted(WIP_CLIENTS):
@@ -147,9 +209,9 @@ def main():
         print(f"parity: {c} is in progress: {used} of {len(rows)} events and fields so far")
     total = len(rows)
     if problems:
-        print(f"parity: {len(problems)} gap(s) across {total} events and fields (tools/parity-allowlist.toml lists the intended ones)")
+        print(f"parity: {len(problems)} gap(s) across {total} events and fields and {measures} chat measures (tools/parity-allowlist.toml lists the intended ones)")
         return 1
-    print(f"parity: {total} events and fields, every client up to date")
+    print(f"parity: {total} events and fields, {measures} chat measures, every client up to date")
     return 0
 
 

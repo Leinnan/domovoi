@@ -11,6 +11,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The longest frame read: one that claims more ends the stream.
 pub const MAX_FRAME: usize = 256 * 1024 * 1024;
+/// Frames up to this size coalesce the 4-byte length prefix and body into one write.
+const COALESCE_WRITE_MAX: usize = 64 * 1024;
+/// How long graceful stream close waits for the peer's acknowledgement.
+const FINISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The reading half of an RPC stream.
 pub struct FrameReader {
@@ -80,6 +84,14 @@ impl FrameWriter {
                     frame.len()
                 ))
             })?;
+        if frame.len() <= COALESCE_WRITE_MAX {
+            let mut buf = Vec::with_capacity(4 + frame.len());
+            buf.extend_from_slice(&length.to_be_bytes());
+            buf.extend_from_slice(frame);
+            return AsyncWriteExt::write_all(&mut self.send, &buf)
+                .await
+                .map_err(|e| Error::msg("writing a frame", e));
+        }
         AsyncWriteExt::write_all(&mut self.send, &length.to_be_bytes())
             .await
             .map_err(|e| Error::msg("writing a frame", e))?;
@@ -89,10 +101,15 @@ impl FrameWriter {
     }
 
     /// Ends the stream once the peer has everything that was sent (or has
-    /// gone): it then reads the stream's end and not a reset.
+    /// gone or `FINISH_TIMEOUT` elapses): a dead peer never stalls teardown.
     pub async fn finish(mut self) {
         if self.send.finish().is_ok() {
-            let _ = self.send.stopped().await;
+            let _ = tokio::time::timeout(FINISH_TIMEOUT, self.send.stopped()).await;
         }
+    }
+
+    /// Resets the send side immediately without waiting for the peer.
+    pub fn reset(mut self) {
+        let _ = self.send.reset(0u32.into());
     }
 }

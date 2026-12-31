@@ -669,7 +669,12 @@ fn changed_file(
         class(code, "diff-code");
         unsafe { Rborder_set_padding(code, 0.0, 0.0, 0.0, 0.0) };
         outline_from_theme(code, 1.0);
-        super::diff_body::file_body(add(code, panel(R_WIDGET_VBOX, 0.0)), file, true);
+        super::diff_body::file_body_with_actions(
+            add(code, panel(R_WIDGET_VBOX, 0.0)),
+            file,
+            true,
+            Some(actions),
+        );
     }
 }
 

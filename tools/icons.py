@@ -370,12 +370,18 @@ def build_raster_icon_document(image_name, bg, bg_dark):
 
 
 def write_cat_glyph():
-    """Writes the canonical fluffy-cat monochrome brand mark for web/docs."""
+    """Writes the canonical fluffy-cat monochrome mark and client PNG for web/docs."""
+    from PIL import Image
+
     brand_dir = ROOT / "site/src/assets/brand"
     brand_dir.mkdir(parents=True, exist_ok=True)
     out = brand_dir / "cat-mono.svg"
     out.write_text(cat_mono_glyph_svg(color="currentColor"))
     print(out.relative_to(ROOT))
+    if CAT_CLIENT_SRC.exists():
+        web_png = brand_dir / "cat-client.png"
+        Image.open(CAT_CLIENT_SRC).convert("RGB").resize((128, 128), Image.LANCZOS).save(web_png, "PNG", optimize=True)
+        print(web_png.relative_to(ROOT))
 
 
 def _rounded_square_from_png(src_png, n=1024, inset_frac=0.03):
@@ -398,9 +404,14 @@ def _rounded_square_from_png(src_png, n=1024, inset_frac=0.03):
 
 
 def write_cat_android_drawables():
-    """Updates Android background gradient, monochrome adaptive layer, and 24dp stat glyph for Cat 4."""
+    """Updates Android background gradient, foreground cat PNG, monochrome layer, and 24dp stat glyph for Cat 4."""
+    from PIL import Image, ImageDraw
+
     drawable = ANDROID_RES / "drawable"
+    nodpi = ANDROID_RES / "drawable-nodpi"
     mipmap = ANDROID_RES / "mipmap-anydpi"
+    nodpi.mkdir(parents=True, exist_ok=True)
+
     bg_stops = [(0.0, CAT_CLIENT_BG[0]), (1.0, CAT_CLIENT_BG[1])]
     bg_xml = f"""<vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
@@ -413,6 +424,21 @@ def write_cat_android_drawables():
 </vector>
 """
     (drawable / "ic_launcher_background.xml").write_text(bg_xml)
+
+    # Full-bleed Cat 4 foreground PNG sized to 432x432 (108dp @4x), circularly
+    # masked cleanly inside Android's adaptive foreground canvas.
+    old_fg = drawable / "ic_launcher_foreground.xml"
+    if old_fg.exists():
+        old_fg.unlink()
+    fg_size = 432
+    safe_size = round(fg_size * 0.72)
+    cat_art = Image.open(CAT_CLIENT_SRC).convert("RGBA").resize((safe_size, safe_size), Image.LANCZOS)
+    mask = Image.new("L", (safe_size, safe_size), 0)
+    ImageDraw.Draw(mask).ellipse([0, 0, safe_size - 1, safe_size - 1], fill=255)
+    canvas = Image.new("RGBA", (fg_size, fg_size), (0, 0, 0, 0))
+    offset = (fg_size - safe_size) // 2
+    canvas.paste(cat_art, (offset, offset), mask)
+    canvas.save(nodpi / "ic_launcher_foreground.png", "PNG", optimize=True)
 
     # Cat spans x=138..886 (w=748, cx=512), y=148..846 (h=698, cy=497).
     s = 0.068

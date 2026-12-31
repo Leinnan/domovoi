@@ -22,7 +22,7 @@ class AnswerArrivedTest {
         assertTrue(answerArrived("connected", "completed"))
     }
 
-    @Test fun aThreadTheListDoesNotShowCannotBeWatched() {
-        assertTrue(answerArrived("connected", null))
+    @Test fun notBeforeTheThreadRowIsLoaded() {
+        assertFalse(answerArrived("connected", null))
     }
 }

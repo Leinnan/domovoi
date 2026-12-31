@@ -84,35 +84,10 @@ kept! {
     ContextTransfer: ContextTransfer => |transfer| EventBody::ContextTransferUpdated(Box::new(transfer)),
 }
 
-/// The id of the record an event carries: the thread's for its own events,
-/// empty for an event that names no record of its own.
-fn record_id(body: &EventBody) -> String {
-    match body {
-        EventBody::Thread { thread, .. } => thread.id.as_str().to_owned(),
-        other => other
-            .record()
-            .map(|record| record.id().to_owned())
-            .unwrap_or_default(),
-    }
-}
-
-fn event_id(thread_id: &str, body: &EventBody, origin: &Origin) -> EventId {
-    let tail = crate::util::new_uuid();
-    EventId::from(match &origin.command_id {
-        Some(c) => format!("event:thread:{}:command:{}:{tail}", enc(thread_id), c),
-        None => {
-            let event_type = body.event_type();
-            let kind = event_type
-                .rsplit_once('.')
-                .map(|(k, _)| k)
-                .unwrap_or(event_type);
-            format!(
-                "event:thread:{}:{kind}:{}:{tail}",
-                enc(thread_id),
-                enc(&record_id(body))
-            )
-        }
-    })
+fn event_id(_thread_id: &str, _body: &EventBody, _origin: &Origin) -> EventId {
+    // Compact UUIDv7 IDs keep B-tree writes clustered and shrink event payloads
+    // (t3code #52984).
+    EventId::from(format!("event:{}", crate::util::new_uuid_v7()))
 }
 
 /// The event that says `body` happened to the thread now, on `origin`'s behalf.
@@ -206,14 +181,20 @@ impl Written {
     }
 }
 
-/// Every non-thread event moves `thread.updatedAt`; a provider thread that
-/// belongs to this app thread and is no longer a queued placeholder becomes its
-/// active provider thread (t3code ProjectionStore).
-///
-/// The record is edited where it is stored: it is not read, so what the
-/// transaction has already written to it is kept, and nothing is taken from
-/// the thread cache, which holds only what has committed. A record that is
-/// not JSON stays as it is.
+/// Overlays the dedicated `threads.updated_at` column onto a decoded
+/// `AppThread` so column-only touches stay authoritative without rewriting
+/// `threads.record` JSON on every event.
+fn overlay_updated_at(mut thread: AppThread, updated_at: Option<String>) -> AppThread {
+    if let Some(updated_at) = updated_at {
+        thread.updated_at = Timestamp::from(updated_at);
+    }
+    thread
+}
+
+/// Every non-thread event moves `threads.updated_at` (and `last_sequence`)
+/// without parsing or rewriting `threads.record`; a provider thread that
+/// belongs to this app thread and is no longer a queued placeholder also
+/// updates `$.activeProviderThreadId` inside `record` when it changes.
 fn touch_thread(
     tx: &rusqlite::Connection,
     thread_id: &str,
@@ -228,15 +209,34 @@ fn touch_thread(
             && !pt.is_placeholder()
     });
     match active {
-        Some(pt) => tx
-            .prepare_cached(
-                "UPDATE threads SET record = json_set(record, '$.updatedAt', ?2, '$.activeProviderThreadId', ?4), last_sequence = ?3
-                 WHERE id = ?1 AND json_valid(record)",
+        Some(pt) => {
+            let changed = tx
+                .prepare_cached(
+                    "UPDATE threads
+                     SET record = json_set(record, '$.updatedAt', ?2, '$.activeProviderThreadId', ?4),
+                         updated_at = ?2, last_sequence = ?3
+                     WHERE id = ?1 AND json_valid(record)
+                       AND json_extract(record, '$.activeProviderThreadId') IS NOT ?4",
+                )?
+                .execute(params![
+                    thread_id,
+                    pt.updated_at.as_str(),
+                    seq,
+                    pt.id.as_str()
+                ])?;
+            if changed == 0 {
+                tx.prepare_cached(
+                    "UPDATE threads SET updated_at = ?2, last_sequence = ?3 WHERE id = ?1",
+                )?
+                .execute(params![thread_id, pt.updated_at.as_str(), seq])?;
+            }
+        }
+        None => {
+            tx.prepare_cached(
+                "UPDATE threads SET updated_at = ?2, last_sequence = ?3 WHERE id = ?1",
             )?
-            .execute(params![thread_id, pt.updated_at.as_str(), seq, pt.id.as_str()])?,
-        None => tx
-            .prepare_cached("UPDATE threads SET record = json_set(record, '$.updatedAt', ?2), last_sequence = ?3 WHERE id = ?1 AND json_valid(record)")?
-            .execute(params![thread_id, occurred_at.as_str(), seq])?,
+            .execute(params![thread_id, occurred_at.as_str(), seq])?;
+        }
     };
     Ok(())
 }
@@ -253,13 +253,29 @@ fn streaming(body: &EventBody) -> Option<bool> {
     }
 }
 
-/// Once an entity's final version (`streaming: false`) is written, the
-/// throttled flushes that led to it go from the log. Each carried the whole
-/// text so far, so a long reply left hundreds of near-copies of itself; a
-/// replay only ever needs the latest version, and nothing reads the log but
-/// stream replays. Sequences are global, so a thread's events already skip
-/// numbers; a client that saw a removed flush resumes after it and gets the
-/// final version.
+/// Whether a command execution item has settled (its earlier running/pending
+/// snapshots can be dropped from the event log).
+fn settled_command(body: &EventBody) -> bool {
+    matches!(
+        body,
+        EventBody::TurnItemUpdated(TurnItem::CommandExecution(cmd))
+            if matches!(
+                cmd.status,
+                domovoi_model::typed::TurnItemStatus::Completed
+                    | domovoi_model::typed::TurnItemStatus::Failed
+                    | domovoi_model::typed::TurnItemStatus::Interrupted
+                    | domovoi_model::typed::TurnItemStatus::Cancelled
+            )
+    )
+}
+
+/// Once an entity's final version (`streaming: false` or settled command) is
+/// written, the throttled flushes that led to it go from the log. Each carried
+/// the whole text so far, so a long reply or command left hundreds of
+/// near-copies of itself; a replay only ever needs the latest version, and
+/// nothing reads the log but stream replays. Sequences are global, so a
+/// thread's events already skip numbers; a client that saw a removed flush
+/// resumes after it and gets the final version.
 fn drop_superseded_flushes(
     tx: &rusqlite::Connection,
     tid: &str,
@@ -267,19 +283,30 @@ fn drop_superseded_flushes(
     event_type: &str,
     id: &str,
     seq: i64,
+    command: bool,
 ) -> rusqlite::Result<()> {
     // Its flushes are no older than the entity: the search covers the events
-    // since it first appeared (one reply's), not the thread's whole log.
+    // since it first appeared (one reply's or command's), not the whole log.
     let first: Option<i64> = tx
         .prepare_cached("SELECT first_sequence FROM thread_entities WHERE thread_id = ?1 AND kind = ?2 AND entity_id = ?3")?
         .query_row(params![tid, kind, id], |r| r.get(0))
         .optional()?;
     let Some(first) = first else { return Ok(()) };
-    tx.prepare_cached(
-        "DELETE FROM events WHERE aggregate_kind = 'thread' AND aggregate_id = ?1 AND sequence >= ?5 AND sequence < ?2 AND type = ?3
-           AND json_extract(payload, '$.payload.id') = ?4 AND json_extract(payload, '$.payload.streaming') = 1",
-    )?
-    .execute(params![tid, seq, event_type, id, first])?;
+    if command {
+        tx.prepare_cached(
+            "DELETE FROM events WHERE aggregate_kind = 'thread' AND aggregate_id = ?1 AND sequence >= ?5 AND sequence < ?2 AND type = ?3
+               AND json_extract(payload, '$.payload.id') = ?4
+               AND json_extract(payload, '$.payload.type') = 'command_execution'
+               AND json_extract(payload, '$.payload.status') IN ('pending', 'running')",
+        )?
+        .execute(params![tid, seq, event_type, id, first])?;
+    } else {
+        tx.prepare_cached(
+            "DELETE FROM events WHERE aggregate_kind = 'thread' AND aggregate_id = ?1 AND sequence >= ?5 AND sequence < ?2 AND type = ?3
+               AND json_extract(payload, '$.payload.id') = ?4 AND json_extract(payload, '$.payload.streaming') = 1",
+        )?
+        .execute(params![tid, seq, event_type, id, first])?;
+    }
     Ok(())
 }
 
@@ -349,11 +376,13 @@ pub(super) fn load_thread_records(
     all: bool,
     timeline: bool,
 ) -> rusqlite::Result<Option<Thread>> {
-    let record: Option<String> = c
-        .prepare_cached("SELECT record FROM threads WHERE id = ?1")?
-        .query_row(params![thread_id], |r| r.get(0))
+    let row: Option<(String, Option<String>)> = c
+        .prepare_cached("SELECT record, updated_at FROM threads WHERE id = ?1")?
+        .query_row(params![thread_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    let Some(record) = record.and_then(|r| decode_record::<AppThread>(&r, "thread record")) else {
+    let Some(record) = row.and_then(|(r, updated_at)| {
+        decode_record::<AppThread>(&r, "thread record").map(|t| overlay_updated_at(t, updated_at))
+    }) else {
         return Ok(None);
     };
     // Put in the order they first appeared here, not by the database: it
@@ -383,6 +412,50 @@ pub(super) fn load_thread_records(
     Ok(Some(Thread::from_records(record, records)))
 }
 
+/// Loads only the record collections read by `domovoi_model::artifacts::discover`
+/// (`runs`, `plans`, and `turnItems`), skipping `messages`, `nodes`, etc.
+pub(crate) fn load_thread_for_artifacts(
+    c: &rusqlite::Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Option<Thread>> {
+    let row: Option<(String, Option<String>)> = c
+        .prepare_cached("SELECT record, updated_at FROM threads WHERE id = ?1")?
+        .query_row(params![thread_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some(record) = row.and_then(|(r, updated_at)| {
+        decode_record::<AppThread>(&r, "thread record").map(|t| overlay_updated_at(t, updated_at))
+    }) else {
+        return Ok(None);
+    };
+    let mut st = c.prepare_cached(
+        "SELECT kind, record, first_sequence FROM thread_entities WHERE thread_id = ?1 AND kind IN
+         ('runs', 'plans', 'turnItems')",
+    )?;
+    let mut rows = st.query(params![thread_id])?;
+    let mut records: Vec<(i64, StoredRecord)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let Some(kind) = RecordKind::of_collection(row.get_ref(0)?.as_str()?) else {
+            continue;
+        };
+        match stored::record(kind, row.get_ref(1)?.as_str()?) {
+            Ok(record) => records.push((row.get(2)?, record)),
+            Err(e) => tracing::warn!("skipping a stored thread entity that does not decode: {e}"),
+        }
+    }
+    records.sort_by_key(|(first_sequence, _)| *first_sequence);
+    let records = records.into_iter().map(|(_, record)| record);
+    Ok(Some(Thread::from_records(record, records)))
+}
+
+pub(crate) fn thread_last_sequence(
+    c: &rusqlite::Connection,
+    thread_id: &str,
+) -> rusqlite::Result<Option<i64>> {
+    c.prepare_cached("SELECT last_sequence FROM threads WHERE id = ?1")?
+        .query_row(params![thread_id], |row| row.get(0))
+        .optional()
+}
+
 /// Applies a thread event to the projection inside the event's transaction.
 /// `record` is the JSON of what the event carries.
 fn project(
@@ -394,17 +467,26 @@ fn project(
 ) -> rusqlite::Result<()> {
     if let EventBody::Thread { thread, .. } = &event.body {
         tx.prepare_cached(
-            "INSERT INTO threads (id, project_id, record, last_sequence, deleted) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET record = excluded.record, last_sequence = excluded.last_sequence,
-               deleted = excluded.deleted",
+            "INSERT INTO threads (id, project_id, record, updated_at, last_sequence, deleted) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET record = excluded.record, updated_at = excluded.updated_at,
+               last_sequence = excluded.last_sequence, deleted = excluded.deleted",
         )?
-            .execute(params![tid, thread.project_id.as_str(), record, seq, thread.deleted_at.is_some()])?;
+        .execute(params![
+            tid,
+            thread.project_id.as_str(),
+            record,
+            thread.updated_at.as_str(),
+            seq,
+            thread.deleted_at.is_some()
+        ])?;
         return Ok(());
     }
     if let Some(reference) = event.body.record() {
         let (kind, id) = (reference.kind().collection(), reference.id());
         if streaming(&event.body) == Some(false) {
-            drop_superseded_flushes(tx, tid, kind, event.event_type(), id, seq)?;
+            drop_superseded_flushes(tx, tid, kind, event.event_type(), id, seq, false)?;
+        } else if settled_command(&event.body) {
+            drop_superseded_flushes(tx, tid, kind, event.event_type(), id, seq, true)?;
         }
         tx.prepare_cached(
             "INSERT INTO thread_entities (thread_id, kind, entity_id, record, first_sequence)
@@ -458,11 +540,13 @@ fn replace_pull_request_link(
     link: &str,
     seq: i64,
 ) -> rusqlite::Result<()> {
-    let stored: Option<String> = tx
-        .prepare_cached("SELECT record FROM threads WHERE id = ?1")?
-        .query_row(params![tid], |r| r.get(0))
+    let stored: Option<(String, Option<String>)> = tx
+        .prepare_cached("SELECT record, updated_at FROM threads WHERE id = ?1")?
+        .query_row(params![tid], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    let thread = stored.and_then(|r| decode_record::<AppThread>(&r, "thread record"));
+    let thread = stored.and_then(|(r, updated_at)| {
+        decode_record::<AppThread>(&r, "thread record").map(|t| overlay_updated_at(t, updated_at))
+    });
     let (Some(mut thread), Some(link)) = (
         thread,
         decode_record::<PullRequestLink>(link, "pull request link"),
@@ -515,7 +599,7 @@ impl Store {
         mut body: EventBody,
         origin: &Origin,
     ) -> Result<Arc<StoredEvent>, StoreError> {
-        self.externalize_images(&mut body);
+        let _ = self.prepare_event_body(&mut body);
         self.commit(
             thread_id,
             Written::new(event_now(thread_id, body, origin), origin)?,
@@ -524,7 +608,7 @@ impl Store {
 
     /// Appends a turn item's new version that is its last one with more text
     /// (`grew_from` bytes long before): stored whole like any event, and sent
-    /// to subscribers as the text added.
+    /// to subscribers as the text added (unless capping rewrote the item).
     pub fn append_grown_item(
         &self,
         thread_id: &str,
@@ -533,9 +617,9 @@ impl Store {
         origin: &Origin,
     ) -> Result<Arc<StoredEvent>, StoreError> {
         let mut body = EventBody::TurnItemUpdated(item);
-        self.externalize_images(&mut body);
+        let capped = self.prepare_event_body(&mut body);
         let mut written = Written::new(event_now(thread_id, body, origin), origin)?;
-        written.grew_from = Some(grew_from);
+        written.grew_from = (!capped).then_some(grew_from);
         self.commit(thread_id, written)
     }
 
@@ -548,7 +632,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let mut written = Vec::with_capacity(events.len());
         for (mut body, origin) in events {
-            self.externalize_images(&mut body);
+            let _ = self.prepare_event_body(&mut body);
             written.push(Written::new(event_now(thread_id, body, &origin), &origin)?);
         }
         self.db().with(|c| {
@@ -763,33 +847,39 @@ impl Store {
     /// The thread's own record, typed. `None` if the thread has none, or the
     /// stored one does not decode.
     pub fn app_thread(&self, thread_id: &str) -> Result<Option<AppThread>, StoreError> {
-        Ok(self
-            .stored_thread_record(thread_id)?
-            .and_then(|r| decode_record::<AppThread>(&r, "thread record")))
+        Ok(self.stored_thread_record(thread_id)?.and_then(|(r, updated_at)| {
+            decode_record::<AppThread>(&r, "thread record")
+                .map(|t| overlay_updated_at(t, updated_at))
+        }))
     }
 
     /// Every live thread's own record, typed, oldest first. One that does not
     /// decode is left out with a warning.
     pub fn app_threads(&self) -> Result<Vec<AppThread>, StoreError> {
         Ok(self.db().read(|c| {
-            let mut st =
-                c.prepare_cached("SELECT record FROM threads WHERE deleted = 0 ORDER BY rowid")?;
+            let mut st = c.prepare_cached(
+                "SELECT record, updated_at FROM threads WHERE deleted = 0 ORDER BY rowid",
+            )?;
             let mut rows = st.query([])?;
             let mut threads = Vec::new();
             while let Some(row) = rows.next()? {
-                threads.extend(decode_record::<AppThread>(
-                    row.get_ref(0)?.as_str()?,
-                    "thread record",
-                ));
+                let updated_at: Option<String> = row.get(1)?;
+                threads.extend(
+                    decode_record::<AppThread>(row.get_ref(0)?.as_str()?, "thread record")
+                        .map(|t| overlay_updated_at(t, updated_at)),
+                );
             }
             Ok(threads)
         })?)
     }
 
-    fn stored_thread_record(&self, thread_id: &str) -> Result<Option<String>, StoreError> {
+    fn stored_thread_record(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
         Ok(self.db().read(|c| {
-            c.prepare_cached("SELECT record FROM threads WHERE id = ?1")?
-                .query_row(params![thread_id], |r| r.get(0))
+            c.prepare_cached("SELECT record, updated_at FROM threads WHERE id = ?1")?
+                .query_row(params![thread_id], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()
         })?)
     }
@@ -923,7 +1013,7 @@ impl Store {
             }
             let (count, bytes): (i64, i64) = tx.prepare_cached(concat!(
                 "SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM (
-                    SELECT length(CAST(payload AS BLOB)) AS bytes FROM events
+                    SELECT octet_length(payload) AS bytes FROM events
                     WHERE aggregate_kind = 'thread' AND aggregate_id = ?1 AND sequence > ?2 AND sequence <= ?3",
                 visible_events_sql!("?5"), "ORDER BY sequence LIMIT ?4)",
             ))?.query_row(params![thread_id, after as i64, through, max_events + 1, all], |row| Ok((row.get(0)?, row.get(1)?)))?;
@@ -1283,6 +1373,40 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_command_drops_its_prior_running_flushes() {
+        let store = Store::new(Db::open_in_memory().unwrap());
+        let o = Origin::default();
+        append(&store, "t1", "thread.created", thread("t1", "p"), &o).unwrap();
+        for (output, status) in [("a", "running"), ("ab", "running"), ("abc", "completed")] {
+            append(
+                &store,
+                "t1",
+                "turn-item.updated",
+                json!({
+                    "type": "command_execution", "id": "cmd1", "threadId": "t1", "ordinal": 1,
+                    "status": status, "updatedAt": crate::test_records::AT,
+                    "input": "ls", "output": output
+                }),
+                &o,
+            )
+            .unwrap();
+        }
+        let replay = store.thread_events_after("t1", 0, 99).unwrap();
+        let cmds: Vec<_> = replay
+            .iter()
+            .filter(|e| e.event_type == "turn-item.updated")
+            .collect();
+        assert_eq!(cmds.len(), 1);
+        let Some(EventBody::TurnItemUpdated(TurnItem::CommandExecution(cmd))) =
+            cmds[0].thread_event.as_ref().map(|e| &e.body)
+        else {
+            panic!("expected command_execution");
+        };
+        assert_eq!(cmd.output.as_deref(), Some("abc"));
+        assert_eq!(cmd.status, domovoi_model::typed::TurnItemStatus::Completed);
+    }
+
+    #[test]
     fn pruning_drops_long_deleted_threads_and_old_receipts_only() {
         let store = Store::new(Db::open_in_memory().unwrap());
         let o = Origin::default();
@@ -1415,7 +1539,8 @@ mod tests {
             .thread_event
             .unwrap();
         assert_eq!(ev.event_type(), "run.updated");
-        assert!(ev.id.as_str().starts_with("event:thread:t1:run:r1:"));
+        assert!(ev.id.as_str().starts_with("event:"));
+        assert!(ev.id.as_str().len() <= 48, "compact UUIDv7 id: {}", ev.id);
     }
 
     /// An event is written once: the log's row is the event as subscribers
@@ -1463,8 +1588,8 @@ mod tests {
         );
     }
 
-    /// The thread record is edited where it is stored: an event of the
-    /// thread leaves every other byte of it as it was.
+    /// An event updates `threads.updated_at` and `last_sequence` without
+    /// rewriting `threads.record` JSON bytes on disk (t3code #57494).
     #[test]
     fn an_event_moves_only_the_threads_updated_at() {
         let store = Store::new(Db::open_in_memory().unwrap());
@@ -1500,12 +1625,12 @@ mod tests {
             .occurred_at
             .as_str()
             .to_owned();
-        let expected = before.replace(
-            &format!("\"updatedAt\":\"{}\"", crate::test_records::AT),
-            &format!("\"updatedAt\":\"{occurred_at}\""),
+        assert_eq!(text(&store), before, "threads.record JSON stays untouched");
+        assert_eq!(
+            store.app_thread("t1").unwrap().unwrap().updated_at.as_str(),
+            occurred_at,
+            "app_thread overlays threads.updated_at"
         );
-        assert_ne!(expected, before);
-        assert_eq!(text(&store), expected);
         assert_eq!(
             store.thread_ids().unwrap(),
             [("t1".to_owned(), stored.sequence)],
@@ -1667,7 +1792,7 @@ mod tests {
         assert!(store.thread_shell("t1").unwrap().is_some());
         assert!(store.load_thread("t2").unwrap().is_none());
         assert!(store.thread_shell("t2").unwrap().is_none());
-        // An event of the thread still lands, and leaves its record as it is.
+        // An event of the thread still lands, leaves its record as it is, and moves `threads.updated_at`.
         append(
             &store,
             "t2",
@@ -1676,9 +1801,23 @@ mod tests {
             &o,
         )
         .unwrap();
+        assert_eq!(stored_thread(&store, "t2").unwrap(), json!({ "id": "t2" }));
+        let updated_at: String = store
+            .db()
+            .read(|c| c.query_row("SELECT updated_at FROM threads WHERE id = 't2'", [], |r| r.get(0)))
+            .unwrap();
         assert_eq!(
-            stored_thread(&store, "t2").unwrap(),
-            json!({ "id": "t2", "updatedAt": store.thread_events_after("t2", 0, 99).unwrap().last().unwrap().thread_event.as_ref().unwrap().occurred_at })
+            updated_at,
+            store
+                .thread_events_after("t2", 0, 99)
+                .unwrap()
+                .last()
+                .unwrap()
+                .thread_event
+                .as_ref()
+                .unwrap()
+                .occurred_at
+                .as_str()
         );
     }
 }

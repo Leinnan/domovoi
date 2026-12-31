@@ -388,6 +388,9 @@ async fn worktree_keep_reason(
     if active {
         return Some("An agent is working in it.".into());
     }
+    if thread.worktree_adopted == Some(true) {
+        return Some("Domovoi did not create this worktree.".into());
+    }
     let ms = |at: &Timestamp| crate::time_fmt::millis_from_iso(at.as_str());
     let deleted = thread.deleted_at.is_some();
     let settled = thread.settled_override == Some(Some(SettledOverride::Settled));
@@ -472,6 +475,12 @@ async fn worktree_entries(
     let mut freed = 0;
     let mut seen = std::collections::HashSet::new();
     let mut threads = store.app_threads().unwrap_or_default();
+    // Never auto-remove a worktree if ANY thread adopted it (Domovoi did not create it).
+    let adopted_paths: std::collections::HashSet<String> = threads
+        .iter()
+        .filter(|t| t.worktree_adopted == Some(true))
+        .filter_map(|t| t.worktree_path.clone())
+        .collect();
     // The newest thread decides for a worktree several threads used.
     threads.sort_by(|a, b| b.updated_at.as_str().cmp(a.updated_at.as_str()));
     for t in &threads {
@@ -501,10 +510,12 @@ async fn worktree_entries(
                 .await
                 .unwrap_or(0)
         };
-        let (outcome, reason) =
-            match worktree_keep_reason(t, active, &project.workspace_root, path, rules, now_ms)
-                .await
-            {
+        let keep = if adopted_paths.contains(path) {
+            Some("Domovoi did not create this worktree.".into())
+        } else {
+            worktree_keep_reason(t, active, &project.workspace_root, path, rules, now_ms).await
+        };
+        let (outcome, reason) = match keep {
                 Some(reason) => (StorageCleanupOutcome::Kept, reason),
                 None => {
                     // Disposable untracked files only remain under `tracked-changes`.
@@ -640,11 +651,11 @@ fn cleanup_report_stream() -> BoxStream<'static, Result<StorageCleanupReport, Ne
 fn database_storage(ctx: &ConnCtx) -> DatabaseStorageStatus {
     let db = ctx.state.store.db();
     let pragma = |name: &str| {
-        db.with(|c| c.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0)))
+        db.read(|c| c.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0)))
             .unwrap_or(0)
     };
     let page_size = pragma("page_size");
-    let path = ctx.state.paths.userdata.join("state.sqlite");
+    let path = ctx.state.paths.userdata.join("domovoi.sqlite");
     DatabaseStorageStatus {
         database_bytes: (pragma("page_count") * page_size).into(),
         reclaimable_bytes: (pragma("freelist_count") * page_size).into(),
@@ -1165,10 +1176,12 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
         .unary(
             "server.reclaimDatabaseSpace",
             |ctx: Arc<ConnCtx>, _: IgnoredAny| async move {
-                ctx.state
-                    .store
-                    .db()
-                    .with(|c| c.execute_batch("VACUUM;"))
+                let db = ctx.state.store.db().clone();
+                tokio::task::spawn_blocking(move || db.compact_offline(None))
+                    .await
+                    .map_err(|e| Failure::DatabaseReclaim {
+                        reason: e.to_string(),
+                    })?
                     .map_err(|e| Failure::DatabaseReclaim {
                         reason: e.to_string(),
                     })
@@ -1367,6 +1380,7 @@ mod tests {
         store
             .create_project(
                 crate::wire::shell::ProjectShell {
+                    tag_ids: None,
                     id: "p".into(),
                     title: "p".into(),
                     has_custom_title: false,
@@ -1380,6 +1394,7 @@ mod tests {
                     scripts: vec![],
                     pinned_at: None,
                     archived_at: None,
+                    bot_id: None,
                     created_at: "t".into(),
                     updated_at: "t".into(),
                 },
@@ -1439,7 +1454,7 @@ mod tests {
             "It has commits that are not pushed or in the project checkout."
         );
         git(&wt, &["push", "-q", "origin", "domovoi/x"]);
-        let (e, freed) = run(rules).await;
+        let (e, freed) = run(rules.clone()).await;
         assert_eq!(e[0].outcome, StorageCleanupOutcome::Removed, "{e:?}");
         assert!(freed > 0 && !wt.exists());
         // A folder under the worktrees directory that no thread uses is listed, and kept.
@@ -1450,6 +1465,41 @@ mod tests {
             json!(e),
             json!([{ "kind": "worktree", "outcome": "kept", "reason": "No thread on this server uses it.", "path": stray, "threadId": null, "threadTitle": null }])
         );
+        // An adopted worktree is never auto-removed even when eligible and clean.
+        let adopted_wt = d.join("adopted-wt");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "domovoi/adopted",
+                adopted_wt.to_str().unwrap(),
+            ],
+        );
+        git(&adopted_wt, &["push", "-q", "origin", "domovoi/adopted"]);
+        let t_adopted = crate::test_records::with(
+            crate::test_records::thread("t-adopted", "p"),
+            json!({ "title": "Adopted", "worktreePath": adopted_wt, "worktreeAdopted": true,
+            "branch": "domovoi/adopted", "settledOverride": "settled", "settledAt": settled, "updatedAt": settled }),
+        );
+        crate::test_records::append(
+            &store,
+            "t-adopted",
+            "thread.created",
+            t_adopted,
+            &Default::default(),
+        )
+        .unwrap();
+        let (e_adopted, _) = run(rules).await;
+        let adopted_entry = e_adopted
+            .iter()
+            .find(|item| item.thread_id.as_ref().map(|id| id.as_str()) == Some("t-adopted"))
+            .expect("adopted entry present");
+        assert_eq!(adopted_entry.outcome, StorageCleanupOutcome::Kept);
+        assert_eq!(adopted_entry.reason, "Domovoi did not create this worktree.");
+        assert!(adopted_wt.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1480,6 +1530,7 @@ mod tests {
         );
         git(&root, &["checkout", "-q", "a.txt"]);
         let project = crate::wire::shell::ProjectShell {
+            tag_ids: None,
             id: "p".into(),
             title: "p".into(),
             has_custom_title: false,
@@ -1493,14 +1544,13 @@ mod tests {
             scripts: vec![],
             pinned_at: None,
             archived_at: None,
+            bot_id: None,
             created_at: "t".into(),
             updated_at: "t".into(),
         };
-        crate::vcs_ops::auto_pull_projects(
-            &[project],
-            &domovoi_model::typed::ServerSettings::default(),
-        )
-        .await;
+        let projects = [project];
+        let settings = domovoi_model::typed::ServerSettings::default();
+        crate::vcs_ops::auto_pull(crate::wire::shell::auto_pull_roots(&projects, &settings)).await;
         assert!(root.join("b.txt").exists(), "pulled");
         git(&root, &["commit", "--allow-empty", "-qm", "mine"]);
         assert_eq!(

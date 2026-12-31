@@ -23,7 +23,6 @@ import com.crayen.domovoi.app.ImageView
 import com.crayen.domovoi.app.MarkdownBlock
 import com.crayen.domovoi.app.ThreadScheduledTaskView
 import com.crayen.domovoi.app.ThreadChange
-import com.crayen.domovoi.app.ViewDelta
 import com.crayen.domovoi.ui.common.ImageTiles
 import com.crayen.domovoi.ui.common.MarkdownBlocks
 import com.crayen.domovoi.ui.thread.ThreadScheduledTasks
@@ -40,6 +39,8 @@ import com.crayen.domovoi.core.Core
 import com.crayen.domovoi.ui.AppRoot
 import com.crayen.domovoi.ui.common.LocalCore
 import com.crayen.domovoi.ui.common.wallClock
+import com.crayen.domovoi.ui.common.watch
+import androidx.compose.runtime.getValue
 import com.crayen.domovoi.ui.nav.Navigator
 import com.crayen.domovoi.ui.nav.Screen
 import com.crayen.domovoi.ui.settings.AccessScreen
@@ -56,7 +57,13 @@ import com.crayen.domovoi.ui.theme.DomovoiTheme
 import com.crayen.domovoi.ui.thread.NewThreadScreen
 import com.crayen.domovoi.ui.thread.ThreadScreen
 import com.crayen.domovoi.ui.threads.ThreadListPane
+import com.crayen.domovoi.ui.tools.BotFormScreen
+import com.crayen.domovoi.ui.tools.BotsScreen
 import com.crayen.domovoi.ui.tools.CommitDraftFields
+import com.crayen.domovoi.ui.tools.LimitsScreen
+import com.crayen.domovoi.app.FilesMode
+import com.crayen.domovoi.app.ViewDelta
+import com.crayen.domovoi.ui.tools.DiffScreen
 import com.crayen.domovoi.ui.tools.FilesScreen
 import com.crayen.domovoi.ui.tools.GitChangedFile
 import com.crayen.domovoi.ui.tools.ProjectWorkScreen
@@ -123,6 +130,32 @@ class ScreenshotTest {
 
     @Test fun threadLargestText() = shot("thread.largest-text", worked, fontScale = 2f) { Thread(it) }
 
+    /** The conversation every client draws, to compare them side by side (`tools/chat-gallery.sh`). */
+    @Test fun gallery() = shot("thread.gallery", gallery) { Thread(it) }
+
+    @Test fun galleryDark() = shot("thread.gallery.dark", gallery, dark = true) { Thread(it) }
+
+    @Test fun galleryLargestText() = shot("thread.gallery.largest-text", gallery, fontScale = 2f) { Thread(it) }
+
+    @Test fun galleryBot() = shot("thread.gallery.bot", bot) { Thread(it) }
+
+    @Test fun galleryBotDark() = shot("thread.gallery.bot.dark", bot, dark = true) { Thread(it) }
+
+    /** A bot nobody has talked to yet: what it is, and how far its first message is. */
+    @Test fun botFirstRun() = shot("bot.first-run", Fixtures.named("thread-gallery.bot-first-run")) { Thread(it) }
+
+    @Test fun botPage() = shot("bot.page", Fixtures.named("thread-gallery.bot-page")) { BotsScreen(it, onBack = {}, openThread = {}) }
+
+    @Test fun botPageDark() = shot("bot.page.dark", Fixtures.named("thread-gallery.bot-page"), dark = true) { BotsScreen(it, onBack = {}, openThread = {}) }
+
+    @Test fun botForm() = shot("bot.form", botForm) { core -> BotForm(core) }
+
+    @Test fun botFormDark() = shot("bot.form.dark", botForm, dark = true) { core -> BotForm(core) }
+
+    @Test fun botFormLargestText() = shot("bot.form.largest-text", botForm, fontScale = 2f) { core -> BotForm(core) }
+
+    @Test fun galleryWorking() = shot("thread.gallery.working", Fixtures.named("thread-gallery.working")) { Thread(it) }
+
     @Test fun approval() = shot("thread.approval", approval) { Thread(it) }
 
     @Test fun approvalLargeText() = shot("thread.approval.large-text", approval, fontScale = 1.5f) { Thread(it) }
@@ -137,6 +170,16 @@ class ScreenshotTest {
 
     @Test fun files() = shot("files", Fixtures.named("session1.files-listed")) { FilesScreen(it, onBack = {}) }
 
+    /** A fixture that lists changed files, with its panel turned to them. */
+    private val changes by lazy {
+        val listed = Fixtures.first("a list of changed files") { it.panel.value.diff.files.isNotEmpty() }
+        val delta = ViewDelta.bincodeDeserialize(listed)
+        val panel = checkNotNull(delta.panel)
+        delta.copy(panel = panel.copy(chrome = panel.chrome?.copy(filesMode = FilesMode.CHANGES))).bincodeSerialize()
+    }
+
+    @Test fun diff() = shot("diff", changes) { DiffScreen(it, Nowhere, onBack = {}) }
+
     // ---- the other tabs ----
 
     @Test fun pullRequests() = shot("pull-requests", Fixtures.named("session1.pull-requests-listed")) { ProjectWorkScreen(it, Nowhere, openIntegrations = {}, openRelated = {}) }
@@ -145,7 +188,9 @@ class ScreenshotTest {
         PullRequestInspectorScreen(core, Fixtures.pullRequestOf(core), Nowhere, onBack = {})
     }
 
-    @Test fun usage() = shot("usage", Fixtures.named("session1.usage-shown")) { UsageScreen(it) }
+    @Test fun limits() = shot("limits", Fixtures.named("session1.usage-shown")) { LimitsScreen(it, onOpenUsage = {}) }
+
+    @Test fun usage() = shot("usage", Fixtures.named("session1.usage-shown")) { UsageScreen(it, onBack = {}) }
 
     // ---- settings ----
 
@@ -178,9 +223,12 @@ class ScreenshotTest {
     private val listed get() = Fixtures.named("session1.replayed")
     // The replay ends in a thread. These screenshots exercise the app's list on launch.
     private val appStart get() = ViewDelta.bincodeDeserialize(listed).let { view ->
-        view.copy(route = "empty", thread = ThreadChange.Closed, sidebar = view.sidebar?.copy(selectedThreadId = null))
+        view.copy(route = "empty", thread = ThreadChange.Closed, sidebar = view.sidebar?.let { it.copy(frame = it.frame?.copy(selectedThreadId = null)) })
             .bincodeSerialize()
     }
+    private val gallery by lazy { Fixtures.named("thread-gallery.finished") }
+    private val bot by lazy { Fixtures.named("thread-gallery.bot") }
+    private val botForm by lazy { Fixtures.named("thread-gallery.bot-form") }
     private val worked get() = Fixtures.named("session1.thread-shown.2")
     private val approval get() = Fixtures.first("a command waiting for approval") { view -> view.thread.value?.pendingRequests.orEmpty().any { it.kind == "command" } }
     private val question get() = Fixtures.first("a question to answer") { view -> view.thread.value?.pendingRequests.orEmpty().any { it.kind == "user_input" && it.questions.isNotEmpty() } }
@@ -188,6 +236,13 @@ class ScreenshotTest {
     @Composable
     private fun Thread(core: Core) {
         ThreadScreen(core, Fixtures.threadOf(core), Nowhere, SnackbarHostState(), showBack = true)
+    }
+
+    @Composable
+    private fun BotForm(core: Core) {
+        val bots by core.view.bots.watch()
+        val composer by core.view.composer.watch()
+        BotFormScreen(bots.form!!, bots.templates, composer, core::update)
     }
 
     /** Draws `content` over `view` and records it, or compares it with the recording. */
@@ -270,7 +325,7 @@ class ScreenshotTest {
         val view = ViewDelta.bincodeDeserialize(worked)
         val shell = WorkspaceTerminalEntryView(
             id = "shell", name = "Build", title = "cargo", threadId = null, subtitle = "/w/domovoi", running = running, exitCode = if (running) null else 1,
-            hasSavedScreen = !running, open = true, watching = running, selected = true, updatedAt = "",
+            hasSavedScreen = !running, restored = false, agent = null, agentThreadId = null, open = true, watching = running, selected = true, updatedAt = "",
         )
         val lines = listOf("~/domovoi % cargo build", "   Compiling domovoi-server v0.1.0", "    Finished `dev` profile in 36.62s", "~/domovoi % ")
         val screen = TerminalScreenView(
@@ -288,10 +343,10 @@ class ScreenshotTest {
 
     @Test fun gitChangedFiles() = shot("git.changes", worked) { core ->
         val lines = listOf(
-            DiffLineView(DiffLineKind.CTX, 1u, 1u, "fn main() {"),
-            DiffLineView(DiffLineKind.DEL, 2u, null, "    println!(\"hi\");"),
-            DiffLineView(DiffLineKind.ADD, null, 2u, "    println!(\"hello\");"),
-            DiffLineView(DiffLineKind.CTX, 3u, 3u, "}"),
+            DiffLineView(DiffLineKind.CTX, 1u, 1u, "fn main() {", emptyList(), emptyList()),
+            DiffLineView(DiffLineKind.DEL, 2u, null, "    println!(\"hi\");", emptyList(), emptyList()),
+            DiffLineView(DiffLineKind.ADD, null, 2u, "    println!(\"hello\");", emptyList(), emptyList()),
+            DiffLineView(DiffLineKind.CTX, 3u, 3u, "}", emptyList(), emptyList()),
         )
         val file = DiffFileView("src/main.rs", null, DiffChangeKind.MODIFIED, 1u, 1u, listOf(DiffHunkView("@@ -1,3 +1,3 @@", lines)), viewed = false)
         fun state(path: String) = GitFileDiffView(path, expanded = true, loading = false, error = null, file = null, truncated = false)

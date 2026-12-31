@@ -177,6 +177,7 @@ impl Subagents {
             created_at: ts.clone(),
             updated_at: ts.clone(),
             active_provider_thread_id: None,
+            detected_workspace: None,
             archived_at: None,
             deleted_at: None,
             title_regeneration: Some(None),
@@ -516,6 +517,7 @@ impl Subagents {
                 input: Some(input.clone()),
                 output: output.map(|o| Value::String(o.to_owned())).or(previous),
                 output_omitted: None,
+                output_expired: None,
             })
         };
         let is_new = !sub.child_items.contains_key(native_id);
@@ -544,7 +546,9 @@ impl Subagents {
             return;
         };
         let label = work_tool_label(&work);
-        let is_new = !sub.child_items.contains_key(native_id);
+        // A note to the reader is no tool it used.
+        let is_new = !sub.child_items.contains_key(native_id)
+            && !matches!(work, Work::Notice { .. } | Work::ProviderNotice { .. });
         let shared = Self::child_item_shared(sub, native_id, status, &turn.driver);
         let mut item = turn.work_item(shared, work, sub.child_items.get(native_id));
         if let TurnItem::CommandExecution(command) = &mut item {

@@ -22,7 +22,12 @@ pub struct Providers {
     /// Where the service editor is shown, in place of the list.
     service_root: Rid,
     pub services: super::services::Services,
-    availability: Option<(bool, (bool, bool), Vec<FailoverPoolView>, Vec<FailoverInstanceView>)>,
+    availability: Option<(
+        bool,
+        (bool, bool),
+        Vec<FailoverPoolView>,
+        Vec<FailoverInstanceView>,
+    )>,
     redirects: HashMap<String, Rid>,
 }
 
@@ -520,27 +525,36 @@ fn provider_card(
     enabled(switch, connected && provider.can_switch);
     unsafe { Rslot_set_valign(switch, R_VALIGN_CENTER) };
 
-    // Quota section: prefer structured LimitWindowView bars, falling back to string parsing.
-    let (quota, resets): (Vec<(String, u32)>, String) = match limits.filter(|l| !l.windows.is_empty()) {
-        Some(l) => {
-            let rows = l
-                .windows
-                .iter()
-                .map(|w| (w.label.clone(), w.percent.min(100)))
-                .collect();
-            let reset = l
-                .windows
-                .iter()
-                .find(|w| !w.resets.is_empty())
-                .map(|w| w.resets.clone())
-                .unwrap_or_default();
-            (rows, reset)
-        }
-        None => parse_limits(&provider.limits),
-    };
+    // Quota section: prefer structured LimitWindowView remaining headroom, falling back to string parsing.
+    let (quota, resets): (Vec<(String, u32, u32)>, String) =
+        match limits.filter(|l| !l.windows.is_empty()) {
+            Some(l) => {
+                let rows = l
+                    .windows
+                    .iter()
+                    .map(|w| (w.label.clone(), w.percent.min(100), w.remaining_percent.min(100)))
+                    .collect();
+                let reset = l
+                    .windows
+                    .iter()
+                    .find(|w| !w.resets.is_empty())
+                    .map(|w| w.resets.clone())
+                    .unwrap_or_default();
+                (rows, reset)
+            }
+            None => {
+                let (rows, reset) = parse_limits(&provider.limits);
+                (
+                    rows.into_iter()
+                        .map(|(label, used)| (label, used, 100u32.saturating_sub(used)))
+                        .collect(),
+                    reset,
+                )
+            }
+        };
     if !quota.is_empty() {
         let section = add(body, panel(R_WIDGET_VBOX, 6.0));
-        for (label_text, percent) in &quota {
+        for (label_text, used_percent, remaining_percent) in &quota {
             let row = add(section, panel(R_WIDGET_HBOX, 8.0));
             let name = add(row, label(label_text, 12.0, false));
             class(name, "meta");
@@ -550,15 +564,15 @@ fn provider_card(
                 Rslot_set_valign(name, R_VALIGN_CENTER);
             }
             let bar = add(row, unsafe { Rwidget_create(R_WIDGET_PROGRESSBAR) });
-            class(bar, usage_class(*percent));
+            class(bar, usage_class(*used_percent));
             unsafe {
                 Rwidget_set_size(bar, 180.0, 6.0);
                 Rwidget_set_metric(bar, R_METRIC_CORNER_RADIUS, 999.0);
-                Rprogress_bar_set_value(bar, *percent as f32 / 100.0);
+                Rprogress_bar_set_value(bar, *remaining_percent as f32 / 100.0);
                 Rslot_set_valign(bar, R_VALIGN_CENTER);
             }
-            let pct = add(row, label(&format!("{percent}%"), 11.5, true));
-            class(pct, usage_text_class(*percent));
+            let pct = add(row, label(&format!("{remaining_percent}% left"), 11.5, true));
+            class(pct, usage_text_class(*used_percent));
             unsafe {
                 Rlabel_set_wrap(pct, 0);
                 Rslot_set_valign(pct, R_VALIGN_CENTER);
@@ -687,6 +701,10 @@ fn provider_card(
     }
     if !facts.is_empty() {
         note(body, &facts.join(" · "), "muted");
+    }
+
+    if connected && let Some(choice) = &provider.subscription_choice {
+        subscription_choice(body, choice, actions);
     }
 
     // Single aligned action row.

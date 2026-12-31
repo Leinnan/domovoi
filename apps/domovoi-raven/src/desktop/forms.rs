@@ -17,6 +17,7 @@ pub enum FormKind {
     Import,
     Issue,
     Schedule,
+    Clone,
 }
 
 #[derive(Clone, PartialEq)]
@@ -85,6 +86,8 @@ struct Form {
     imports: HashMap<String, Rid>,
     schedule: Option<Schedule>,
     fit: Vec<(Rid, String, f32)>,
+    /// The core has said the clone sheet is open, so its closing ends this.
+    opened: bool,
 }
 
 #[derive(Default)]
@@ -133,6 +136,7 @@ impl Forms {
                 "Edit scheduled task"
             }
             FormKind::Schedule => "New scheduled task",
+            FormKind::Clone => "Clone repository",
         };
         let header = add(root, panel(R_WIDGET_HBOX, 8.0));
         let title = match &view.composer.issue_picker {
@@ -199,6 +203,19 @@ impl Forms {
                 }
                 field
             }
+            FormKind::Clone => {
+                let field_card = card(root, "search-field", 10.0, 6.0);
+                let field = add(field_card, input("owner/name or address", ""));
+                class(field, "search-input");
+                unsafe { Rwidget_set_name(field, c"clone-source".as_ptr()) };
+                on_text(field, actions, |value| {
+                    Action::core(Event::ProjectClone {
+                        action: "source".into(),
+                        value,
+                    })
+                });
+                field
+            }
             _ => R_INVALID_ID,
         };
         let scroll = add(root, unsafe { Rwidget_create(R_WIDGET_SCROLL_BOX) });
@@ -261,6 +278,7 @@ impl Forms {
             imports: HashMap::new(),
             schedule,
             fit: Vec::new(),
+            opened: false,
         });
         self.update(view, actions);
         unsafe {
@@ -361,6 +379,10 @@ impl Forms {
     }
 
     pub fn update(&mut self, view: &ViewModel, actions: &Actions) {
+        // The clone started, or the server it was for went away.
+        if !view.clone_sheet.open && self.form.as_ref().is_some_and(|form| form.opened) {
+            self.close();
+        }
         let Some(form) = self.form.as_mut().filter(|form| valid(form.root)) else {
             return;
         };
@@ -481,6 +503,56 @@ impl Forms {
                         "Add current folder".into(),
                         RowAction::AddFolder(folders.path.clone()),
                     ));
+                }
+                for folder in &folders.entries {
+                    rows.push((
+                        folder.name.clone(),
+                        RowAction::core(Event::BrowseFolders {
+                            path: folder.full_path.clone(),
+                        }),
+                    ));
+                }
+            }
+            FormKind::Clone => {
+                let sheet = &view.clone_sheet;
+                let folders = &view.folder_browser;
+                form.opened |= sheet.open;
+                if !sheet.error.is_empty() {
+                    rows.push((sheet.error.clone(), RowAction::Text));
+                }
+                if !folders.path.is_empty() {
+                    rows.push((
+                        if sheet.destination.is_empty() {
+                            format!("Clone into · {}", folders.path)
+                        } else {
+                            format!("Clone to · {}", sheet.destination)
+                        },
+                        RowAction::Text,
+                    ));
+                }
+                if sheet.starting {
+                    rows.push(("Starting the clone…".into(), RowAction::Text));
+                } else if !folders.loading && folders.error.is_none() && !folders.path.is_empty() {
+                    rows.push((
+                        "Clone here".into(),
+                        RowAction::core(Event::ProjectClone {
+                            action: "start".into(),
+                            value: folders.path.clone(),
+                        }),
+                    ));
+                }
+                if !folders.parent_path.is_empty() {
+                    rows.push((
+                        "Up one folder".into(),
+                        RowAction::core(Event::BrowseFolders {
+                            path: folders.parent_path.clone(),
+                        }),
+                    ));
+                }
+                if folders.loading {
+                    rows.push(("Loading folders…".into(), RowAction::Text));
+                } else if let Some(error) = &folders.error {
+                    rows.push((error.clone(), RowAction::Text));
                 }
                 for folder in &folders.entries {
                     rows.push((

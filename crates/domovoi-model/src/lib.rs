@@ -90,11 +90,17 @@ impl ProviderDriver {
 
     /// Its live turns take more input (Claude's `priority: now` messages,
     /// Codex `turn/steer`, Pi's `prompt` with `streamingBehavior: steer`,
-    /// Grok's `_x.ai/interject`, Kiro's `_session/steer`).
+    /// Grok's `_x.ai/interject`, Kiro's `_session/steer`, Antigravity's
+    /// second `session/prompt`).
     pub const fn can_steer(self) -> bool {
         matches!(
             self,
-            Self::Codex | Self::ClaudeAgent | Self::Pi | Self::Grok | Self::Kiro
+            Self::Codex
+                | Self::ClaudeAgent
+                | Self::Pi
+                | Self::Grok
+                | Self::Kiro
+                | Self::Antigravity
         )
     }
 
@@ -107,10 +113,11 @@ impl ProviderDriver {
     }
 
     /// It can fork its own conversation (rather than be handed one as text).
+    /// Antigravity from version 1.5.28, at a turn that kept its place.
     pub const fn can_native_fork(self) -> bool {
         matches!(
             self,
-            Self::Codex | Self::ClaudeAgent | Self::Pi | Self::OpenCode
+            Self::Codex | Self::ClaudeAgent | Self::Pi | Self::OpenCode | Self::Antigravity
         )
     }
 

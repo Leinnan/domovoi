@@ -3,7 +3,7 @@ import Foundation
 import Security
 
 /// End-to-end encryption for APNs `mutable-content` alert pushes, matching
-/// `apps/server/src/push_crypto.rs` byte-for-byte.
+/// `crates/domovoi-sys/src/push_crypto.rs` byte-for-byte.
 ///
 /// The private key lives strictly in its own Keychain access group
 /// (`$(AppIdentifierPrefix)com.crayen.domovoi.shared`) so `DomovoiNotificationService`

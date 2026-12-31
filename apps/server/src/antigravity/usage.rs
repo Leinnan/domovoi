@@ -119,9 +119,8 @@ fn timestamp(f: &Fields) -> Option<i64> {
 
 /// An id the agent's model names are normalized to (`Claude 4.6 Sonnet` → `claude-sonnet-4-6`).
 fn model_name(name: &str) -> String {
-    static SUFFIX_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\s*\(([^)]*)\)\s*$").expect("valid regex")
-    });
+    static SUFFIX_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\s*\(([^)]*)\)\s*$").expect("valid regex"));
     static SPACE_RE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"\s+").expect("valid regex"));
     static CLAUDE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {

@@ -406,38 +406,7 @@ fun CompanionEditor(core: Core, environmentId: String, onDismiss: () -> Unit) {
                         }
                     }
 
-                    Heading("Body")
-                    Swatches(look.body, ink = false) { set(look.copy(body = it)) }
-
-                    Heading("Eyes")
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        eyeShapes.forEach { shape ->
-                            val selected = look.eyeShape == shape
-                            Column(
-                                Modifier
-                                    .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, MaterialTheme.shapes.small)
-                                    .clickable(role = Role.RadioButton) { set(look.copy(eyeShape = shape)) }
-                                    .padding(Space.xs),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                CompanionAvatar(look.copy(eyeShape = shape), CompanionMood.Idle, 36.dp, still = true)
-                                Text(shape.replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
-                    Choices("Pupil size", listOf("small", "medium", "large"), look.pupilSize) { set(look.copy(pupilSize = it)) }
-                    Text("Pupil colour", style = MaterialTheme.typography.bodyMedium)
-                    Swatches(look.pupil, ink = true) { set(look.copy(pupil = it)) }
-
-                    Heading("Extras")
-                    Toggle("Antenna", look.antenna) { set(look.copy(antenna = it)) }
-                    Choices("Ears", listOf("none", "round", "pointy"), look.ears) { set(look.copy(ears = it)) }
-                    Toggle("Eyebrows", look.eyebrows) { set(look.copy(eyebrows = it)) }
-
-                    Heading("Personality")
-                    Choices("Energy", listOf("calm", "normal", "lively"), look.energy) { set(look.copy(energy = it)) }
-                    Choices("Blink rate", listOf("rare", "normal", "often"), look.blink) { set(look.copy(blink = it)) }
-                    Toggle("Eyes follow touches", look.follow) { set(look.copy(follow = it)) }
+                    CompanionLookFields(look, ::set)
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     if (server.companion.custom) TextButton(onClick = { pending = null; core.update(Event.ResetCompanion(server.id)) }) { Text("Reset to default") }
@@ -446,6 +415,43 @@ fun CompanionEditor(core: Core, environmentId: String, onDismiss: () -> Unit) {
             }
         }
     }
+}
+
+/** Everything about a companion's look, for a server's or a bot's; into a column. */
+@Composable
+fun CompanionLookFields(look: CompanionLook, set: (CompanionLook) -> Unit) {
+    Heading("Body")
+    Swatches(look.body, ink = false) { set(look.copy(body = it)) }
+
+    Heading("Eyes")
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        eyeShapes.forEach { shape ->
+            val selected = look.eyeShape == shape
+            Column(
+                Modifier
+                    .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, MaterialTheme.shapes.small)
+                    .clickable(role = Role.RadioButton) { set(look.copy(eyeShape = shape)) }
+                    .padding(Space.xs),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                CompanionAvatar(look.copy(eyeShape = shape), CompanionMood.Idle, 36.dp, still = true)
+                Text(shape.replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+    Choices("Pupil size", listOf("small", "medium", "large"), look.pupilSize) { set(look.copy(pupilSize = it)) }
+    Text("Pupil colour", style = MaterialTheme.typography.bodyMedium)
+    Swatches(look.pupil, ink = true) { set(look.copy(pupil = it)) }
+
+    Heading("Extras")
+    Toggle("Antenna", look.antenna) { set(look.copy(antenna = it)) }
+    Choices("Ears", listOf("none", "round", "pointy"), look.ears) { set(look.copy(ears = it)) }
+    Toggle("Eyebrows", look.eyebrows) { set(look.copy(eyebrows = it)) }
+
+    Heading("Personality")
+    Choices("Energy", listOf("calm", "normal", "lively"), look.energy) { set(look.copy(energy = it)) }
+    Choices("Blink rate", listOf("rare", "normal", "often"), look.blink) { set(look.copy(blink = it)) }
+    Toggle("Eyes follow touches", look.follow) { set(look.copy(follow = it)) }
 }
 
 @Composable

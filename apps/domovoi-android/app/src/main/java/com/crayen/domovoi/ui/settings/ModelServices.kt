@@ -43,6 +43,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.crayen.domovoi.app.DetectedServiceView
 import com.crayen.domovoi.app.Event
 import com.crayen.domovoi.app.ModelServicesView
 import com.crayen.domovoi.app.ProviderBalanceView
@@ -70,6 +71,25 @@ internal fun LazyListScope.modelServicesItems(services: ModelServicesView, conne
     if (services.services.isNotEmpty()) {
         items(services.defaults, key = { "service-default/${it.driver}" }) { slot -> DefaultServiceChoice(slot, connected, update) }
     }
+    item("services-detect") {
+        Column(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.xs), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                OutlinedButton(enabled = connected && !services.detecting, onClick = { update(Event.DetectLocalModelServices) }) {
+                    Text(if (services.detecting) "Detecting oMLX…" else "Detect oMLX")
+                }
+            }
+            if (services.detecting) LinearProgressIndicator(Modifier.fillMaxWidth())
+            Text(
+                "Probes port 8000 and non-secret ~/.omlx/settings.json only when tapped.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (services.detectMessage.isNotEmpty()) {
+                Text(services.detectMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+    items(services.detected, key = { "detected/${it.id}" }) { row -> DetectedServiceRow(row, connected, update) }
     item("services-add") { AddService(services, connected, update) }
     item("services-about") {
         Text(
@@ -205,6 +225,30 @@ private fun DefaultServiceChoice(slot: ServiceDefaultView, connected: Boolean, u
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DetectedServiceRow(row: DetectedServiceView, connected: Boolean, update: (Event) -> Unit) {
+    val detail = when {
+        row.note.isNotEmpty() -> row.note
+        row.modelCount == 0u -> "No chat or vision models listed yet."
+        row.loadedModelCount > 0u -> "${row.modelCount} ${if (row.modelCount == 1u) "model" else "models"}, ${row.loadedModelCount} loaded."
+        else -> "${row.modelCount} ${if (row.modelCount == 1u) "model" else "models"} available."
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.xs), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+        val title = if (row.source.isEmpty()) "${row.label} (${row.baseUrl})" else "${row.label} (${row.baseUrl}) — from ${row.source}"
+        Text(title, style = MaterialTheme.typography.titleSmall)
+        Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        when {
+            row.configuredServiceId.isEmpty() -> TextButton(enabled = connected, onClick = { update(Event.StartDetectedServiceDraft(row.id)) }) {
+                Text("Add ${row.label}")
+            }
+            row.newModelsCount > 0u -> TextButton(enabled = connected, onClick = { update(Event.StartDetectedServiceDraft(row.id)) }) {
+                Text(if (row.newModelsCount == 1u) "Sync 1 new model" else "Sync ${row.newModelsCount} new models")
+            }
+            else -> Text("Already added.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

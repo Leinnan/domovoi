@@ -27,11 +27,14 @@
 )]
 
 pub mod account;
+pub mod background;
 pub mod forms;
 pub mod install;
 pub mod mcp_sign_in;
+pub mod models;
 pub mod sign_in;
 pub mod terminal;
+pub mod writers;
 
 use domovoi_model::typed::SubscriptionUse;
 use serde_json::{Value, json};
@@ -108,6 +111,7 @@ static SUBSCRIPTION_USE: std::sync::RwLock<Option<SubscriptionUse>> = std::sync:
 
 /// Remembers `claudeSubscriptionUse` of settings as loaded or saved.
 pub fn remember_settings(settings: &domovoi_model::typed::ServerSettings) {
+    background::remember_settings(settings);
     let changed = {
         let mut kept = SUBSCRIPTION_USE.write().unwrap_or_else(|e| e.into_inner());
         let changed = *kept != settings.claude_subscription_use;
@@ -169,13 +173,17 @@ pub fn instances() -> Vec<String> {
         .collect()
 }
 
-/// `claudeSubscriptionUse`: `never` unless settings say otherwise.
-pub fn subscription_use() -> SubscriptionUse {
+/// `claudeSubscriptionUse` as chosen; none while nobody has.
+pub fn chosen_subscription_use() -> Option<SubscriptionUse> {
     SUBSCRIPTION_USE
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-        .unwrap_or(SubscriptionUse::Never)
+}
+
+/// `claudeSubscriptionUse`: nothing is paid by a subscription until it is chosen.
+pub fn subscription_use() -> SubscriptionUse {
+    chosen_subscription_use().unwrap_or(SubscriptionUse::Never)
 }
 
 /// Whether work of this kind (`attended`: a person sent it) runs guarded:
@@ -385,7 +393,7 @@ pub fn initialize_params() -> Value {
     let mut params = crate::adapters::acp::initialize_params();
     params["clientCapabilities"]["auth"] = json!({ "terminal": true });
     params["clientCapabilities"]["elicitation"] = json!({ "form": {}, "url": {} });
-    params["clientCapabilities"]["session"] = json!({ "cursors": {} });
+    params["clientCapabilities"]["session"] = json!({ "cursors": {}, "notices": {} });
     params["clientCapabilities"]["subagents"] = json!({});
     params["clientCapabilities"]["_meta"] =
         json!({ "terminal-auth": true, "terminal_output_delta": true });
@@ -432,7 +440,7 @@ pub fn classify(error: &crate::jsonrpc::RpcError) -> (Option<Refusal>, String) {
         return if data["reason"] == "claude_subscription_not_supported" {
             (
                 Some(Refusal::Subscription),
-                account::subscription_refusal(&subscription_use()).to_owned(),
+                account::subscription_refusal(chosen_subscription_use().as_ref()).to_owned(),
             )
         } else {
             (Some(Refusal::SignedOut), account::signed_out_message(None))
@@ -702,7 +710,7 @@ mod tests {
         );
         assert_eq!(
             params["clientCapabilities"]["session"],
-            json!({ "cursors": {} })
+            json!({ "cursors": {}, "notices": {} })
         );
         assert!(is_cursor("before:5b0d") && !is_cursor("5b0d") && !is_cursor("pending:5b0d"));
         assert_eq!(

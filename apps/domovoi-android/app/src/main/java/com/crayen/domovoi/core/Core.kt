@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import com.crayen.domovoi.BuildConfig
@@ -49,6 +50,7 @@ private class RustCore : CoreBridge {
     override fun update(event: ByteArray) = ffi.update(event)
     override fun resolve(id: UInt, output: ByteArray) = ffi.resolve(id, output)
     override fun view() = ffi.view()
+    override fun resolveSocketMessage(id: UInt, utf8: ByteArray) = ffi.resolveSocketMessage(id, utf8)
     override fun takeReset() = ffi.takeReset()
 }
 
@@ -81,10 +83,24 @@ class Core(
     private val scope = loop.scope
     private val storeEffects = StoreEffects(store)
     private val http = Http()
-    private val socket = Socket(scope, ::emitSocket)
+    private val socket = Socket(
+        scope,
+        ::emitSocket,
+        emitBytes = { bytes, id -> loop.resolveSocketMessage(id, bytes) },
+    )
     private val tunnel = Tunnel()
     private val notifier = Notifier(context)
-    private val network = NetworkWatcher(context, online = { update(Event.NetworkStatus(it)) }, changed = { update(Event.NetworkChanged) })
+    private val network = NetworkWatcher(
+        context,
+        online = { online ->
+            lastOnline = online
+            update(Event.NetworkStatus(online))
+        },
+        changed = {
+            update(Event.NetworkChanged)
+            onCore { probeActiveSocket() }
+        },
+    )
 
     /** A notice was dropped for want of the notification permission (`Notifier.wanted`). */
     val notificationsWanted: StateFlow<Boolean> get() = notifier.wanted
@@ -110,18 +126,22 @@ class Core(
     private var tunnelPoll: Job? = null
     private var tunnelRequest: UInt? = null
     private var graceJob: Job? = null
+    private var tickJob: Job? = null
     private var backgroundAt: Long? = null
     private var suspended = false
+    private var foregroundGen: Long = 0
+    private var lastOnline: Boolean? = null
+    private var lastPushEndpoint: Event.PushEndpoint? = null
+    private val activeHttpJobs = java.util.concurrent.ConcurrentHashMap<UInt, Job>()
+    @Volatile private var directRpcGen: Long = 0
+    private var directRpcStarted = false
+    private var usingDirectRpc = false
+    private var directRpcRequestId: UInt? = null
+    @Volatile private var directRpcLastSeenMs: Long = 0
+    private var directRpcProbeJob: Job? = null
 
     init {
-        // Every few seconds: unanswered sends time out on it. The core only
-        // renders when something changed (or every 20 s, for relative times).
-        scope.launch {
-            while (isActive) {
-                tick()
-                delay(5_000)
-            }
-        }
+        startTicker()
         network.start()
         // Usage's "Today" and hours follow the device's zone, and move with it.
         val zoneChanges = IntentFilter().apply {
@@ -132,6 +152,21 @@ class Core(
             override fun onReceive(context: Context, intent: Intent) = onCore { now(timeZone()) }
         }
         androidx.core.content.ContextCompat.registerReceiver(context, zoneReceiver, zoneChanges, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
+    private fun startTicker() {
+        tickJob?.cancel()
+        tickJob = scope.launch {
+            while (isActive) {
+                tick()
+                delay(5_000)
+            }
+        }
+    }
+
+    private fun stopTicker() {
+        tickJob?.cancel()
+        tickJob = null
     }
 
     /** The device's zone and its offset now (which daylight saving moves). */
@@ -152,7 +187,10 @@ class Core(
 
     /** Hands the event to the core, from any thread. It is taken in order;
      *  what it changes shows in [view] a moment later. */
-    fun update(event: Event) = loop.send(event)
+    fun update(event: Event) {
+        if (event is Event.PushEndpoint) lastPushEndpoint = event
+        loop.send(event)
+    }
 
     /** Runs `block` on the core's thread, after what was handed over before. */
     private fun onCore(block: () -> Unit) {
@@ -173,12 +211,29 @@ class Core(
             is Effect.Render -> Unit
             is Effect.Http -> perform(request.id, effect.value)
             is Effect.Socket -> when (val op = effect.value) {
-                is SocketOperation.Open -> socket.open(op.url, request.id)
+                is SocketOperation.Open -> openSocket(op.url, request.id)
                 is SocketOperation.Send -> {
                     if (TRACE) Log.d(TAG, ">> ${op.text.take(300)}")
-                    socket.send(op.text)
+                    if (usingDirectRpc) {
+                        val gen = directRpcGen
+                        val reqId = directRpcRequestId
+                        tunnel.sendRpc(op.text) { reason ->
+                            onCore {
+                                if (directRpcGen == gen && usingDirectRpc && reqId != null) {
+                                    closeDirectRpc()
+                                    emitSocket(SocketEvent.Closed("Send failed: $reason"), reqId)
+                                }
+                            }
+                        }
+                    } else {
+                        socket.send(op.text)
+                    }
                 }
-                SocketOperation.Close -> socket.close()
+                SocketOperation.Close -> {
+                    cancelActiveHttp()
+                    closeDirectRpc()
+                    socket.close(immediate = suspended)
+                }
             }
             is Effect.Notify -> {
                 notifier.post(effect.value, foreground, view.thread.value)
@@ -198,13 +253,26 @@ class Core(
         }
     }
 
-    /** The core was replaced after a panic (on the core's thread): the
-     *  thread page built from the old one's deltas goes, and the new core
-     *  starts as at launch, reconnecting to the saved server. */
+    /** The core was replaced after a panic (on the core's thread): tear down
+     *  stale sockets/tunnels/timers and re-seed runtime state on the new core. */
     private fun coreReplaced() {
+        cancelActiveHttp()
+        closeDirectRpc()
+        socket.close(immediate = true)
+        tunnelPoll?.cancel()
+        tunnelPoll = null
+        tunnelRequest = null
+        scope.launch { tunnel.stop() }
+        graceJob?.cancel()
+        graceJob = null
+        suspended = false
+        backgroundAt = null
+        startTicker()
         view.reset()
         launched = false
         launch()
+        lastOnline?.let { update(Event.NetworkStatus(it)) }
+        lastPushEndpoint?.let { update(it) }
         update(Event.AppFocus(foreground))
     }
 
@@ -218,15 +286,116 @@ class Core(
     // ---- HTTP and socket ----
 
     private fun perform(id: UInt, request: HttpRequest) {
-        scope.launch {
-            val result = http.perform(request)
-            resolve(id, result.bincodeSerialize())
+        val job = scope.launch {
+            val serialized = withContext(Dispatchers.IO) {
+                http.perform(request).bincodeSerialize()
+            }
+            activeHttpJobs.remove(id)
+            resolve(id, serialized)
+        }
+        activeHttpJobs[id] = job
+    }
+
+    private fun cancelActiveHttp() {
+        activeHttpJobs.values.forEach { it.cancel() }
+        activeHttpJobs.clear()
+    }
+
+    private fun closeDirectRpc() {
+        directRpcGen += 1
+        directRpcProbeJob?.cancel()
+        directRpcProbeJob = null
+        directRpcRequestId = null
+        usingDirectRpc = false
+        if (directRpcStarted) {
+            directRpcStarted = false
+            tunnel.closeRpcAsync()
         }
     }
 
+    private fun openSocket(url: String, requestId: UInt) {
+        closeDirectRpc()
+        socket.close(immediate = true)
+        val uri = runCatching { android.net.Uri.parse(url) }.getOrNull()
+        val ticket = uri?.getQueryParameter("wsTicket").orEmpty()
+        val proto = uri?.getQueryParameter("protocol")?.toUIntOrNull()
+        if (tunnelRequest != null && uri?.host == "127.0.0.1" && ticket.isNotEmpty() && proto != null) {
+            val gen = ++directRpcGen
+            directRpcStarted = true
+            scope.launch {
+                val res = tunnel.openRpc(ticket, proto)
+                if (directRpcGen != gen) return@launch
+                res.fold(
+                    onSuccess = {
+                        usingDirectRpc = true
+                        directRpcRequestId = requestId
+                        directRpcLastSeenMs = SystemClock.elapsedRealtime()
+                        emitSocket(SocketEvent.Opened, requestId)
+                        tunnel.readRpcLoop(
+                            isActive = { directRpcGen == gen },
+                            onFrame = { bytes, ack ->
+                                directRpcLastSeenMs = SystemClock.elapsedRealtime()
+                                if (TRACE) Log.d(TAG, "<< ${String(bytes, 0, minOf(bytes.size, 1000), Charsets.UTF_8)}")
+                                onCore {
+                                    if (directRpcGen == gen) {
+                                        loop.resolveSocketMessage(requestId, bytes)
+                                    }
+                                    ack()
+                                }
+                            },
+                            onClosed = { reason ->
+                                onCore {
+                                    if (directRpcGen == gen) {
+                                        closeDirectRpc()
+                                        emitSocket(SocketEvent.Closed(reason), requestId)
+                                    }
+                                }
+                            },
+                        )
+                    },
+                    onFailure = {
+                        // Older server without `domovoi/rpc/1`: fall back to WebSocket.
+                        directRpcStarted = false
+                        socket.open(url, requestId)
+                    },
+                )
+            }
+            return
+        }
+        socket.open(url, requestId)
+    }
+
+    private fun probeActiveSocket() {
+        if (usingDirectRpc) {
+            val gen = directRpcGen
+            val reqId = directRpcRequestId ?: return
+            val started = SystemClock.elapsedRealtime()
+            tunnel.sendRpc("""{"_tag":"Ping"}""") { reason ->
+                onCore {
+                    if (directRpcGen == gen && usingDirectRpc) {
+                        closeDirectRpc()
+                        emitSocket(SocketEvent.Closed("The connection dropped: $reason"), reqId)
+                    }
+                }
+            }
+            directRpcProbeJob?.cancel()
+            directRpcProbeJob = scope.launch {
+                delay(4_000)
+                if (directRpcGen == gen && usingDirectRpc && directRpcLastSeenMs < started) {
+                    closeDirectRpc()
+                    emitSocket(SocketEvent.Closed("The connection stopped answering."), reqId)
+                }
+            }
+            return
+        }
+        socket.probe()
+    }
+
     private fun emitSocket(event: SocketEvent, requestId: UInt) {
-        if (TRACE && event is SocketEvent.Message) Log.d(TAG, "<< ${event.text.take(1000)}")
-        resolve(requestId, event.bincodeSerialize())
+        if (event is SocketEvent.Message) {
+            if (TRACE) Log.d(TAG, "<< ${event.text.take(1000)}")
+            loop.resolveSocketMessage(requestId, event.text.encodeToByteArray())
+        } else resolve(requestId, event.bincodeSerialize())
     }
 
     // ---- reconnect ----
@@ -268,7 +437,7 @@ class Core(
      *  open for a grace period and is closed only when that runs out. */
     fun enterBackground() = onCore {
         if (backgroundAt != null) return@onCore
-        backgroundAt = System.currentTimeMillis()
+        backgroundAt = SystemClock.elapsedRealtime()
         if (!keepAlive) startGrace()
     }
 
@@ -283,7 +452,7 @@ class Core(
      */
     fun startedWithoutScreen() = onCore {
         if (backgroundAt != null || foreground) return@onCore
-        backgroundAt = System.currentTimeMillis()
+        backgroundAt = SystemClock.elapsedRealtime()
         noScreen = true
         if (!keepAlive && answering == 0) suspendNow()
     }
@@ -311,40 +480,58 @@ class Core(
             graceJob?.cancel()
             graceJob = null
         } else if (backgroundAt != null && !suspended) {
-            backgroundAt = System.currentTimeMillis()
+            backgroundAt = SystemClock.elapsedRealtime()
             startGrace()
         }
     }
 
     fun enterForeground() = onCore {
+        val gen = ++foregroundGen
         // The offset may have moved (daylight saving) while away.
         now(timeZone())
         // So may the network, unseen by a process that was frozen.
         network.recheck()
+        startTicker()
         val since = backgroundAt ?: return@onCore
         backgroundAt = null
         noScreen = false
         graceJob?.cancel()
         graceJob = null
         // A frozen process misses its timer: the grace ran out all the same.
-        if (!suspended && !keepAlive && System.currentTimeMillis() - since >= GRACE_MS) suspendNow()
+        if (!suspended && !keepAlive && SystemClock.elapsedRealtime() - since >= GRACE_MS) suspendNow()
         if (!suspended) {
-            // Back within the grace period: the connection never stopped.
+            // Back within the grace period: keep the connection, but probe immediately.
             now(Event.NetworkChanged)
+            probeActiveSocket()
             return@onCore
         }
         suspended = false
         scope.launch {
             // Check the tunnel's port before the core reuses it.
             val request = tunnelRequest
-            if (request != null) tunnel.status()?.let { if (tunnelRequest == request) emitTunnel(it, request) }
-            now(Event.Resume)
+            if (request != null) {
+                tunnel.status()?.let {
+                    if (foregroundGen == gen && backgroundAt == null && tunnelRequest == request) {
+                        emitTunnel(it, request)
+                        if (it.listening) pollTunnel(request)
+                    }
+                }
+            }
+            // Do not resume if the user already backgrounded again while awaiting tunnel status.
+            if (foregroundGen == gen && backgroundAt == null) {
+                now(Event.Resume)
+            }
         }
     }
 
     private fun suspendNow() {
         if (suspended) return
         suspended = true
+        tunnelPoll?.cancel()
+        tunnelPoll = null
+        stopTicker()
+        cancelActiveHttp()
+        closeDirectRpc()
         // Taken at once: the drafts are saved and the socket closed before
         // this returns, should the process be frozen next.
         now(Event.Suspend)
@@ -352,7 +539,8 @@ class Core(
 
     /** Allow or Decline from a notification; `done` runs once the server has
      *  confirmed the answer (the receiver keeps the process up until then),
-     *  with what went wrong if it did not. */
+     *  escalating to WorkManager if the 9 s BroadcastReceiver budget expires
+     *  during a cold remote dial. */
     fun respondFromNotification(environment: String, thread: String, request: String, decision: String, done: (String?) -> Unit) =
         answerInBackground(environment, thread, request, null, decision, null, done)
 
@@ -365,35 +553,65 @@ class Core(
     fun answerFromNotification(environment: String, thread: String, request: String, question: String, text: String, done: (String?) -> Unit) =
         answerInBackground(environment, thread, request, question, "answer", text, done)
 
+    /** Runs a notification action for `NotificationActionWorker` with an extended timeout. */
+    internal fun answerForWorker(
+        environment: String,
+        thread: String,
+        request: String?,
+        question: String?,
+        kind: String,
+        text: String?,
+        budgetMs: Long,
+        done: (AnswerOutcome?) -> Unit,
+    ) = answerWithBudget(environment, thread, request, question, kind, text, budgetMs, done)
+
     /**
      * Sends an answer given outside the app and calls `done` when the server
-     * has it ([answerOutcome]). A process started for this alone may have to
-     * connect first, so that can take a while; one already connected is done
-     * in a moment. [ANSWER_BUDGET_MS] at most, which is what a broadcast
-     * receiver is given: an answer still under way then counts as not sent.
+     * has it ([answerOutcome]). If the 9 s broadcast window expires before the
+     * server replies (cold remote iroh dial), escalates to an expedited
+     * [NotificationActionWorker] instead of reporting a premature failure.
      */
     private fun answerInBackground(environment: String, thread: String, request: String?, question: String?, kind: String, text: String?, done: (String?) -> Unit) {
+        answerWithBudget(environment, thread, request, question, kind, text, ANSWER_BUDGET_MS) { outcome ->
+            if (shouldEscalateToWorkManager(outcome)) {
+                NotificationActionWorker.enqueue(context, environment, thread, request, question, kind, text)
+                done(null)
+            } else {
+                done(outcome?.failure)
+            }
+        }
+    }
+
+    private fun answerWithBudget(
+        environment: String,
+        thread: String,
+        request: String?,
+        question: String?,
+        kind: String,
+        text: String?,
+        budgetMs: Long,
+        done: (AnswerOutcome?) -> Unit,
+    ) {
+        val startedAt = SystemClock.elapsedRealtime()
         val action = java.util.UUID.randomUUID().toString()
         update(Event.BackgroundAction(action, environment, thread, request, question, kind, text))
-        // After the event, on the core's thread: the view read here already has what it did.
         scope.launch {
             answering += 1
-            // The core reconnects for the answer by itself: closed until now, closed again after.
+            val isActive = view.connection.value.environments.firstOrNull { it.active }?.serverId == environment || environment.isEmpty()
             val wasSuspended = suspended
-            suspended = false
-            val outcome = withTimeoutOrNull(ANSWER_BUDGET_MS) {
-                val outcome = combine(view.connection, view.sidebar) { c, s ->
+            if (isActive && wasSuspended) suspended = false
+            val remaining = (budgetMs - (SystemClock.elapsedRealtime() - startedAt)).coerceAtLeast(1_000L)
+            val outcome = withTimeoutOrNull(remaining) {
+                combine(view.connection, view.sidebar) { c, s ->
                     answerOutcome(action, c.actionResult, c.state, s.surfaceThreads.firstOrNull { it.id == thread }?.status)
                 }.first { it != null }
-                // What the answer changed is saved before the process may be frozen.
+            }
+            if (outcome != null) {
                 delay(ANSWER_SETTLE_MS)
-                outcome
             }
             answering -= 1
-            // A process up for this alone is done (`startedWithoutScreen`).
-            if ((noScreen || wasSuspended) && backgroundAt != null && !keepAlive && answering == 0) suspendNow()
-            val failure = if (outcome == null) "No answer from the server yet. Open Domovoi to check." else outcome.failure
-            withContext(Dispatchers.Main) { done(failure) }
+            if (noScreen && backgroundAt != null && !keepAlive && answering == 0) suspendNow()
+            withContext(Dispatchers.Main) { done(outcome) }
         }
     }
 
@@ -411,12 +629,16 @@ class Core(
                 tunnelPoll?.cancel()
                 tunnelPoll = null
                 tunnelRequest = requestId
-                val key = (store as? SecureStore)?.deviceKey() ?: deviceKeyFallback()
-                if (key == null) {
-                    emitTunnel(TunnelOutput.Failed("This device's key could not be read. Unlock the device and try again."), requestId)
-                    return
-                }
                 scope.launch {
+                    val key = withContext(Dispatchers.IO) {
+                        // Never overwrite an unreadable SecureStore deviceKey with a fresh identity.
+                        if (store is SecureStore) store.deviceKey() else deviceKeyFallback()
+                    }
+                    if (tunnelRequest != requestId) return@launch
+                    if (key == null) {
+                        emitTunnel(TunnelOutput.Failed("This device's key could not be read. Unlock the device and try again."), requestId)
+                        return@launch
+                    }
                     val result = tunnel.start(key, op.ticket)
                     // Stopped or replaced while starting: nothing to report.
                     if (tunnelRequest != requestId) return@launch
@@ -448,10 +670,16 @@ class Core(
     private fun pollTunnel(requestId: UInt) {
         tunnelPoll?.cancel()
         tunnelPoll = scope.launch {
-            while (isActive && tunnelRequest == requestId) {
+            while (isActive && tunnelRequest == requestId && !suspended) {
                 val status = tunnel.status()
-                if (!isActive || tunnelRequest != requestId) return@launch
-                status?.let { emitTunnel(it, requestId) }
+                if (!isActive || tunnelRequest != requestId || suspended) return@launch
+                if (status != null) {
+                    emitTunnel(status, requestId)
+                    if (!status.listening) {
+                        tunnelRequest = null
+                        return@launch
+                    }
+                }
                 delay(3_000)
             }
         }
@@ -484,11 +712,9 @@ internal fun answerOutcome(action: String, result: BackgroundActionResultView?, 
 
 /**
  * An answer sent from a notification has arrived: the server is connected and
- * the thread's row (`status`; null when the list doesn't have it) no longer
- * waits on the user. A thread the list doesn't show can't be watched, so
- * being connected has to do.
+ * the thread's row is present and no longer waits on the user.
  */
-internal fun answerArrived(connection: String, status: String?): Boolean = connection == "connected" && status != "approval"
+internal fun answerArrived(connection: String, status: String?): Boolean = connection == "connected" && status != null && status != "approval"
 
 /**
  * The answer to the core's search for a server on the same computer. A phone

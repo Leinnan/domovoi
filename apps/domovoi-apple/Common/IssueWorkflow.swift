@@ -7,8 +7,13 @@ struct IssueBrowser: View {
     var openPullRequest: ((String) -> Void)?
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var showingDetail = false
+    @State private var restored = false
     @State private var query = ""
     @State private var integrations = false
+    @State private var composing = false
+    @State private var draft = NewIssueDraft()
+    /// What is typed under each issue, until its comment lands.
+    @State private var comments: [String: String] = [:]
 
     private var page: IssuesView { core.view.issues }
     private var compact: Bool { sizeClass == .compact }
@@ -39,6 +44,12 @@ struct IssueBrowser: View {
         }
         .navigationTitle("Issues")
         .toolbar {
+            if page.issueCompose.available {
+                Button("New Issue", systemImage: "plus") {
+                    core.update(.newIssue(scope: draft.scope))
+                    composing = true
+                }
+            }
             Button("Integrations", systemImage: "link") { integrations = true }
             if let project = page.issueProject {
                 Button("Refresh", systemImage: "arrow.clockwise") { core.update(.loadIssues(projectId: project)) }
@@ -54,9 +65,24 @@ struct IssueBrowser: View {
             .frame(minWidth: 460, minHeight: 320)
             #endif
         }
+        .sheet(isPresented: $composing) {
+            NewIssueForm(core: core, draft: $draft) { composing = false }
+        }
+        .onChange(of: page.issueCompose.filed) { _, _ in
+            composing = false
+            draft = NewIssueDraft()
+        }
+        .onChange(of: page.issueWrite.commented) { _, _ in comments[page.issueWrite.commentedIssue] = nil }
+        .onChange(of: page.issueProject) { _, _ in draft = NewIssueDraft() }
         .onAppear {
             query = page.issueQuery
-            showingDetail = page.issueSelected != nil
+            // Once: going back from the detail appears again with the issue
+            // still selected, and `true` with nothing pushed would leave
+            // later taps doing nothing.
+            if !restored {
+                restored = true
+                showingDetail = page.issueSelected != nil
+            }
             let sharedProject = core.view.pullRequests.projectId.flatMap { $0.isEmpty ? nil : $0 }
             if let project = sharedProject ?? page.issueProject ?? core.view.sidebar.selectedProjectId, page.issueProject != project {
                 core.update(.loadIssues(projectId: project))
@@ -130,6 +156,18 @@ struct IssueBrowser: View {
                         HStack { actions(selected) }
                         VStack(alignment: .leading) { actions(selected) }
                     }
+                    if !page.issueWrite.states.isEmpty {
+                        Menu("Change State") {
+                            ForEach(page.issueWrite.states, id: \.name) { state in
+                                Button(state.label) {
+                                    core.update(.setIssueState(issueId: selected.issueId, state: state.name))
+                                }
+                            }
+                        }
+                        .fixedSize()
+                        .disabled(page.issueWrite.sending)
+                    }
+                    if !page.issueWrite.error.isEmpty { Text(page.issueWrite.error).foregroundStyle(.red) }
                     if page.issueDetailLoading { ProgressView("Loading issue…") }
                     if let error = page.issueDetailError {
                         Text(error).foregroundStyle(.secondary)
@@ -155,6 +193,7 @@ struct IssueBrowser: View {
                         }
                         if let error = issue.commentsError { Text(error).foregroundStyle(.secondary) }
                         WorkConversation(comments: issue.comments)
+                        if page.issueWrite.canComment { commentBox(selected.issueId) }
                     }
                 }
                 .padding(Space.l)
@@ -163,6 +202,20 @@ struct IssueBrowser: View {
         } else {
             ContentUnavailableView("Select an Issue", systemImage: "number")
         }
+    }
+
+    private func commentBox(_ id: String) -> some View {
+        let text = Binding(get: { comments[id] ?? "" }, set: { comments[id] = $0 })
+        return VStack(alignment: .leading, spacing: Space.s) {
+            TextField("Leave a comment", text: text, axis: .vertical)
+                .lineLimit(3...12)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel("Comment")
+            Button("Comment") { core.update(.commentOnIssue(issueId: id, body: text.wrappedValue)) }
+                .disabled(page.issueWrite.sending || text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        // Also here: on iPhone the pushed issue covers the page's own observer.
+        .onChange(of: page.issueWrite.commented) { _, _ in comments[page.issueWrite.commentedIssue] = nil }
     }
 
     private func select(_ id: String) {
@@ -182,6 +235,75 @@ struct IssueBrowser: View {
             Button("Start Thread") { core.update(.startIssueThread(issueId: issue.issueId)) }.buttonStyle(.borderedProminent)
         }
         if let url = URL(string: issue.issueUrl) { Link(providerLinkTitle(url), destination: url) }
+    }
+}
+
+struct NewIssueDraft: Equatable {
+    var title = ""
+    var body = ""
+    var template = ""
+    var scope = ""
+}
+
+private struct NewIssueForm: View {
+    @ObservedObject var core: Core
+    @Binding var draft: NewIssueDraft
+    let close: () -> Void
+
+    private var form: IssueComposeView { core.view.issues.issueCompose }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if form.scopes.count > 1 {
+                    Picker("Repository", selection: Binding(
+                        get: { form.scope },
+                        set: { scope in
+                            draft.scope = scope
+                            draft.template = ""
+                            core.update(.newIssue(scope: scope))
+                        }
+                    )) {
+                        ForEach(form.scopes, id: \.self) { Text($0).tag($0) }
+                    }
+                }
+                if form.loadingTemplates { ProgressView("Loading templates…") }
+                if !form.templates.isEmpty {
+                    Picker("Template", selection: Binding(get: { draft.template }, set: { start(from: $0) })) {
+                        Text("None").tag("")
+                        ForEach(form.templates, id: \.key) { Text($0.name).tag($0.key) }
+                    }
+                    if let about = form.templates.first(where: { $0.key == draft.template })?.about, !about.isEmpty {
+                        Text(about).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                TextField("Title", text: $draft.title)
+                TextField("Description", text: $draft.body, axis: .vertical)
+                    .lineLimit(6...16)
+                if !form.error.isEmpty { Text(form.error).foregroundStyle(.red) }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("New Issue")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: close) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(form.sending ? "Creating…" : "Create") {
+                        core.update(.createIssue(title: draft.title, body: draft.body, scope: form.scope, template: draft.template))
+                    }
+                    .disabled(form.sending || draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 380)
+        #endif
+    }
+
+    private func start(from key: String) {
+        draft.template = key
+        guard let template = form.templates.first(where: { $0.key == key }) else { return }
+        draft.title = template.title
+        draft.body = template.body
     }
 }
 
@@ -268,6 +390,8 @@ struct ProjectIntegrationPanel: View {
 struct IssueComposerControls: View {
     @ObservedObject var core: Core
     var beforeOpening: () -> Void = {}
+    var showAttachButton = true
+    var showSheet = true
 
     var body: some View {
         let composer = core.view.composer
@@ -284,21 +408,18 @@ struct IssueComposerControls: View {
                 .padding(.vertical, Space.s)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-            } else if composer.issueAvailable {
+            } else if showAttachButton, composer.issueAvailable {
                 Button {
                     open(fromDraft: composer.issueReferenceInDraft)
                 } label: {
                     Label(composer.issueReferenceInDraft ? "Attach issue from draft" : "Attach issue", systemImage: "number")
                 }
                 .buttonStyle(.bordered)
+                .disabled(composer.issueDisabledReason != nil)
+                .help(composer.issueDisabledReason ?? "Attach an issue to this thread")
             }
         }
-        .sheet(isPresented: Binding(
-            get: { core.view.composer.issuePicker != nil },
-            set: { if !$0 { core.update(.closeIssuePicker) } }
-        )) {
-            IssuePickerSheet(core: core, query: core.view.composer.issuePicker?.issuePickerQuery ?? "")
-        }
+        .modifier(OptionalIssuePickerSheet(core: core, enabled: showSheet))
     }
 
     @ViewBuilder
@@ -330,6 +451,33 @@ struct IssueComposerControls: View {
     private func open(fromDraft: Bool) {
         beforeOpening()
         core.update(.openIssuePicker(projectId: nil, fromDraft: fromDraft))
+    }
+}
+
+struct IssuePickerSheetHost: ViewModifier {
+    @ObservedObject var core: Core
+
+    func body(content: Content) -> some View {
+        content.sheet(isPresented: Binding(
+            get: { core.view.composer.issuePicker != nil },
+            set: { if !$0 { core.update(.closeIssuePicker) } }
+        )) {
+            IssuePickerSheet(core: core, query: core.view.composer.issuePicker?.issuePickerQuery ?? "")
+        }
+    }
+}
+
+private struct OptionalIssuePickerSheet: ViewModifier {
+    @ObservedObject var core: Core
+    let enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.modifier(IssuePickerSheetHost(core: core))
+        } else {
+            content
+        }
     }
 }
 

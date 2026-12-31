@@ -78,6 +78,10 @@ android {
     }
 }
 
+composeCompiler {
+    stabilityConfigurationFiles.add(rootProject.layout.projectDirectory.file("compose-stability.conf"))
+}
+
 // The screens as last recorded (`just android-screenshots`), which
 // `just android-test` compares what is drawn now against.
 roborazzi {
@@ -127,6 +131,7 @@ dependencies {
     implementation(libs.unifiedpush.connector)
     implementation(libs.glance.appwidget)
     implementation(libs.glance.material3)
+    implementation(libs.androidx.work.runtime.ktx)
 
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)

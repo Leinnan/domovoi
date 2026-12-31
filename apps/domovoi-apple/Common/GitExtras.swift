@@ -8,6 +8,14 @@ struct GitChangedFileRow: View {
     let diff: GitFileDiffView?
     let setExpanded: (Bool) -> Void
     let retry: () -> Void
+    var root: String = ""
+    var isLocal: Bool = false
+    var wraps: Bool = false
+    var onOpenInFiles: (() -> Void)? = nil
+    var onOpenWide: (() -> Void)? = nil
+    var onAskLine: ((DiffLineView) -> Void)? = nil
+    var onAskSelection: ((String, DiffLineView?) -> Void)? = nil
+    var onFetchLfs: (() -> Void)? = nil
 
     private var expanded: Bool { diff?.expanded ?? false }
 
@@ -31,6 +39,26 @@ struct GitChangedFileRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                if let onOpenWide {
+                    Button("Open in Wide View", systemImage: "arrow.up.left.and.arrow.down.right", action: onOpenWide)
+                }
+                if let onOpenInFiles {
+                    Button("Open in Files", systemImage: "doc.text", action: onOpenInFiles)
+                }
+                Button("Copy Path", systemImage: "doc.on.doc") { Platform.copy(file.path) }
+                if !root.isEmpty {
+                    let full = (root as NSString).appendingPathComponent(file.path)
+                    Button("Copy Full Path", systemImage: "doc.on.doc.fill") { Platform.copy(full) }
+                    #if os(macOS)
+                    if isLocal && FileManager.default.fileExists(atPath: full) {
+                        Divider()
+                        Button("Reveal in Finder", systemImage: "finder") { LocalFileActions.revealInFinder(full) }
+                        Button("Open in Default App", systemImage: "arrow.up.forward.app") { LocalFileActions.openInDefaultApp(full) }
+                    }
+                    #endif
+                }
+            }
             .accessibilityLabel("\(file.path), +\(file.insertions), −\(file.deletions)")
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
             .accessibilityHint("Shows or hides this file's changes")
@@ -65,13 +93,29 @@ struct GitChangedFileRow: View {
                 }
                 .padding(.vertical, Space.xs)
             } else if let shown = diff.file {
-                if !shown.hunks.isEmpty {
-                    ScrollView(.horizontal) {
-                        DiffFileBody(file: shown).fixedSize(horizontal: true, vertical: false)
-                    }
-                    .defaultScrollAnchor(.leading)
+                if !shown.hunks.isEmpty || shown.images != nil {
+                    #if os(macOS)
+                    DiffFileBody(
+                        file: shown,
+                        onLine: onAskLine,
+                        wraps: wraps,
+                        onFetchLfs: onFetchLfs,
+                        onOpenInFiles: onOpenInFiles,
+                        onAskSelection: onAskSelection
+                    )
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, Space.xs)
+                    #else
+                    DiffFileBody(
+                        file: shown,
+                        onLine: onAskLine,
+                        wraps: wraps,
+                        onFetchLfs: onFetchLfs,
+                        onOpenInFiles: onOpenInFiles
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, Space.xs)
+                    #endif
                 } else if !diff.truncated {
                     Text(noLines(shown))
                         .font(TypeRole.meta)
@@ -112,10 +156,111 @@ struct GitChangedFileRow: View {
     }
 }
 
+/// Shared detail body for macOS sticky-header diff cards (`GitPane` and `DiffPane`).
+struct GitDiffDetailBody: View {
+    let diff: GitFileDiffView?
+    let retry: () -> Void
+    #if os(macOS)
+    var wraps: Bool = false
+    var onAskLine: ((DiffLineView) -> Void)? = nil
+    var onAskSelection: ((String, DiffLineView?) -> Void)? = nil
+    var onFetchLfs: (() -> Void)? = nil
+    var onOpenInFiles: (() -> Void)? = nil
+    #endif
+
+    var body: some View {
+        if let diff {
+            VStack(alignment: .leading, spacing: 0) {
+                if diff.loading {
+                    HStack(spacing: Space.s) {
+                        ProgressView().controlSize(.small)
+                        Text(diff.file == nil ? "Loading change…" : "Refreshing…")
+                            .font(TypeRole.meta)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.xs)
+                }
+                if let error = diff.error {
+                    HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+                        Text(error)
+                            .font(TypeRole.meta)
+                            .foregroundStyle(Tint.danger)
+                        Spacer(minLength: Space.s)
+                        Button("Retry", systemImage: "arrow.clockwise", action: retry)
+                            .controlSize(.small)
+                    }
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
+                } else if let shown = diff.file {
+                    if !shown.hunks.isEmpty || shown.images != nil {
+                        #if os(macOS)
+                        DiffFileBody(
+                            file: shown,
+                            onLine: onAskLine,
+                            wraps: wraps,
+                            onFetchLfs: onFetchLfs,
+                            onOpenInFiles: onOpenInFiles,
+                            onAskSelection: onAskSelection
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        #else
+                        DiffFileBody(file: shown)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        #endif
+                    } else if !diff.truncated {
+                        Text(noLines(shown))
+                            .font(TypeRole.meta)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, Space.m)
+                            .padding(.vertical, Space.s)
+                    }
+                }
+                if diff.truncated {
+                    Text(diff.file?.hunks.isEmpty == false
+                         ? "Only part of this file's change fits; the rest is not shown."
+                         : "This change is too large to show.")
+                        .font(TypeRole.meta)
+                        .foregroundStyle(Tint.caution)
+                        .padding(.horizontal, Space.m)
+                        .padding(.vertical, Space.xs)
+                } else if !diff.loading, diff.error == nil, diff.file == nil {
+                    Text("No change to show.")
+                        .font(TypeRole.meta)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, Space.m)
+                        .padding(.vertical, Space.s)
+                }
+            }
+        } else {
+            HStack(spacing: Space.s) {
+                ProgressView().controlSize(.small)
+                Text("Loading change…").font(TypeRole.meta).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, Space.m)
+            .padding(.vertical, Space.s)
+        }
+    }
+
+    private func noLines(_ file: DiffFileView) -> String {
+        switch file.change {
+        case .binary: "Binary file: its contents have no text diff."
+        case .renamed: "Renamed without changes to its contents."
+        case .added: "The added file is empty."
+        case .deleted: "The deleted file was empty."
+        case .modified: "No line changes to show."
+        }
+    }
+}
+
 /// The repository's worktrees in the git panel: which branch each has, the
 /// threads working there, removing one, and making a new one.
 struct WorktreesSection: View {
     let git: GitPanelView
+    var projectId: String? = nil
+    var threadId: String? = nil
+    var isLocal: Bool = false
+    var standalone: Bool = false
     let update: (Event) -> Void
     @State private var removing: Removal?
     @State private var creating = false
@@ -127,47 +272,48 @@ struct WorktreesSection: View {
     }
 
     var body: some View {
-        Section {
-            ForEach(git.worktrees, id: \.path) { worktree in
-                // A settings row's columns (`SettingsRow`), with a badge and a third line.
-                HStack(alignment: .firstTextBaseline, spacing: Space.m) {
-                    Image(systemName: "arrow.triangle.branch").foregroundStyle(worktree.current ? Color.accentColor : .secondary)
-                        .iconColumn(Size.listIcon)
-                    VStack(alignment: .leading, spacing: Space.xxs) {
-                        HStack(spacing: Space.xs) {
-                            Text(worktree.branch.isEmpty ? "Detached" : worktree.branch).lineLimit(1)
-                            if worktree.current {
-                                Text("This thread").font(TypeRole.metaSmall.weight(.semibold)).foregroundStyle(.tint)
+        Group {
+            if standalone {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    HStack {
+                        Text("Worktrees")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button { creating = true } label: {
+                            Label("New", systemImage: "plus")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(git.busy || git.branches.isEmpty)
+                    }
+                    .padding(.horizontal, Space.m)
+                    .padding(.top, Space.xs)
+                    VStack(spacing: 0) {
+                        ForEach(Array(git.worktrees.enumerated()), id: \.element.path) { idx, worktree in
+                            worktreeRow(worktree)
+                                .padding(.horizontal, Space.m)
+                                .padding(.vertical, Space.s)
+                            if idx + 1 < git.worktrees.count {
+                                Divider().padding(.leading, Space.m)
                             }
                         }
-                        Text(worktree.path).font(TypeRole.monoSmall).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
-                        if !worktree.threads.isEmpty {
-                            Text("^[\(worktree.threads.count) thread](inflect: true)")
-                                .font(TypeRole.meta)
-                                .foregroundStyle(.secondary)
-                                .help(worktree.threads.joined(separator: "\n"))
-                        }
                     }
-                    Spacer(minLength: Space.s)
-                    // The open thread's own worktree isn't removed from under it.
-                    if !worktree.current {
-                        Menu {
-                            Button("Remove…", role: .destructive) { removing = Removal(worktree: worktree, force: false) }
-                            Button("Force Remove…", role: .destructive) { removing = Removal(worktree: worktree, force: true) }
-                        } label: {
-                            Image(systemName: "ellipsis.circle").iconGlyph().foregroundStyle(.secondary)
-                        }
-                        .iconMenu()
-                        .fixedSize()
-                        .accessibilityLabel("Worktree actions")
-                    }
+                    .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: Radius.chip + 2, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: Radius.chip + 2, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                    .padding(.horizontal, Space.s)
                 }
-                .accessibilityElement(children: .combine)
+            } else {
+                Section {
+                    ForEach(git.worktrees, id: \.path) { worktree in
+                        worktreeRow(worktree)
+                    }
+                    Button("New Worktree…", systemImage: "plus") { creating = true }
+                        .disabled(git.busy || git.branches.isEmpty)
+                } header: {
+                    Text("Worktrees")
+                }
             }
-            Button("New Worktree…", systemImage: "plus") { creating = true }
-                .disabled(git.busy || git.branches.isEmpty)
-        } header: {
-            Text("Worktrees")
         }
         .confirmationDialog(
             removing.map { $0.force ? "Force remove the worktree of \($0.worktree.branch)?" : "Remove the worktree of \($0.worktree.branch)?" } ?? "",
@@ -188,6 +334,73 @@ struct WorktreesSection: View {
                 update(.createWorktree(base: base, branch: branch))
             }
         }
+    }
+
+    private func worktreeRow(_ worktree: WorktreeView) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Space.m) {
+            Image(systemName: "arrow.triangle.branch").foregroundStyle(worktree.current ? Color.accentColor : .secondary)
+                .iconColumn(Size.listIcon)
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                HStack(spacing: Space.xs) {
+                    Text((worktree.branch.isEmpty || worktree.detached) ? "Detached" : worktree.branch).lineLimit(1)
+                    if worktree.current {
+                        Text("This thread").font(TypeRole.metaSmall.weight(.semibold)).foregroundStyle(.tint)
+                    }
+                    if worktree.missing {
+                        Text("Missing").font(TypeRole.metaSmall.weight(.semibold)).foregroundStyle(.red)
+                    }
+                }
+                Text(worktree.path).font(TypeRole.monoSmall).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
+                if !worktree.threads.isEmpty {
+                    Text("^[\(worktree.threads.count) thread](inflect: true)")
+                        .font(TypeRole.meta)
+                        .foregroundStyle(.secondary)
+                        .help(worktree.threads.joined(separator: "\n"))
+                }
+            }
+            Spacer(minLength: Space.s)
+            Menu {
+                if !worktree.missing {
+                    if let projectId {
+                        Button("New Thread Here", systemImage: "plus.bubble") {
+                            update(.newThreadInWorktree(
+                                projectId: projectId,
+                                path: worktree.path,
+                                branch: (worktree.branch.isEmpty || worktree.detached) ? nil : worktree.branch
+                            ))
+                        }
+                    }
+                    if let threadId, !worktree.current {
+                        Button("Move Thread Here", systemImage: "arrow.right.square") {
+                            update(.moveThreadToWorktree(threadId: threadId, path: worktree.path))
+                        }
+                    }
+                    if projectId != nil || (threadId != nil && !worktree.current) {
+                        Divider()
+                    }
+                }
+                #if os(macOS)
+                if isLocal && FileManager.default.fileExists(atPath: worktree.path) {
+                    Button("Reveal in Finder", systemImage: "finder") { LocalFileActions.revealInFinder(worktree.path) }
+                    Button("Open in Terminal", systemImage: "terminal") { LocalFileActions.openInTerminal(worktree.path) }
+                    Divider()
+                }
+                #endif
+                Button("Copy Path", systemImage: "doc.on.doc") { Platform.copy(worktree.path) }
+                // The open thread's own worktree isn't removed from under it.
+                if !worktree.current {
+                    Divider()
+                    Button("Remove…", role: .destructive) { removing = Removal(worktree: worktree, force: false) }
+                    Button("Force Remove…", role: .destructive) { removing = Removal(worktree: worktree, force: true) }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle").iconGlyph().foregroundStyle(.secondary)
+            }
+            .iconMenu()
+            .fixedSize()
+            .accessibilityLabel("Worktree actions")
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -275,13 +488,34 @@ struct ScriptsToolbarButton: View {
     var ran: () -> Void = {}
 
     var body: some View {
-        let scripts = core.view.panel.git.scripts
+        let scripts = core.view.panelGit.scripts
         if !scripts.isEmpty {
             ScriptsMenu(scripts: scripts) { script in
                 core.update(.runScript(id: script.id))
                 ran()
             }
         }
+    }
+}
+
+/// A save that was refused because the file changed under the edit.
+struct SaveConflictBar: View {
+    let overwrite: () -> Void
+    let reload: () -> Void
+
+    var body: some View {
+        HStack(spacing: Space.s) {
+            Label("Changed on disk. Not saved.", systemImage: "exclamationmark.triangle")
+                .font(TypeRole.meta)
+                .foregroundStyle(Tint.caution)
+            Spacer()
+            Button("Reload", action: reload)
+                .help("Drop your changes and show the file as it is now")
+            Button("Overwrite", role: .destructive, action: overwrite)
+                .help("Save your text over the file")
+        }
+        .padding(.horizontal, Space.s)
+        .padding(.vertical, Space.xs)
     }
 }
 

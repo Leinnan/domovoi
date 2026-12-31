@@ -13,7 +13,7 @@
 //! The shell's status is that of the thread's latest run, where a queued run
 //! that is held and a cancelled run that never started do not count.
 
-use super::common::{Actor, ProviderFailureClass};
+use super::common::{Actor, InteractionMode, ProviderFailureClass};
 use super::ids::{ProviderInstanceId, RunId};
 use super::message::{ConversationMessage, MessageRole};
 use super::plan::{PlanArtifact, PlanStatus};
@@ -270,6 +270,8 @@ impl Thread {
             interaction_mode: thread.interaction_mode.clone(),
             branch: thread.branch.clone(),
             worktree_path: thread.worktree_path.clone(),
+            worktree_adopted: thread.worktree_adopted,
+            detected_workspace: thread.detected_workspace.clone(),
             linked_pull_request: None,
             pull_requests: Some(thread.pull_requests.clone().unwrap_or_default()),
             issues: thread.issues.clone(),
@@ -305,10 +307,12 @@ impl Thread {
             latest_visible_message: None,
             latest_user_message_at,
             latest_user_authored_message_at: Some(latest_user_authored_message_at),
-            has_actionable_proposed_plan: self
-                .plans
-                .iter()
-                .any(|plan| matches!(plan, PlanArtifact::ProposedPlan(plan) if plan.status == PlanStatus::Active)),
+            // Out of plan mode the thread has moved on, whatever the plan says.
+            has_actionable_proposed_plan: thread.interaction_mode == InteractionMode::Plan
+                && self
+                    .plans
+                    .iter()
+                    .any(|plan| matches!(plan, PlanArtifact::ProposedPlan(plan) if plan.status == PlanStatus::Active)),
             pending_background_tasks: Some(Vec::new()),
             provider_instance_history: Some(provider_instance_history),
             goal: Some(goal),
@@ -328,6 +332,7 @@ impl Thread {
             pin_order_key: Some(thread.pin_order_key.clone().flatten()),
             active_order_key: None,
             tags: None,
+            tag_ids: thread.tag_ids.clone(),
             last_visited_at: Some(thread.last_visited_at.clone().flatten()),
             opens: Some(thread.opens.clone().flatten()),
             title_regeneration: Some(thread.title_regeneration.clone().flatten()),

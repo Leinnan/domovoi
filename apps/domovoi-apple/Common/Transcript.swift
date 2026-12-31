@@ -27,6 +27,8 @@ struct Transcript: View {
     /// Images shown full size (see `showImages`).
     @State private var showingImages: ImageGallery?
     @State private var activityJump: ActivityJump?
+    @State private var switchedFolds: Set<String> = []
+    @AppStorage(AppPreferenceKeys.keepWorkOpen) private var keepWorkOpen = false
     /// How many of the last lines are drawn. A long thread (thousands of
     /// rows) in one lazy stack opened on blank space and pinned its end for
     /// ever: the stack guesses unmeasured rows from the few it measured (6.9
@@ -35,6 +37,10 @@ struct Transcript: View {
     @State private var shownLines = Transcript.window
     @State private var earlierAnchor: String?
     static let window = 80
+    #if !os(macOS)
+    /// Lines a thread opens on that are built whether or not they are on screen.
+    static let eagerCount = 8
+    #endif
 
     #if os(macOS)
     private static let macInitialLines = 40
@@ -59,8 +65,23 @@ struct Transcript: View {
         #endif
     }
 
-    init(core: Core, thread: ThreadPageView, artifactJump: String? = nil) {
-        self.init(core: core, thread: ThreadChrome(thread), artifactJump: artifactJump)
+    /// Every line there is to see: those in a closed fold are left out.
+    private var allLines: [PreparedTranscriptLine] {
+        PreparedTranscriptLine.shown(
+            core.view.lines,
+            folds: FoldState(switched: switchedFolds, keepOpen: keepWorkOpen),
+            revealing: thread.find?.activeItemId ?? artifactJump
+        )
+    }
+
+    /// Opening a turn's work must not pull its line away: the reader stays there.
+    private func toggleFold(_ id: String) {
+        book.pinning = false
+        book.selfUntil = Date().addingTimeInterval(0.5)
+        following = false
+        withAnimation(reduceMotion ? nil : .snappy) {
+            if switchedFolds.remove(id) == nil { switchedFolds.insert(id) }
+        }
     }
 
     private struct ActivityJump {
@@ -98,7 +119,7 @@ struct Transcript: View {
         let _ = DebugViews.printChanges ? Self._printChanges() : ()
         #endif
         let actions = TranscriptActions(send: { [weak core] in core?.update($0) })
-        let all = core.view.lines
+        let all = allLines
         let lines = visibleLines(all)
         let includesLatest = lines.endIndex == all.endIndex
         let revealID = thread.find?.activeItemId ?? artifactJump
@@ -117,7 +138,7 @@ struct Transcript: View {
                     }
                     if thread.loading && thread.itemsEmpty {
                         ProgressView().frame(maxWidth: .infinity).padding(Space.xxl)
-                    } else if thread.itemsEmpty && thread.pendingSends.isEmpty && thread.queued.isEmpty && !thread.working && thread.backgroundTasks.isEmpty {
+                    } else if thread.showsHint {
                         EmptyThreadHint(thread: thread)
                     }
                     let retryBlocked = core.view.retryBlocked
@@ -128,7 +149,7 @@ struct Transcript: View {
                             Text("Show \(earlier) Earlier").frame(maxWidth: .infinity).tapTarget()
                         }
                         .buttonStyle(.borderless)
-                        .font(TypeRole.meta)
+                        .font(TypeRole.note)
                         .id("earlier")
                         #if os(macOS)
                         .onAppear {
@@ -158,23 +179,27 @@ struct Transcript: View {
                         }
                         #endif
                     }
-                    ForEach(lines) { line in
-                        switch line {
-                        case .item(let prepared):
-                            // Equatable: O(1) renderVersion comparison; rows whose
-                            // item didn't change aren't drawn again while another streams.
-                            let row = ItemRow(prepared: prepared, retryBlocked: retryBlocked, actions: actions).equatable()
-                            identifiedRow(row, id: prepared.id, layoutTarget: revealOpeningAnchor, proxy: proxy, lines: lines, total: all.count)
-                        case .group(let group):
-                            // The last group of a turn under way stays open: it's
-                            // what the agent is doing now.
-                            let row = StepGroup(group: group, live: thread.working && line.id == lastId,
-                                                revealing: thread.find?.activeItemId ?? artifactJump,
-                                                activityJump: activityJump?.lineID == line.id ? activityJump?.token : nil,
-                                                actions: actions).equatable()
-                            identifiedRow(row, id: line.id, layoutTarget: revealOpeningAnchor, proxy: proxy, lines: lines, total: all.count)
+                    #if os(macOS)
+                    lineRows(lines, of: lines, lastId: lastId, total: all.count, retryBlocked: retryBlocked, actions: actions, layoutTarget: revealOpeningAnchor, proxy: proxy)
+                    #else
+                    // A lazy stack guesses the height of rows it hasn't built,
+                    // and opening at the end of a thread with a tall reply then
+                    // left the screen blank. So the lines it opens on are built.
+                    let eager = eagerLines(lines)
+                    if eager.lowerBound > lines.startIndex {
+                        LazyVStack(alignment: .leading, spacing: ChatMetrics.rowGap) {
+                            lineRows(lines[..<eager.lowerBound], of: lines, lastId: lastId, total: all.count, retryBlocked: retryBlocked, actions: actions, layoutTarget: revealOpeningAnchor, proxy: proxy)
                         }
+                        .scrollTargetLayout()
                     }
+                    lineRows(lines[eager], of: lines, lastId: lastId, total: all.count, retryBlocked: retryBlocked, actions: actions, layoutTarget: revealOpeningAnchor, proxy: proxy)
+                    if eager.upperBound < lines.endIndex {
+                        LazyVStack(alignment: .leading, spacing: ChatMetrics.rowGap) {
+                            lineRows(lines[eager.upperBound...], of: lines, lastId: lastId, total: all.count, retryBlocked: retryBlocked, actions: actions, layoutTarget: revealOpeningAnchor, proxy: proxy)
+                        }
+                        .scrollTargetLayout()
+                    }
+                    #endif
                     #if os(macOS)
                     if !includesLatest {
                         let newer = min(Transcript.window, all.endIndex - lines.endIndex)
@@ -184,7 +209,7 @@ struct Transcript: View {
                             Text("Show \(newer) Newer").frame(maxWidth: .infinity).tapTarget()
                         }
                         .buttonStyle(.borderless)
-                        .font(TypeRole.meta)
+                        .font(TypeRole.note)
                         .onAppear {
                             if book.openingFinished, Date() > book.holdUntil {
                                 showNewer(all: all, lines: lines, count: newer)
@@ -261,7 +286,7 @@ struct Transcript: View {
             .onChange(of: thread.loadingEarlier) { _, loading in
                 guard !loading, let anchor = earlierAnchor else { return }
                 earlierAnchor = nil
-                let line = core.view.lines.first { $0.contains(anchor) }
+                let line = allLines.first { $0.contains(anchor) }
                 showEarlier(proxy, keeping: line?.id)
             }
             .onScrollPhaseChange { _, phase in
@@ -391,10 +416,10 @@ struct Transcript: View {
                 reveal(id)
                 // Let the newly mounted row and its disclosed group lay out.
                 DispatchQueue.main.async {
-                    guard canScroll, (core.view.thread?.find?.activeItemId ?? artifactJump) == id else { return }
+                    guard canScroll, (core.view.page?.find?.activeItemId ?? artifactJump) == id else { return }
                     if line != id { proxy.scrollTo(line, anchor: .center) }
                     DispatchQueue.main.async {
-                        guard canScroll, (core.view.thread?.find?.activeItemId ?? artifactJump) == id else { return }
+                        guard canScroll, (core.view.page?.find?.activeItemId ?? artifactJump) == id else { return }
                         withAnimation(reduceMotion ? nil : .snappy) { proxy.scrollTo(id, anchor: .center) }
                     }
                 }
@@ -409,7 +434,7 @@ struct Transcript: View {
             // The thread's title sits over the transcript's top edge: a firm
             // edge keeps it from reading over the messages behind it.
             .macHardTopScrollEdge()
-            .overlay(alignment: .bottomTrailing) {
+            .overlay(alignment: .bottom) {
                 // Away from the end: a way back, marked when output arrived.
                 // Animated here, not on the whole transcript.
                 Group {
@@ -429,7 +454,6 @@ struct Transcript: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(unseen ? "New output, jump to the end" : "Jump to the end")
-                        .padding(.trailing, Space.l)
                         .padding(.bottom, Space.m)
                         .transition(.scale(scale: 0.6).combined(with: .opacity))
                     }
@@ -442,9 +466,61 @@ struct Transcript: View {
 
     @ViewBuilder
     private func transcriptStack<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        // Keep both platforms virtualized so long threads only build visible rows
-        // on open and during streaming updates.
-        LazyVStack(alignment: .leading, spacing: Space.m, content: content)
+        // So long threads only build visible rows. On iOS the lazy parts sit
+        // in a plain stack, around the lines the thread opened on.
+        #if os(macOS)
+        LazyVStack(alignment: .leading, spacing: ChatMetrics.rowGap, content: content)
+        #else
+        VStack(alignment: .leading, spacing: ChatMetrics.rowGap, content: content)
+        #endif
+    }
+
+    #if !os(macOS)
+    /// The lines at the end when the page arrived. Kept by line id: what comes
+    /// later is lazy again, so this doesn't grow while a reply streams, and no
+    /// row moves between stacks, losing its state.
+    private func eagerLines(_ lines: ArraySlice<PreparedTranscriptLine>) -> Range<Int> {
+        if let held = book.eagerLines,
+           let first = lines.firstIndex(where: { $0.id == held.first }),
+           let last = lines[first...].firstIndex(where: { $0.id == held.last }) {
+            return first..<last + 1
+        }
+        let first = max(lines.startIndex, lines.endIndex - Transcript.eagerCount)
+        // A page still loading may not have its end yet.
+        book.eagerLines = thread.loading || lines.isEmpty ? nil : (lines[first].id, lines[lines.endIndex - 1].id)
+        return first..<lines.endIndex
+    }
+    #endif
+
+    private func lineRows(
+        _ part: ArraySlice<PreparedTranscriptLine>, of lines: ArraySlice<PreparedTranscriptLine>, lastId: String?, total: Int,
+        retryBlocked: Bool, actions: TranscriptActions, layoutTarget: String?, proxy: ScrollViewProxy
+    ) -> some View {
+        ForEach(part) { line in
+            switch line {
+            case .item(let prepared):
+                // Equatable: O(1) renderVersion comparison; rows whose
+                // item didn't change aren't drawn again while another streams.
+                let row = ItemRow(prepared: prepared, retryBlocked: retryBlocked, actions: actions).equatable()
+                identifiedRow(row, id: prepared.id, layoutTarget: layoutTarget, proxy: proxy, lines: lines, total: total)
+            case .group(let group):
+                // The last group of a turn under way stays open: it's
+                // what the agent is doing now.
+                let row = StepGroup(group: group, live: thread.working && line.id == lastId,
+                                    revealing: thread.find?.activeItemId ?? artifactJump,
+                                    activityJump: activityJump?.lineID == line.id ? activityJump?.token : nil,
+                                    actions: actions).equatable()
+                identifiedRow(row, id: line.id, layoutTarget: layoutTarget, proxy: proxy, lines: lines, total: total)
+            case .fold(let fold):
+                identifiedRow(WorkFoldRow(fold: fold, toggle: toggleFold).equatable(), id: line.id, layoutTarget: layoutTarget, proxy: proxy, lines: lines, total: total)
+            case .mark(let mark):
+                identifiedRow(ConversationMarkRow(mark: mark).equatable(), id: line.id, layoutTarget: layoutTarget, proxy: proxy, lines: lines, total: total)
+            case .asked(let asked):
+                identifiedRow(AskedRow(asked: asked, toggle: toggleFold).equatable(), id: line.id, layoutTarget: layoutTarget, proxy: proxy, lines: lines, total: total)
+            case .turnEnd(let turn):
+                identifiedRow(TurnEndRow(turn: turn, actions: actions).equatable(), id: line.id, layoutTarget: layoutTarget, proxy: proxy, lines: lines, total: total)
+            }
+        }
     }
 
     @ViewBuilder
@@ -569,6 +645,12 @@ struct Transcript: View {
         if !thread.limitResets.isEmpty {
             UsageLimitBanner(resets: thread.limitResets, plan: thread.limitPlan, actions: actions).id("limit")
         }
+        if let choice = thread.subscriptionChoice {
+            SubscriptionChoiceCard(choice: choice) { actions.send($0) }.padding(Space.m).cardSurface().id("subscription")
+        }
+        if let folder = thread.untrustedFolder {
+            UntrustedFolderCard(folder: folder) { actions.send($0) }.padding(Space.m).cardSurface().id("untrusted-folder")
+        }
     }
 
     /// What the agent is on now: the summary of the open group at the end.
@@ -578,7 +660,7 @@ struct Transcript: View {
         book.hold()
         #if os(macOS)
         following = false
-        shownLines = max(shownLines, visibleLines(core.view.lines).count) + Transcript.window
+        shownLines = max(shownLines, visibleLines(allLines).count) + Transcript.window
         #else
         shownLines += Transcript.window
         #endif
@@ -593,7 +675,7 @@ struct Transcript: View {
     /// Widens the drawn lines to hold the row or line `id` (a find match, a
     /// remembered place), so a scroll to it has something to land on.
     private func reveal(_ id: String) {
-        let all = core.view.lines
+        let all = allLines
         guard let index = all.lastIndex(where: { $0.contains(id) }) else { return }
         book.hold()
         #if os(macOS)
@@ -610,7 +692,7 @@ struct Transcript: View {
     }
 
     private func jumpToActivity(_ itemID: String, _ proxy: ScrollViewProxy) {
-        guard let line = core.view.lines.last(where: { $0.contains(itemID) }) else { return }
+        guard let line = allLines.last(where: { $0.contains(itemID) }) else { return }
         let jump = ActivityJump(lineID: line.id)
         book.pinning = false
         book.selfUntil = Date().addingTimeInterval(0.8)
@@ -689,13 +771,22 @@ struct Transcript: View {
             macWindowEnd = nil
             shownLines = Self.macInitialLines
         }
-        #else
-        withAnimation { position.scrollTo(edge: .bottom) }
-        #endif
         DispatchQueue.main.async {
             guard canScroll else { return }
             withAnimation(reduceMotion ? nil : .snappy) { proxy.scrollTo("bottom", anchor: .bottom) }
         }
+        #else
+        // As on opening, and not animated: a move that glides over rows not yet
+        // built stops short and leaves some of them blank.
+        book.startPinning(loaded: true)
+        toEnd(proxy)
+        Task {
+            for delay in [250, 800] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                if following, !userScrolling, canScroll { toEnd(proxy) }
+            }
+        }
+        #endif
     }
 }
 
@@ -720,6 +811,8 @@ final class ScrollBook {
     var pinning = false
     #else
     var pinning = true
+    /// The first and last of the lines built eagerly.
+    var eagerLines: (first: String, last: String)?
     #endif
     /// Scroll reports in a row at the end with the height unchanged.
     var settled = 0
@@ -771,7 +864,7 @@ struct WorkingRow: View {
     let activity: WorkingActivityView?
     let openActivity: (String) -> Void
 
-    private static let markSize: CGFloat = 32
+    private static let markSize: CGFloat = Size.rowIcon
 
     private var approval: Bool { status == "approval" }
 
@@ -813,24 +906,20 @@ struct WorkingRow: View {
         .padding(.vertical, Space.xs)
     }
 
-    private var statusMark: some View {
-        let tint = approval ? Tint.caution : Color.accentColor
-        return Image(systemName: presentation.icon)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(tint)
-            .frame(width: Self.markSize, height: Self.markSize)
-            .background {
-                let fill = RoundedRectangle(cornerRadius: Radius.chip).fill(tint.opacity(0.13))
-                if approval { fill } else { fill.pulsing() }
-            }
+    @ViewBuilder private var statusMark: some View {
+        let mark = Image(systemName: presentation.icon)
+            .font(IconRole.row)
+            .foregroundStyle(approval ? Tint.caution : Color.accentColor)
+            .iconColumn()
             .accessibilityHidden(true)
+        if approval { mark } else { mark.pulsing() }
     }
 
     private func statusText(inline: Bool) -> some View {
         let layout = inline ? AnyLayout(HStackLayout(spacing: Space.tight)) : AnyLayout(VStackLayout(alignment: .leading, spacing: Space.xxs))
         return layout {
             Text(presentation.title)
-                .font(.callout.weight(.semibold))
+                .font(TypeRole.step.weight(.medium))
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
             if !approval, since > 0 {
@@ -869,32 +958,44 @@ struct BackgroundActivity: View {
 
     private let previewCount = 2
 
+    private var runningTasks: [BackgroundTaskView] { tasks.filter(\.running) }
+
     var body: some View {
+        if !runningTasks.isEmpty {
         VStack(alignment: .leading, spacing: Space.xs) {
-            Text("Background activity · \(tasks.count)")
-                .font(TypeRole.meta.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .accessibilityAddTraits(.isHeader)
-            ForEach(tasks.prefix(expanded ? tasks.count : previewCount), id: \.id) { task in
+            HStack {
+                Text("Tasks · \(runningTasks.count)")
+                    .font(TypeRole.note.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button {
+                    actions.send(.openTasksPanel)
+                } label: {
+                    Label("Inspect", systemImage: "sidebar.right")
+                        .font(TypeRole.note.weight(.semibold))
+                }
+                .buttonStyle(.borderless)
+            }
+            ForEach(runningTasks.prefix(expanded ? runningTasks.count : previewCount), id: \.id) { task in
                 if let child = task.childThreadId {
                     Button {
-                        if let openThread { openThread(child) }
-                        else { actions.send(.selectThread(threadId: child)) }
+                        actions.send(.inspectBackgroundTask(taskId: task.id, threadId: child))
                     } label: {
                         taskRow(task, linked: true)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityHint("Opens the background session’s thread")
+                    .accessibilityHint("Inspects the background session in Tasks")
                 } else {
                     taskRow(task, linked: false)
                 }
             }
-            if tasks.count > previewCount {
+            if runningTasks.count > previewCount {
                 Button {
                     expanded.toggle()
                 } label: {
-                    Label(expanded ? "Show less" : "Show all \(tasks.count)", systemImage: expanded ? "chevron.up" : "chevron.down")
-                        .font(TypeRole.meta.weight(.semibold))
+                    Label(expanded ? "Show less" : "Show all \(runningTasks.count)", systemImage: expanded ? "chevron.up" : "chevron.down")
+                        .font(TypeRole.note.weight(.semibold))
                         .contentShape(Rectangle())
                         .tapTarget()
                 }
@@ -904,8 +1005,9 @@ struct BackgroundActivity: View {
         .padding(Space.m)
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardSurface()
-        .onChange(of: tasks.count) {
-            if tasks.count <= previewCount { expanded = false }
+        .onChange(of: runningTasks.count) {
+            if runningTasks.count <= previewCount { expanded = false }
+        }
         }
     }
 
@@ -927,19 +1029,36 @@ struct BackgroundActivity: View {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                 Text(taskDetail(task))
-                    .font(TypeRole.meta)
+                    .font(TypeRole.note)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
             .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
-            if linked {
+            if task.running && task.startedMs > 0 {
+                WorkingElapsed(since: task.startedMs)
+            } else if !task.durationLabel.isEmpty {
+                Text(task.durationLabel)
+                    .font(TypeRole.meta.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            if task.canStop {
+                Button {
+                    actions.send(.stopBackgroundTask(id: task.id, kind: task.kind, childThreadId: task.childThreadId))
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Stop \(task.label)")
+            } else if linked {
                 Image(systemName: "arrow.up.right")
                     .foregroundStyle(.tint)
                     .accessibilityHidden(true)
             }
         }
-        .font(TypeRole.meta)
+        .font(TypeRole.note)
         .multilineTextAlignment(.leading)
         #if os(iOS)
         .frame(minHeight: linked ? Size.tap : nil)
@@ -968,7 +1087,7 @@ private struct WorkingElapsed: View {
             let duration = Duration.seconds(seconds >= 3600 ? seconds / 60 * 60 : seconds)
             let spoken = duration.formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
             Text(TurnTime.duration(Int64(seconds) * 1000))
-                .font(.callout.monospacedDigit())
+                .font(TypeRole.step.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .fixedSize()
                 .accessibilityLabel(Text("Elapsed time: \(spoken)"))
@@ -984,16 +1103,14 @@ struct StoppedRow: View {
     var body: some View {
         HStack(spacing: Space.s) {
             Image(systemName: "stop.circle").font(IconRole.row).foregroundStyle(.secondary).iconColumn()
-            Text("Stopped").font(.callout).foregroundStyle(.secondary)
-            Spacer(minLength: Space.s)
+            Text("Stopped").font(TypeRole.step).foregroundStyle(.secondary)
             // The card's vertical padding is the button's, so all of it taps.
-            Button { actions.send(.retry) } label: { Label("Retry", systemImage: "arrow.clockwise").cardRowInset() }
-                .font(.footnote.weight(.medium))
+            Button { actions.send(.retry) } label: { Label("Retry", systemImage: "arrow.clockwise").stepRow() }
+                .font(TypeRole.step.weight(.medium))
                 .linkButton()
                 .disabled(retryBlocked)
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, Space.m)
-        .cardSurface()
         .accessibilityElement(children: .combine)
     }
 }
@@ -1003,11 +1120,25 @@ struct EmptyThreadHint: View {
     let thread: ThreadChrome
 
     var body: some View {
+        if let bot = thread.bot, let welcome = bot.welcome {
+            BotWelcome(bot: bot, welcome: welcome)
+        } else {
+            hint
+        }
+    }
+
+    private var hint: some View {
         VStack(spacing: Space.m) {
-            Image(systemName: "bubble.left.and.text.bubble.right")
-                .font(.system(size: Size.heroIcon))
-                .foregroundStyle(.tertiary)
-            Text(thread.projectTitle.isEmpty ? "New thread" : thread.projectTitle).font(.headline)
+            if let bot = thread.bot {
+                BotPicture(look: bot.botLook, paused: bot.botPaused, size: 64)
+                Text(bot.botName).font(.headline)
+                Text("Say hello to start.").font(TypeRole.note).foregroundStyle(.secondary)
+            } else {
+                Image(systemName: "bubble.left.and.text.bubble.right")
+                    .font(.system(size: Size.heroIcon))
+                    .foregroundStyle(.tertiary)
+                Text(thread.projectTitle.isEmpty ? "New thread" : thread.projectTitle).font(.headline)
+            }
             HStack(spacing: Space.s) {
                 if let branch = thread.branch {
                     Label(branch, systemImage: "arrow.triangle.branch")
@@ -1019,7 +1150,7 @@ struct EmptyThreadHint: View {
                     Label("Plan first", systemImage: "list.bullet.clipboard").foregroundStyle(Tint.plan)
                 }
             }
-            .font(TypeRole.meta)
+            .font(TypeRole.note)
             .foregroundStyle(.secondary)
             .lineLimit(1)
         }
@@ -1041,6 +1172,18 @@ struct StepGroup: View, @MainActor Equatable {
     var onLayoutChange: (() -> Void)? = nil
     @State private var expanded: Bool?
 
+    /// What the steps did. Only the count of those that failed is in red: the
+    /// rest of the group went well.
+    private var summary: Text {
+        let text = group.summary
+        guard group.failed, text.hasSuffix(" failed"), let dot = text.range(of: " · ", options: .backwards) else {
+            return Text(text).foregroundStyle(.secondary)
+        }
+        let done = Text(text[..<dot.upperBound]).foregroundStyle(.secondary)
+        let failed = Text(text[dot.upperBound...]).foregroundStyle(Tint.danger)
+        return Text("\(done)\(failed)")
+    }
+
     /// O(1) equality check via precomputed `renderVersion`.
     static func == (a: Self, b: Self) -> Bool {
         a.group.renderVersion == b.group.renderVersion && a.live == b.live && a.revealing == b.revealing
@@ -1053,22 +1196,19 @@ struct StepGroup: View, @MainActor Equatable {
         #endif
         let holdsMatch = revealing.map { id in group.items.contains { $0.id == id } } ?? false
         let open = holdsMatch || (expanded ?? live)
-        // The footer sits as close under the steps as under any other row.
-        VStack(alignment: .leading, spacing: Space.xs) {
-            VStack(alignment: .leading, spacing: Space.s) {
+            VStack(alignment: .leading, spacing: Space.xs) {
                 Button {
                     withAnimation(.snappy) { expanded = !open }
                     onLayoutChange?()
                 } label: {
                     HStack(alignment: .firstTextBaseline, spacing: Space.s) {
                         DisclosureChevron(open: open)
-                        Image(systemName: group.icon).font(IconRole.row).foregroundStyle(group.failed ? Tint.danger : .secondary).iconColumn()
-                        Text(group.summary).font(TypeRole.rowTitle).foregroundStyle(.secondary).lineLimit(2)
+                        Image(systemName: group.icon).font(IconRole.row).foregroundStyle(.secondary).iconColumn()
+                        summary.font(TypeRole.step).lineLimit(2)
                         Spacer(minLength: 0)
                         StatusDot(status: group.running ? "running" : group.stopped ? "interrupted" : "")
                     }
-                    .contentShape(Rectangle())
-                    .tapTarget()
+                    .stepRow()
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint(open ? "Hides the steps" : "Shows the steps")
@@ -1079,7 +1219,7 @@ struct StepGroup: View, @MainActor Equatable {
                 }
                 if open {
                     // The steps start under the header's icon, not its chevron.
-                    VStack(alignment: .leading, spacing: Space.s) {
+                    VStack(alignment: .leading, spacing: Space.xxs) {
                         ForEach(group.items) { prepared in
                             ItemRow(prepared: prepared, retryBlocked: false, actions: actions, onLayoutChange: onLayoutChange).equatable()
                                 .id(prepared.id)
@@ -1094,10 +1234,7 @@ struct StepGroup: View, @MainActor Equatable {
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
-            if let footer = group.turnFooter {
-                Text(footer).font(TypeRole.metaSmall).foregroundStyle(.tertiary)
-            }
-        }
+            .padding(.top, group.startsTurn ? ChatMetrics.turnLead : 0)
         .onChange(of: activityJump, initial: true) {
             if activityJump != nil {
                 expanded = true
@@ -1259,7 +1396,7 @@ struct PendingSendRow: View {
         HStack {
             Spacer(minLength: Space.xxl * 1.5)
             VStack(alignment: .trailing, spacing: Space.s) {
-                Text(pending.text).selectableText()
+                Text(pending.text).messageText().selectableText()
                 HStack(spacing: Space.xs) {
                     if pending.state == "waiting" {
                         Image(systemName: "clock")
@@ -1271,16 +1408,16 @@ struct PendingSendRow: View {
                         Text("Sending…")
                     }
                 }
-                .font(TypeRole.meta)
+                .font(TypeRole.note)
                 .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, Space.l)
-            .padding(.vertical, Space.m)
-            .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: Radius.bubble, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Radius.bubble, style: .continuous).strokeBorder(Color.accentColor.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+            .padding(.horizontal, ChatMetrics.bubblePadX)
+            .padding(.vertical, ChatMetrics.bubblePadY)
+            .background(Color.primary.opacity(ChatMetrics.bubbleFill / 2), in: RoundedRectangle(cornerRadius: ChatMetrics.bubbleRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: ChatMetrics.bubbleRadius, style: .continuous).strokeBorder(Color.primary.opacity(0.25), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
         }
         // A new turn, like a sent message (see `ItemRow`).
-        .padding(.top, Space.m)
+        .padding(.top, ChatMetrics.turnLead)
         .accessibilityElement(children: .combine)
     }
 }
@@ -1328,7 +1465,8 @@ extension ItemView {
 }
 
 #if os(macOS)
-/// The footer occupies the same space throughout hovering and streaming.
+/// A user's message with its buttons beside it, shown when the pointer or the
+/// keyboard is on the row.
 private struct MacMessageRow<Content: View>: View {
     let content: Content
     let actions: [MacMessageAction]
@@ -1336,19 +1474,10 @@ private struct MacMessageRow<Content: View>: View {
     @State private var hovering = false
 
     var body: some View {
-        // The buttons' own inset is the gap under the message.
-        VStack(alignment: .trailing, spacing: 0) {
+        BubbleRow {
             content
-            Group {
-                if actions.isEmpty {
-                    Color.clear.frame(width: 0).accessibilityHidden(true)
-                } else {
-                    MacHostedMessageActions(actions: actions, hovering: hovering, onAction: onAction)
-                        .frame(width: MacMessageActionsView.width(actionCount: actions.count))
-                }
-            }
-            .frame(height: MacMessageActionsView.buttonSize)
-            .padding(.trailing, Space.xs)
+            MacHostedMessageActions(actions: actions, hovering: hovering, onAction: onAction)
+                .frame(width: MacMessageActionsView.width(actionCount: actions.count), height: MacMessageActionsView.buttonSize)
         }
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
@@ -1396,14 +1525,7 @@ struct ItemRow: View, @MainActor Equatable {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.xs) {
-            content
-            if let footer = prepared.turnFooter {
-                Text(footer)
-                    .font(TypeRole.metaSmall)
-                    .foregroundStyle(.tertiary)
-            }
-        }
+        content
             .contextMenu { menu }
             #if os(iOS)
             .sheet(isPresented: $selecting) { SelectTextSheet(text: prepared.selectableBody, itemId: canAsk ? item.id : nil) }
@@ -1419,9 +1541,7 @@ struct ItemRow: View, @MainActor Equatable {
                         .offset(x: Space.s, y: -Space.tight)
                 }
             }
-            // A user message starts a turn: more room above it than between
-            // the rows of one.
-            .padding(.top, item.kind == "user" ? Space.m : 0)
+            .padding(.top, prepared.turnLead)
     }
 
     /// Copy, select and resend, on messages and errors.
@@ -1461,13 +1581,15 @@ struct ItemRow: View, @MainActor Equatable {
             Button { Platform.copy(item.text) } label: { Label("Copy Thinking", systemImage: "doc.on.doc") }
         case .fileChange:
             // The file as it is in the workspace now, in the Artifacts panel.
-            let pages = item.htmlArtifactPaths
-            ForEach(pages, id: \.self) { path in
-                Button {
-                    actions.send(.openArtifactFile(threadId: coreThreadId, path: path))
-                    actions.send(.showPanel(tab: "artifacts"))
-                } label: {
-                    Label(pages.count == 1 ? "Open Preview" : "Open Preview of \((path as NSString).lastPathComponent)", systemImage: "safari")
+            if !inSideChat {
+                let pages = item.htmlArtifactPaths
+                ForEach(pages, id: \.self) { path in
+                    Button {
+                        actions.send(.openArtifactFile(threadId: coreThreadId, path: path))
+                        actions.send(.showPanel(tab: "artifacts"))
+                    } label: {
+                        Label(pages.count == 1 ? "Open Preview" : "Open Preview of \((path as NSString).lastPathComponent)", systemImage: "safari")
+                    }
                 }
             }
             Button { Platform.copy(item.diff?.path ?? item.title) } label: { Label("Copy Path", systemImage: "doc.on.doc") }
@@ -1486,7 +1608,7 @@ struct ItemRow: View, @MainActor Equatable {
         case .todo:
             TodoCard(item: item, onLayoutChange: onLayoutChange)
         case .artifact:
-            if let artifactId = item.artifactId {
+            if !inSideChat, let artifactId = item.artifactId {
                 ArtifactCard(
                     title: item.artifactTitle.isEmpty ? item.title : item.artifactTitle,
                     kind: item.artifactKind.isEmpty ? "html" : item.artifactKind,
@@ -1506,56 +1628,44 @@ struct ItemRow: View, @MainActor Equatable {
                     version: item.artifactVersion,
                     streaming: item.streaming,
                     hostedUrl: item.artifactHostedUrl,
-                    open: { actions.send(.showPanel(tab: "artifacts")) }
+                    open: { if !inSideChat { actions.send(.showPanel(tab: "artifacts")) } }
                 )
             }
         case .user:
             let bubble = VStack(alignment: .trailing, spacing: Space.s) {
                 if let issue = item.issueCard, let url = URL(string: issue.issueUrl) {
-                    Link(issue.issueLabel, destination: url).font(TypeRole.meta)
+                    Link(issue.issueLabel, destination: url).font(TypeRole.note)
                 }
                 if !item.images.isEmpty { MessageImages(images: item.images) }
                 if !item.segments.isEmpty {
-                    MentionText(segments: item.segments, open: { actions.send(.selectThread(threadId: $0)) }).selectableText()
+                    MentionText(segments: item.segments, open: { actions.send(.selectThread(threadId: $0)) }).messageText().selectableText()
                 } else if !item.text.isEmpty {
-                    Text(item.text).selectableText()
+                    Text(item.text).messageText().selectableText()
                 }
                 ForEach(item.attachments.filter { name in !item.images.contains { $0.name == name } }, id: \.self) { name in
                     Label(name, systemImage: "paperclip")
-                        .font(TypeRole.meta)
+                        .font(TypeRole.note)
                         .padding(.horizontal, Space.s)
                         .padding(.vertical, Space.xxs)
                         .background(.background.opacity(0.6), in: Capsule())
                 }
             }
-            .padding(.horizontal, Space.l)
-            .padding(.vertical, Space.m)
-            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: Radius.bubble, style: .continuous))
-            let row = HStack {
-                Spacer(minLength: Space.xxl * 1.5)
-                bubble
-            }
+            .padding(.horizontal, ChatMetrics.bubblePadX)
+            .padding(.vertical, ChatMetrics.bubblePadY)
+            .background(Color.primary.opacity(ChatMetrics.bubbleFill), in: RoundedRectangle(cornerRadius: ChatMetrics.bubbleRadius, style: .continuous))
             #if os(macOS)
-            MacMessageRow(content: row, actions: inSideChat ? [.copy] : [.copy, .edit], onAction: performMessageAction)
+            MacMessageRow(content: bubble, actions: inSideChat ? [.copy] : [.copy, .edit], onAction: performMessageAction)
             #else
-            row
+            BubbleRow { bubble }
             #endif
         case .assistant:
-            let body = VStack(alignment: .leading, spacing: Space.s) {
+            VStack(alignment: .leading, spacing: Space.s) {
                 MarkdownBlocks(preparedSegments: prepared.segments, blockCount: item.blocks.count, selectable: false, streaming: item.streaming, onLayoutChange: onLayoutChange)
                 // The caret sits at the end of the text; on its own line
                 // only when the reply ends in code, a table or nothing yet.
                 if item.streaming, !prepared.caretInline { StreamingCaret() }
             }
-            #if os(macOS)
-            MacMessageRow(
-                content: body.frame(maxWidth: .infinity, alignment: .leading),
-                actions: item.streaming ? [] : MacMessageAction.reply(canFork: item.canForkHere && !inSideChat, canAsk: canAsk),
-                onAction: performMessageAction
-            )
-            #else
-            body
-            #endif
+            .frame(maxWidth: .infinity, alignment: .leading)
         case .reasoning:
             Collapsible(title: "Thinking", icon: "brain", startCollapsed: item.collapsed, onLayoutChange: onLayoutChange) {
                 #if os(macOS)
@@ -1572,39 +1682,33 @@ struct ItemRow: View, @MainActor Equatable {
         case .question:
             Label {
                 VStack(alignment: .leading, spacing: Space.xxs) {
-                    Text(item.title).font(TypeRole.rowTitle).lineLimit(4)
+                    Text(item.title).font(TypeRole.step).lineLimit(4)
                     Text(item.status == "waiting" ? "Waiting for your answer" : (item.text.isEmpty ? "Skipped" : item.text))
-                        .font(TypeRole.meta).foregroundStyle(.secondary)
+                        .font(TypeRole.note).foregroundStyle(.secondary)
                 }
             } icon: {
                 Image(systemName: item.status == "waiting" ? "questionmark.bubble.fill" : "questionmark.bubble").foregroundStyle(item.status == "waiting" ? Tint.question : .secondary)
             }
-            .padding(Space.m)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .cardSurface(tint: item.status == "waiting" ? Tint.question : nil)
+            .waitingCard(item.status == "waiting", tint: Tint.question)
             .accessibilityElement(children: .combine)
         case .approval:
             Label {
                 VStack(alignment: .leading, spacing: Space.xxs) {
-                    Text(item.title).font(TypeRole.rowTitle).lineLimit(3)
-                    Text(item.status == "waiting" ? "Waiting for approval" : "Answered").font(TypeRole.meta).foregroundStyle(.secondary)
+                    Text(item.title).font(TypeRole.step).lineLimit(3)
+                    Text(item.status == "waiting" ? "Waiting for approval" : "Answered").font(TypeRole.note).foregroundStyle(.secondary)
                 }
             } icon: {
                 Image(systemName: item.status == "waiting" ? "hand.raised.fill" : "hand.raised").foregroundStyle(item.status == "waiting" ? Tint.caution : .secondary)
             }
-            .padding(Space.m)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .cardSurface(tint: item.status == "waiting" ? Tint.caution : nil)
+            .waitingCard(item.status == "waiting", tint: Tint.caution)
         case .plan:
             PlanItemCard(item: item, preparedSegments: prepared.segments, actions: actions, onLayoutChange: onLayoutChange)
-        case .checkpoint:
-            CheckpointRow(item: item, actions: actions, onLayoutChange: onLayoutChange)
         case .subagent:
             SubagentRow(item: item, actions: actions, onLayoutChange: onLayoutChange)
         case .error:
             VStack(alignment: .leading, spacing: Space.s) {
                 Label(item.title, systemImage: "exclamationmark.triangle.fill")
-                    .font(TypeRole.rowTitle)
+                    .font(TypeRole.step)
                     .foregroundStyle(Tint.danger)
                     .selectableText()
                 if item.canRetry {
@@ -1636,106 +1740,10 @@ struct ItemRow: View, @MainActor Equatable {
     /// Long output shows its end; this shows all of it.
     private var showAll: some View {
         Button { actions.send(.expandItem(id: item.id)) } label: { Text("Show All").tapTarget() }
-            .font(TypeRole.meta)
+            .font(TypeRole.note)
             .buttonStyle(.borderless)
     }
 
-}
-
-struct CheckpointRow: View {
-    let item: ItemView
-    let actions: TranscriptActions
-    var onLayoutChange: (() -> Void)? = nil
-    @Environment(\.openDiff) private var openDiff
-    @State private var confirmRevert = false
-    /// The turn's files are listed.
-    @State private var expanded = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: Space.s) {
-                if let cp = item.checkpoint, !cp.files.isEmpty {
-                    Button {
-                        withAnimation(.snappy) { expanded.toggle() }
-                        onLayoutChange?()
-                    } label: {
-                        HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-                            DisclosureChevron(open: expanded)
-                            title(cp)
-                        }
-                        .cardRowInset()
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(item.title), ^[\(cp.files.count) file](inflect: true) changed")
-                    .accessibilityHint(expanded ? "Hides the files" : "Lists the files")
-                } else {
-                    HStack(alignment: .firstTextBaseline, spacing: Space.s) { title(item.checkpoint) }
-                        .padding(.vertical, Space.m)
-                }
-                Spacer()
-                if let cp = item.checkpoint {
-                    if cp.filesChanged > 0 {
-                        Button { showDiff(cp) } label: { Text("View Diff").tapTarget() }
-                            .linkButton()
-                            // On one line: the title gives way (it truncates) before a
-                            // button wraps.
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
-                    if cp.canRevert {
-                        Button { confirmRevert = true } label: { Text("Revert to Here").tapTarget() }
-                            .linkButton()
-                            .lineLimit(1)
-                            .fixedSize()
-                            .confirmationDialog("Revert files and the conversation to \(cp.label)?", isPresented: $confirmRevert) {
-                                Button("Revert", role: .destructive) { actions.send(.revert(checkpointId: cp.id)) }
-                            } message: {
-                                Text("Later changes and messages are discarded.")
-                            }
-                    }
-                }
-            }
-            if expanded, let cp = item.checkpoint {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(cp.files, id: \.path) { file in
-                        Button { showDiff(cp) } label: {
-                            HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-                                Image(systemName: "doc").foregroundStyle(.secondary).font(TypeRole.meta)
-                                FileChangeRow(path: file.path, added: Int(file.insertions), removed: Int(file.deletions))
-                            }
-                            .padding(.vertical, Space.xxs)
-                            .contentShape(Rectangle())
-                            .tapTarget()
-                        }
-                        .buttonStyle(.plain)
-                        .help("Show the turn's diff")
-                        .accessibilityLabel("\(file.path), \(file.insertions) added, \(file.deletions) removed")
-                    }
-                }
-                .padding(.leading, Space.disclosureIndent)
-                .padding(.bottom, Space.m)
-                .transition(.opacity)
-            }
-        }
-        .padding(.horizontal, Space.m)
-        .cardSurface()
-    }
-
-    @ViewBuilder private func title(_ cp: CheckpointView?) -> some View {
-        Image(systemName: "flag.checkered").font(IconRole.row).foregroundStyle(.secondary).iconColumn()
-        Text(item.title).font(TypeRole.rowTitle).lineLimit(1)
-        // A turn that changed nothing has no counts or diff to show.
-        if let cp, cp.filesChanged > 0 {
-            Text("+\(cp.additions) −\(cp.deletions)").font(TypeRole.meta.monospacedDigit()).foregroundStyle(.secondary)
-        }
-    }
-
-    /// The turn's diff: the Mac's side panel, the iPhone's diff screen.
-    private func showDiff(_ cp: CheckpointView) {
-        actions.send(.selectDiffSource(source: cp.diffSource.isEmpty ? "turn:\(cp.turnCount)" : cp.diffSource))
-        actions.send(.showPanel(tab: "diff"))
-        openDiff()
-    }
 }
 
 /// A step of the agent's work as one line: what it did, to what, and how it
@@ -1749,6 +1757,7 @@ struct StepRow: View {
     var onLayoutChange: (() -> Void)? = nil
     @State private var expanded: Bool?
     @Environment(\.core) private var core
+    @Environment(\.inSideChat) private var inSideChat
     @Environment(\.colorScheme) private var colorScheme
 
     private var item: ItemView { prepared.item }
@@ -1776,17 +1785,16 @@ struct StepRow: View {
                 // What the agent looked at shows without opening the step.
                 MessageImages(images: item.images, single: 120)
                     .padding(.leading, Space.disclosureIndent)
-                    .padding(.bottom, Space.m)
+                    .padding(.vertical, Space.xs)
             }
             if isOpen {
                 details
+                    .stepDetails()
                     .padding(.leading, Space.disclosureIndent)
-                    .padding(.bottom, Space.m)
+                    .padding(.vertical, Space.xs)
                     .transition(.opacity)
             }
         }
-        .padding(.horizontal, Space.m)
-        .cardSurface()
     }
 
     private func header(open: Bool?) -> some View {
@@ -1796,7 +1804,7 @@ struct StepRow: View {
             Image(systemName: StepRow.symbol(item.icon, kind: item.kind.wire)).font(IconRole.row).foregroundStyle(iconTint).iconColumn()
             line(open: open ?? false)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if item.kind == "file_change", let artifactId = item.artifactId, !item.streaming {
+            if !inSideChat, item.kind == "file_change", let artifactId = item.artifactId, !item.streaming {
                 Button {
                     actions.send(.openArtifact(threadId: core?.view.threadId ?? "", artifactId: artifactId, version: item.artifactVersion > 0 ? item.artifactVersion : nil, dark: colorScheme == .dark))
                 } label: {
@@ -1813,7 +1821,7 @@ struct StepRow: View {
             // The exit badge says "exit 101" itself.
             if !item.badge.isEmpty, item.badge != exitCode.map({ "exit \($0)" }) {
                 Text(item.badge)
-                    .font(TypeRole.meta.monospacedDigit())
+                    .font(TypeRole.note.monospacedDigit())
                     .foregroundStyle(item.badgeTone == "failed" ? AnyShapeStyle(Tint.danger) : AnyShapeStyle(.secondary))
                     .lineLimit(1)
                     .fixedSize()
@@ -1821,7 +1829,7 @@ struct StepRow: View {
             // A quiet check for success (as on Android and desktop); a pill only when it failed.
             if exitCode == 0 {
                 Image(systemName: "checkmark")
-                    .font(TypeRole.meta)
+                    .font(TypeRole.note)
                     .foregroundStyle(.secondary)
                     .help("Exited successfully")
                     .accessibilityLabel("Exited successfully")
@@ -1835,7 +1843,7 @@ struct StepRow: View {
             }
             StatusDot(status: item.status)
         }
-        .cardRowInset()
+        .stepRow()
         .accessibilityElement(children: .combine)
     }
 
@@ -1845,19 +1853,19 @@ struct StepRow: View {
         let dimmed = item.status == "interrupted"
         HStack(alignment: .firstTextBaseline, spacing: Space.xs) {
             if !item.verb.isEmpty {
-                Text(item.verb).font(TypeRole.rowTitle.weight(.medium)).foregroundStyle(dimmed ? .secondary : .primary)
+                Text(item.verb).font(TypeRole.step.weight(.medium)).foregroundStyle(dimmed ? .secondary : .primary)
                     .lineLimit(1).fixedSize()
             }
             if !title.isEmpty || item.verb.isEmpty {
                 Text(title.isEmpty ? "…" : title)
-                    .font(item.mono ? TypeRole.mono : TypeRole.rowTitle)
+                    .font(item.mono ? TypeRole.stepMono : TypeRole.step)
                     .foregroundStyle(item.verb.isEmpty && !dimmed ? .primary : .secondary)
                     .lineLimit(open ? 4 : 1)
                     .truncationMode(item.icon == "command" ? .tail : .middle)
                     .layoutPriority(1)
             }
             if !item.subtitle.isEmpty {
-                Text(item.subtitle).font(TypeRole.meta).foregroundStyle(.tertiary).lineLimit(1)
+                Text(item.subtitle).font(TypeRole.note).foregroundStyle(.tertiary).lineLimit(1)
             }
         }
     }
@@ -1874,9 +1882,9 @@ struct StepRow: View {
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: Space.m, verticalSpacing: Space.xs) {
                     ForEach(Array(item.fields.enumerated()), id: \.offset) { _, field in
                         GridRow {
-                            Text(field.label).font(TypeRole.meta).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+                            Text(field.label).font(TypeRole.note).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
                             Text(field.value)
-                                .font(field.mono ? TypeRole.monoSmall : TypeRole.meta)
+                                .font(field.mono ? TypeRole.monoSmall : TypeRole.note)
                                 .lineLimit(item.truncated ? 12 : nil)
                                 .textSelection(.enabled)
                         }
@@ -1889,7 +1897,7 @@ struct StepRow: View {
                         if let url = URL(string: link.url) {
                             Link(destination: url) {
                                 HStack(alignment: .firstTextBaseline, spacing: Space.s) {
-                                    Text(link.title).font(TypeRole.meta).lineLimit(1)
+                                    Text(link.title).font(TypeRole.note).lineLimit(1)
                                     Text(link.host).font(TypeRole.metaSmall).foregroundStyle(.secondary).lineLimit(1)
                                 }
                             }
@@ -1902,10 +1910,11 @@ struct StepRow: View {
                 MarkdownBlocks(preparedSegments: prepared.segments, blockCount: item.blocks.count, selectable: true, streaming: false, onLayoutChange: onLayoutChange)
             }
             if let diff = item.diff {
-                // Long lines scroll sideways rather than widening the card.
-                ScrollView(.horizontal, showsIndicators: false) {
-                    DiffFileBody(file: diff)
-                }
+                #if os(macOS)
+                DiffFileBody(file: diff, maxHeight: 280, showStickyHunk: false)
+                #else
+                DiffFileBody(file: diff)
+                #endif
             }
             if let output = item.output, !output.isEmpty {
                 if !item.fields.isEmpty || !item.text.isEmpty { Divider() }
@@ -1929,11 +1938,11 @@ struct StepRow: View {
                     Text(output).font(TypeRole.monoSmall).lineLimit(item.truncated ? 40 : nil).selectable(limited: item.truncated)
                 }
             } else if item.kind == "command", item.status == "running" {
-                Text("Running…").font(TypeRole.meta).foregroundStyle(.secondary)
+                Text("Running…").font(TypeRole.note).foregroundStyle(.secondary)
             }
             if item.truncated {
                 Button { actions.send(.expandItem(id: item.id)) } label: { Text("Show All").tapTarget() }
-                    .font(TypeRole.meta)
+                    .font(TypeRole.note)
                     .buttonStyle(.borderless)
             }
         }
@@ -2003,26 +2012,24 @@ struct Collapsible<Content: View>: View {
                     DisclosureChevron(open: isOpen)
                     Image(systemName: icon).font(IconRole.row).foregroundStyle(statusColor).iconColumn()
                     Text(title.isEmpty ? "…" : title)
-                        .font(monospaced ? TypeRole.mono : TypeRole.rowTitle)
-                        .foregroundStyle(status == "interrupted" ? .secondary : .primary)
+                        .font(monospaced ? TypeRole.stepMono : TypeRole.step)
+                        .foregroundStyle(.secondary)
                         .lineLimit(isOpen ? 4 : 1)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    if let trailing { Text(trailing).font(TypeRole.meta.monospacedDigit()).foregroundStyle(.secondary) }
+                    if let trailing { Text(trailing).font(TypeRole.note.monospacedDigit()).foregroundStyle(.secondary) }
                     StatusDot(status: status)
                 }
-                .cardRowInset()
+                .stepRow()
             }
             .buttonStyle(.plain)
             if isOpen {
                 // Under the header's icon, not its chevron.
                 content()
                     .padding(.leading, Space.disclosureIndent)
-                    .padding(.bottom, Space.m)
+                    .padding(.vertical, Space.xs)
                     .transition(.opacity)
             }
         }
-        .padding(.horizontal, Space.m)
-        .cardSurface()
     }
 
     private var statusColor: Color {
@@ -2140,13 +2147,7 @@ struct ApprovalBar: View {
                         Text(shown.request.prompt).font(shown.request.kind == "command" ? .system(.body, design: .monospaced) : .body).textSelection(.enabled)
                         if let detail = shown.request.detail { Text(detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
                         ForEach(shown.request.files, id: \.path) { file in
-                            VStack(alignment: .leading, spacing: Space.xs) {
-                                Text(file.path).font(TypeRole.monoSmall.weight(.semibold))
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    DiffFileBody(file: file)
-                                }
-                                .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: Radius.chip, style: .continuous))
-                            }
+                            approvalFileRow(file)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2162,15 +2163,29 @@ struct ApprovalBar: View {
         }
     }
 
+    private func approvalFileRow(_ file: DiffFileView) -> some View {
+        VStack(alignment: .leading, spacing: Space.xs) {
+            Text(file.path).font(TypeRole.monoSmall.weight(.semibold))
+            Group {
+                #if os(macOS)
+                DiffFileBody(file: file, maxHeight: 280, showStickyHunk: false)
+                #else
+                DiffFileBody(file: file)
+                #endif
+            }
+            .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: Radius.chip, style: .continuous))
+        }
+    }
+
     /// A question the agent asked: answered by the next message.
     private func question(_ request: RequestView) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: Space.m) {
             Image(systemName: "questionmark.bubble.fill").font(IconRole.row).foregroundStyle(Tint.question).iconColumn().accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Space.tight) {
-                Text("Question").font(TypeRole.meta.bold()).foregroundStyle(.secondary)
+                Text("Question").font(TypeRole.note.bold()).foregroundStyle(.secondary)
                 Text(request.prompt).font(.callout).textSelection(.enabled)
-                if let detail = request.detail { Text(detail).font(TypeRole.meta).foregroundStyle(.secondary) }
-                Text("Answer in the message box below.").font(TypeRole.meta).foregroundStyle(.secondary)
+                if let detail = request.detail { Text(detail).font(TypeRole.note).foregroundStyle(.secondary) }
+                Text("Answer in the message box below.").font(TypeRole.note).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
             Button("Skip") { core.update(.respond(requestId: request.id, decision: "decline")) }
@@ -2183,21 +2198,21 @@ struct ApprovalBar: View {
         HStack(alignment: .firstTextBaseline, spacing: Space.m) {
             Image(systemName: "hand.raised.fill").font(IconRole.row).foregroundStyle(Tint.caution).iconColumn().accessibilityHidden(true)
             VStack(alignment: .leading, spacing: Space.xxs) {
-                Text(kindLabel(request.kind)).font(TypeRole.meta.bold()).foregroundStyle(.secondary)
+                Text(kindLabel(request.kind)).font(TypeRole.note.bold()).foregroundStyle(.secondary)
                 Text(request.prompt)
-                    .font(request.kind == "command" ? TypeRole.mono : .callout)
+                    .font(request.kind == "command" ? TypeRole.stepMono : .callout)
                     .lineLimit(6)
                     .selectable(limited: true)
                 if let detail = request.detail {
-                    Text(detail).font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(3)
+                    Text(detail).font(TypeRole.note).foregroundStyle(.secondary).lineLimit(3)
                 }
                 if !request.files.isEmpty {
                     // An edit: what it would change, before saying yes.
                     Button { showing = request } label: { Text("Review Changes (^[\(request.files.count) file](inflect: true))").tapTarget() }
-                        .font(TypeRole.meta.weight(.semibold))
+                        .font(TypeRole.note.weight(.semibold))
                         .buttonStyle(.borderless)
                 } else if request.prompt.count > 240 || request.prompt.filter({ $0 == "\n" }).count > 5 || (request.detail?.count ?? 0) > 160 {
-                    Button { showing = request } label: { Text("Show All").tapTarget() }.font(TypeRole.meta).buttonStyle(.borderless)
+                    Button { showing = request } label: { Text("Show All").tapTarget() }.font(TypeRole.note).buttonStyle(.borderless)
                 }
             }
         }
@@ -2284,12 +2299,12 @@ struct QuestionForm: View {
                 VStack(alignment: .leading, spacing: Space.s) {
                     HStack(spacing: Space.xs) {
                         Image(systemName: "questionmark.bubble.fill").foregroundStyle(Tint.question).accessibilityHidden(true)
-                        Text(q.header.isEmpty ? "Question" : q.header).font(TypeRole.meta.bold()).foregroundStyle(.secondary)
-                        if q.multiSelect { Text("· choose any").font(TypeRole.meta).foregroundStyle(.secondary) }
+                        Text(q.header.isEmpty ? "Question" : q.header).font(TypeRole.note.bold()).foregroundStyle(.secondary)
+                        if q.multiSelect { Text("· choose any").font(TypeRole.note).foregroundStyle(.secondary) }
                         Spacer(minLength: 0)
                         if paged {
                             Text("\(current + 1)/\(request.questions.count)")
-                                .font(TypeRole.meta.monospacedDigit().weight(.semibold))
+                                .font(TypeRole.note.monospacedDigit().weight(.semibold))
                                 .foregroundStyle(.secondary)
                                 .accessibilityLabel("Question \(current + 1) of \(request.questions.count)")
                         }
@@ -2391,12 +2406,12 @@ struct QuestionForm: View {
                 VStack(alignment: .leading, spacing: Space.xxs) {
                     Text(option.label).font(.callout).foregroundStyle(.primary)
                     if !option.description.isEmpty, option.description != option.label {
-                        Text(option.description).font(TypeRole.meta).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+                        Text(option.description).font(TypeRole.note).foregroundStyle(.secondary).multilineTextAlignment(.leading)
                     }
                 }
                 Spacer(minLength: 0)
                 if let number, !Platform.isPhone {
-                    Text("\(number)").font(TypeRole.meta.monospacedDigit()).foregroundStyle(.tertiary).accessibilityHidden(true)
+                    Text("\(number)").font(TypeRole.note.monospacedDigit()).foregroundStyle(.tertiary).accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, Space.m)
@@ -2433,7 +2448,7 @@ struct FindBar: View {
                 .onChange(of: query) { _, q in core.update(.findInThread(query: q)) }
             if !find.query.isEmpty {
                 Text(find.total == 0 ? "No matches" : "\(find.active) of \(find.total)")
-                    .font(TypeRole.meta.monospacedDigit())
+                    .font(TypeRole.note.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
             Button { core.update(.findNext(forward: false)) } label: { Image(systemName: "chevron.up") }
@@ -2503,6 +2518,14 @@ struct MarkdownBlocks: View {
         self.beforeOpenArtifact = beforeOpenArtifact
     }
 
+    /// The gap over a segment. Text has its line spacing under its last line too,
+    /// as TextKit gives it.
+    private func gap(before position: Int) -> CGFloat {
+        let previous = segments[position - 1].kind
+        let gap = Prose.gap(after: previous, before: segments[position].kind)
+        return ["paragraph", "heading", "list_item", "quote"].contains(previous) ? gap + Prose.lineSpacing : gap
+    }
+
     /// Whether the caret can sit at the end of the last block's text.
     static func caretInline(_ blocks: [MarkdownBlock]) -> Bool {
         guard let last = blocks.last else { return false }
@@ -2510,8 +2533,9 @@ struct MarkdownBlocks: View {
     }
 
     var body: some View {
-        let content = VStack(alignment: .leading, spacing: Space.m) {
-            ForEach(segments) { segment in
+        let content = VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(segments.enumerated()), id: \.element.id) { position, segment in
+                if position > 0 { Color.clear.frame(height: gap(before: position)) }
                 switch segment {
                 case .block(let index, let preparedBlock):
                     // Equatable: while a reply streams, its earlier blocks
@@ -2533,12 +2557,45 @@ struct MarkdownBlockView: View, @MainActor Equatable {
     var onLayoutChange: (() -> Void)? = nil
     var beforeOpenArtifact: (() -> Void)? = nil
     @Environment(\.core) private var core
+    @Environment(\.inSideChat) private var inSideChat
     @Environment(\.colorScheme) private var colorScheme
+    #if os(macOS)
+    @Environment(\.proseScale) private var proseScale
+    #endif
 
     private var block: MarkdownBlock { prepared.block }
 
+    #if os(macOS)
+    private var textSize: CGFloat {
+        ((block.kind == "heading" ? Prose.headingSize(level: block.level) : ChatMetrics.body) * proseScale).rounded()
+    }
+    #endif
+
+    private var listIndent: CGFloat {
+        #if os(macOS)
+        (Prose.listIndent * proseScale).rounded()
+        #else
+        Prose.listIndent
+        #endif
+    }
+
+    /// The Mac's sizes follow the transcript's text size; the iPhone's, the system's.
+    private var textFont: Font {
+        let heading = block.kind == "heading"
+        #if os(macOS)
+        return .system(size: textSize, weight: heading ? .semibold : .regular)
+        #else
+        guard heading else { return .body }
+        return switch block.level {
+        case 0, 1: .title2.weight(.semibold)
+        case 2: .title3.weight(.semibold)
+        default: .headline
+        }
+        #endif
+    }
+
     private var openDiagramArtifact: (() -> Void)? {
-        guard let id = block.artifactId, id.hasPrefix("plan-diagram:"), let core, let threadID = core.view.threadId else { return nil }
+        guard !inSideChat, let id = block.artifactId, id.hasPrefix("plan-diagram:"), let core, let threadID = core.view.threadId else { return nil }
         return {
             beforeOpenArtifact?()
             core.update(.openArtifact(threadId: threadID, artifactId: id, version: nil, dark: colorScheme == .dark))
@@ -2551,7 +2608,12 @@ struct MarkdownBlockView: View, @MainActor Equatable {
 
     /// The block's precomputed styled text, with the caret after it while the reply streams.
     private var renderedText: Text {
-        let body = Text(prepared.attributedText)
+        #if os(macOS)
+        let body = Text(proseText(prepared.attributedText, code: .system(size: (textSize * Prose.codeRatio).rounded(), design: .monospaced)))
+        #else
+        // `subheadline` is 0.9 of the body and follows the system's text size with it.
+        let body = Text(block.kind == "heading" ? prepared.attributedText : proseText(prepared.attributedText, code: .system(.subheadline, design: .monospaced)))
+        #endif
         guard caret else { return body }
         let mark = Text(" ▍").foregroundStyle(.tint)
         return Text("\(body)\(mark)")
@@ -2563,12 +2625,10 @@ struct MarkdownBlockView: View, @MainActor Equatable {
             case "heading":
                 renderedText
                     .accessibilityAddTraits(.isHeader)
-                    .frame(maxWidth: Space.readable, alignment: .leading)
-                    .font(block.level <= 1 ? .title2.bold() : block.level == 2 ? .title3.bold() : .headline)
-                    .padding(.top, Space.xs)
+                    .frame(maxWidth: Reading.column, alignment: .leading)
             case "code" where block.fenceClosed && block.language.lowercased() == "mermaid":
                 DiagramPreview(source: block.text, openArtifact: openDiagramArtifact)
-            case let kind where !caret && block.artifactId != nil && ["html_document", "svg_document", "code"].contains(kind):
+            case let kind where !inSideChat && !caret && block.artifactId != nil && ["html_document", "svg_document", "code"].contains(kind):
                 let artifactId = block.artifactId ?? ""
                 let threadId = core?.view.threadId ?? ""
                 ArtifactCard(
@@ -2591,20 +2651,23 @@ struct MarkdownBlockView: View, @MainActor Equatable {
             case "code", "html_source", "html_document", "svg_document":
                 CodeBlock(prepared: prepared, onLayoutChange: onLayoutChange).equatable()
             case "list_item":
-                HStack(alignment: .firstTextBaseline, spacing: Space.s) {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
                     if let checked = block.taskChecked {
                         Image(systemName: checked ? "checkmark.square" : "square")
                             .foregroundStyle(.secondary)
+                            .padding(.trailing, Space.xs)
+                            .frame(minWidth: listIndent, alignment: .leading)
                             .accessibilityLabel(checked ? "Completed" : "Incomplete")
                     } else {
                         Text(block.continuation ? " " : block.ordered ? "\(block.number)." : "•")
                             .foregroundStyle(.secondary).monospacedDigit()
-                            .frame(minWidth: Space.l, alignment: .trailing)
+                            .padding(.trailing, Space.xs)
+                            .frame(minWidth: listIndent, alignment: .leading)
                     }
                     renderedText
                 }
                 .padding(.leading, CGFloat(min(block.level + block.quoteDepth, 6)) * Space.l)
-                .frame(maxWidth: Space.readable, alignment: .leading)
+                .frame(maxWidth: Reading.column, alignment: .leading)
             case "quote":
                 HStack(spacing: Space.s) {
                     Capsule().fill(.tertiary).frame(width: Space.xxs)
@@ -2612,15 +2675,17 @@ struct MarkdownBlockView: View, @MainActor Equatable {
                 }
                 // Nested quotes step in as far as nested list items.
                 .padding(.leading, CGFloat(min(block.quoteDepth > 0 ? block.quoteDepth - 1 : 0, 5)) * Space.l)
-                .frame(maxWidth: Space.readable, alignment: .leading)
+                .frame(maxWidth: Reading.column, alignment: .leading)
             case "rule":
                 Divider().padding(.vertical, Space.xs)
             default:
-                renderedText.frame(maxWidth: Space.readable, alignment: .leading)
+                renderedText.frame(maxWidth: Reading.column, alignment: .leading)
             }
         }
+        .font(textFont)
+        .lineSpacing(Prose.lineSpacing)
         .environment(\.openURL, OpenURLAction { url in
-            if url.scheme == "domovoi-artifact",
+            if !inSideChat, url.scheme == "domovoi-artifact",
                let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
                let path = comps.queryItems?.first(where: { $0.name == "path" })?.value,
                let threadId = core?.view.threadId {
@@ -2780,7 +2845,7 @@ struct CodeBlock: View, @MainActor Equatable {
             .background(.fill.tertiary)
             ScrollView(.horizontal) {
                 Text(shown)
-                    .font(TypeRole.mono)
+                    .font(Reading.codeFont)
                     .fixedSize()
                     .padding(Space.m)
             }
@@ -2792,7 +2857,7 @@ struct CodeBlock: View, @MainActor Equatable {
                     onLayoutChange?()
                 } label: {
                     Label(expanded ? "Show less" : "Show all \(lineCount) lines", systemImage: expanded ? "chevron.up" : "chevron.down")
-                        .font(TypeRole.meta.weight(.medium))
+                        .font(TypeRole.note.weight(.medium))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, Space.tight)
                         .contentShape(Rectangle())
@@ -2816,13 +2881,103 @@ struct CodeBlock: View, @MainActor Equatable {
 
 // MARK: - Diffs
 
+/// One file's diff. Long lines scroll sideways rather than widening what holds
+/// it; give it the width, not a scroll view around it (the Mac's view has its
+/// own, and inside another it doesn't know how wide to be).
 struct DiffFileBody: View {
     let file: DiffFileView
-    /// "Ask About This Line" on a line's long press (instead of selecting text).
+    /// "Ask About This Line" on a line's long press / context menu.
     var onLine: ((DiffLineView) -> Void)?
+    var wraps: Bool = false
+    var onFetchLfs: (() -> Void)? = nil
+    var onOpenInFiles: (() -> Void)? = nil
+    #if os(macOS)
+    var maxHeight: CGFloat? = 600
+    var compactSingleGutter: Bool = true
+    var showStickyHunk: Bool = true
+    var findTrigger: Int = 0
+    var jumpHunkTrigger: (id: Int, delta: Int) = (0, 0)
+    var showAllLines: Bool = false
+    var onAskSelection: ((String, DiffLineView?) -> Void)? = nil
+    var onExpandContext: (() -> Void)? = nil
+    var canExpandContext: Bool = false
+    #endif
 
     var body: some View {
+        #if os(macOS)
         VStack(alignment: .leading, spacing: 0) {
+            if let images = file.images {
+                DiffImagePreview(
+                    path: file.path,
+                    change: file.change,
+                    images: images,
+                    showCompareModes: false,
+                    maxImageHeight: 280,
+                    onFetchLfs: onFetchLfs,
+                    onOpenInFiles: onOpenInFiles
+                )
+                if !file.hunks.isEmpty {
+                    Divider()
+                }
+            }
+            if !file.hunks.isEmpty {
+                NativeDiffView(
+                    file: file,
+                    maxHeight: maxHeight,
+                    wraps: wraps,
+                    compactSingleGutter: compactSingleGutter,
+                    showStickyHunk: showStickyHunk,
+                    findTrigger: findTrigger,
+                    jumpHunkTrigger: jumpHunkTrigger,
+                    showAllLines: showAllLines,
+                    onAskLine: onLine,
+                    onAskSelection: onAskSelection,
+                    onExpandContext: onExpandContext,
+                    canExpandContext: canExpandContext
+                )
+            }
+        }
+        #else
+        VStack(alignment: .leading, spacing: 0) {
+            if let images = file.images {
+                DiffImagePreview(
+                    path: file.path,
+                    change: file.change,
+                    images: images,
+                    showCompareModes: false,
+                    maxImageHeight: 260,
+                    onFetchLfs: onFetchLfs,
+                    onOpenInFiles: onOpenInFiles
+                )
+                if !file.hunks.isEmpty {
+                    Divider()
+                }
+            }
+            if !file.hunks.isEmpty {
+                if wraps {
+                    lines
+                } else {
+                    ScrollView(.horizontal) {
+                        lines.fixedSize(horizontal: true, vertical: false)
+                    }
+                    .defaultScrollAnchor(.leading)
+                }
+            }
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    private var maxLineNumber: UInt32 {
+        file.hunks.lazy
+            .flatMap(\.lines)
+            .compactMap { max($0.oldLine ?? 0, $0.newLine ?? 0) }
+            .max() ?? 1
+    }
+
+    private var lines: some View {
+        let digits = max(String(maxLineNumber).count, 2)
+        return VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(file.hunks.enumerated()), id: \.offset) { _, hunk in
                 if !hunk.header.isEmpty {
                     Text(hunk.header)
@@ -2835,19 +2990,20 @@ struct DiffFileBody: View {
                 }
                 ForEach(Array(hunk.lines.enumerated()), id: \.offset) { _, line in
                     if let onLine, line.kind != .note {
-                        DiffLineRow(line: line)
+                        DiffLineRow(line: line, wraps: wraps, digits: digits)
                             .contextMenu {
                                 Button("Ask About This Line", systemImage: "text.bubble") { onLine(line) }
                                 Button("Copy Line", systemImage: "doc.on.doc") { Platform.copy(line.text) }
                             }
                     } else {
-                        DiffLineRow(line: line)
+                        DiffLineRow(line: line, wraps: wraps, digits: digits)
                     }
                 }
             }
         }
         .modifier(SelectableUnless(off: onLine != nil))
     }
+    #endif
 }
 
 /// Text selection, unless long presses do something else.
@@ -2859,11 +3015,137 @@ private struct SelectableUnless: ViewModifier {
     }
 }
 
+#if os(iOS)
+private enum DiffLineText {
+    static func styled(line: DiffLineView, fontSize: CGFloat, isDark: Bool) -> AttributedString {
+        let display = expandTabs(line.text)
+        guard !display.isEmpty else { return AttributedString("") }
+        guard line.kind != .note else {
+            var a = AttributedString(display)
+            a.foregroundColor = .secondary
+            return a
+        }
+        let hasSyntax = !line.syntax.isEmpty
+        let hasWords = !line.words.isEmpty && (line.kind == .add || line.kind == .del)
+        guard hasSyntax || hasWords else {
+            return AttributedString(display)
+        }
+        // Work on original line text (before tab expansion) so UTF-8 span offsets stay exact.
+        let ns = NSMutableAttributedString(string: line.text)
+        let u8Map = UTF8OffsetMap(line.text)
+        ns.beginEditing()
+        if hasSyntax {
+            let baseFont = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+            let italicFont = baseFont.fontDescriptor.withSymbolicTraits(.traitItalic)
+                .map { UIFont(descriptor: $0, size: fontSize) } ?? baseFont
+            for span in line.syntax {
+                guard let kindKey = syntaxKey(span.kind),
+                      let color = CodeHighlight.uiColor(kindKey),
+                      let range = u8Map.nsRange(start: Int(span.start), end: Int(span.end)),
+                      range.length > 0 else { continue }
+                ns.addAttribute(.foregroundColor, value: color, range: range)
+                if span.kind == .comment {
+                    ns.addAttribute(.font, value: italicFont, range: range)
+                }
+            }
+        }
+        if hasWords {
+            let wordBg = (line.kind == .add ? UIColor.systemGreen : UIColor.systemRed)
+                .withAlphaComponent(isDark ? 0.34 : 0.26)
+            for span in line.words {
+                guard let range = u8Map.nsRange(start: Int(span.start), end: Int(span.end)),
+                      range.length > 0 else { continue }
+                ns.addAttribute(.backgroundColor, value: wordBg, range: range)
+            }
+        }
+        ns.endEditing()
+        let out = (try? AttributedString(ns, including: \.uiKit)) ?? AttributedString(line.text)
+        return line.text.contains("\t") ? replaceTabs(in: out) : out
+    }
+
+    private static func syntaxKey(_ kind: SyntaxKind) -> String? {
+        switch kind {
+        case .plain: nil
+        case .comment: "comment"
+        case .string: "string"
+        case .keyword: "keyword"
+        case .number: "number"
+        case .type: "type"
+        case .function: "function"
+        }
+    }
+
+    private static func expandTabs(_ text: String) -> String {
+        text.contains("\t") ? text.replacingOccurrences(of: "\t", with: "    ") : text
+    }
+
+    private static func replaceTabs(in attr: AttributedString) -> AttributedString {
+        var result = attr
+        while let range = result.characters.firstIndex(of: "\t") {
+            let next = result.index(afterCharacter: range)
+            result.replaceSubrange(range..<next, with: AttributedString("    "))
+        }
+        return result
+    }
+
+    private struct UTF8OffsetMap {
+        private let u8: [Int]
+        private let u16: [Int]
+        private let totalU8: Int
+        private let totalU16: Int
+
+        init(_ s: String) {
+            var a = [0]
+            var b = [0]
+            a.reserveCapacity(s.utf8.count + 1)
+            b.reserveCapacity(s.utf8.count + 1)
+            var bytes = 0
+            var units = 0
+            for scalar in s.unicodeScalars {
+                bytes += scalar.utf8.count
+                units += scalar.utf16.count
+                a.append(bytes)
+                b.append(units)
+            }
+            u8 = a
+            u16 = b
+            totalU8 = bytes
+            totalU16 = units
+        }
+
+        func nsRange(start: Int, end: Int) -> NSRange? {
+            let s = max(0, min(start, totalU8))
+            let e = max(s, min(end, totalU8))
+            guard s < e else { return nil }
+            let ls = offset(s)
+            let le = offset(e)
+            return ls < le ? NSRange(location: ls, length: le - ls) : nil
+        }
+
+        private func offset(_ target: Int) -> Int {
+            if totalU8 == totalU16 { return target }
+            var lo = 0
+            var hi = u8.count - 1
+            while lo <= hi {
+                let mid = (lo + hi) >> 1
+                let val = u8[mid]
+                if val == target { return u16[mid] }
+                if val < target { lo = mid + 1 } else { hi = mid - 1 }
+            }
+            return u16[max(0, min(hi, u16.count - 1))]
+        }
+    }
+}
+#endif
+
 struct DiffLineRow: View {
     let line: DiffLineView
+    var wraps: Bool = false
+    var digits: Int = 3
     /// Number columns that grow with the text.
-    @ScaledMetric(relativeTo: .caption) private var gutter: CGFloat = 38
-    @ScaledMetric(relativeTo: .caption) private var markerWidth: CGFloat = 16
+    @ScaledMetric(relativeTo: .caption) private var digitWidth: CGFloat = 8
+    @ScaledMetric(relativeTo: .caption) private var markerWidth: CGFloat = 14
+    @Environment(\.colorScheme) private var colorScheme
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var widthClass
     /// A phone: one number column (the new line's, or the old one for a
@@ -2873,19 +3155,43 @@ struct DiffLineRow: View {
     private let oneGutter = false
     #endif
 
+    private var colWidth: CGFloat { CGFloat(max(digits, 2)) * digitWidth + 6 }
+
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(alignment: .top, spacing: 0) {
             if oneGutter {
-                Text((line.newLine ?? line.oldLine).map(String.init) ?? "").frame(width: gutter, alignment: .trailing)
+                Text((line.newLine ?? line.oldLine).map(String.init) ?? "")
+                    .frame(width: colWidth, alignment: .trailing)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
             } else {
-                Text(line.oldLine.map(String.init) ?? "").frame(width: gutter, alignment: .trailing)
-                Text(line.newLine.map(String.init) ?? "").frame(width: gutter, alignment: .trailing)
+                Text(line.oldLine.map(String.init) ?? "")
+                    .frame(width: colWidth, alignment: .trailing)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Text(line.newLine.map(String.init) ?? "")
+                    .frame(width: colWidth, alignment: .trailing)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
             }
-            Text(marker).frame(width: markerWidth)
+            Text(marker)
+                .frame(width: markerWidth)
+                .foregroundStyle(markerColor)
+            #if os(iOS)
+            let styled = DiffLineText.styled(line: line, fontSize: 12, isDark: colorScheme == .dark)
+            if wraps {
+                Text(styled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Text(styled)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            #else
             Text(line.text).fixedSize()
+            #endif
             Spacer(minLength: 0)
         }
+        .padding(.vertical, 0.5)
         .font(TypeRole.code)
         .foregroundStyle(line.kind == .note ? Color.secondary : Color.primary)
         .background(background)
@@ -2899,10 +3205,18 @@ struct DiffLineRow: View {
         }
     }
 
+    private var markerColor: Color {
+        switch line.kind {
+        case .add: return Tint.diffAdd
+        case .del: return Tint.diffDel
+        case .ctx, .note: return .secondary
+        }
+    }
+
     private var background: Color {
         switch line.kind {
-        case .add: return Tint.diffAdd.opacity(0.14)
-        case .del: return Tint.diffDel.opacity(0.14)
+        case .add: return Tint.diffAdd.opacity(colorScheme == .dark ? 0.14 : 0.11)
+        case .del: return Tint.diffDel.opacity(colorScheme == .dark ? 0.14 : 0.11)
         case .ctx, .note: return .clear
         }
     }
@@ -2941,7 +3255,7 @@ private struct CommandOutputTail: View {
             }
             if all.count > Self.lines {
                 Button { showing = true } label: { Text("Open Output (\(all.count) lines)").tapTarget() }
-                    .font(TypeRole.meta)
+                    .font(TypeRole.note)
                     .buttonStyle(.borderless)
             }
         }

@@ -91,7 +91,8 @@ pub struct TurnInput {
     /// With `fork` of an OpenCode session: the prompt of the source's next run
     /// after the fork point, which OpenCode's fork copies history before;
     /// `None` to copy all of it. Of Claude's (through its adapter): the
-    /// cursor before that run's message, the same way.
+    /// cursor before that run's message, the same way. Of Antigravity's: the
+    /// place where the forked run itself ended, which its copy ends with.
     pub fork_before: Option<String>,
     /// The thread the turn is for (its agent's MCP session).
     pub thread_id: String,
@@ -102,9 +103,25 @@ pub struct TurnInput {
     /// by itself, which Claude runs on API billing only, and Codex too
     /// unless settings let a ChatGPT plan pay for it.
     pub attended: bool,
+    /// Nobody attends it, but a person let what sent it use their claude.ai
+    /// plan (`Run::plan_allowed`).
+    pub plan_allowed: bool,
+    /// The folder holds a fork's code nobody has trusted (`folder_trust`):
+    /// Claude does not load its hooks, skills, MCP servers and `CLAUDE.md`.
+    pub untrusted_folder: bool,
+    /// The run is on another account than its thread, which pays for it.
+    pub paid_by_other: bool,
     pub imported_opencode: bool,
     /// The MCP servers and skill switches the user gives the thread.
     pub tools: Arc<crate::agent_tools::ThreadTools>,
+}
+
+impl TurnInput {
+    /// Whether settings that let a claude.ai plan pay for what a person
+    /// sends let it pay for this turn.
+    pub fn on_plan(&self) -> bool {
+        self.attended || self.plan_allowed
+    }
 }
 
 pub struct Host {
@@ -413,6 +430,58 @@ impl Host {
         }
     }
 
+    /// Updates a background command's `CommandExecutionItem` when it finishes between turns.
+    fn background_command_finished(
+        &self,
+        thread_id: &str,
+        native_id: &str,
+        output: Option<String>,
+        exit_code: Option<i64>,
+        failed: bool,
+    ) {
+        use domovoi_model::typed::{TurnItem, TurnItemStatus};
+        let store = self.orch.store();
+        let target_id = store
+            .records::<TurnItem>(thread_id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|item| {
+                matches!(&**item, TurnItem::CommandExecution(_))
+                    && item.native_item_ref().and_then(|r| r.native_id.as_deref())
+                        == Some(native_id)
+            })
+            .map(|item| item.id().as_str().to_owned());
+        let Some(target_id) = target_id else { return };
+        let now = Timestamp::from(crate::time_fmt::iso_now());
+        let written = store.update_record_if(
+            thread_id,
+            &target_id,
+            &Default::default(),
+            |item: &mut TurnItem| {
+                let TurnItem::CommandExecution(cmd) = item else {
+                    return false;
+                };
+                if let Some(output) = output {
+                    cmd.output = Some(output);
+                }
+                if let Some(code) = exit_code {
+                    cmd.exit_code = Some(code);
+                }
+                cmd.status = if failed {
+                    TurnItemStatus::Failed
+                } else {
+                    TurnItemStatus::Completed
+                };
+                cmd.completed_at = Some(now.clone());
+                cmd.updated_at = now.clone();
+                true
+            },
+        );
+        if let Err(e) = written {
+            tracing::error!(%thread_id, %native_id, "could not record background command exit: {e}");
+        }
+    }
+
     /// Opens a run for a turn the agent of `thread_id` began by itself.
     /// `Ok(false)`: the thread has a run, which shows it.
     async fn agent_began(
@@ -420,7 +489,7 @@ impl Host {
         thread_id: &str,
         instance: &str,
         text: String,
-        attended: bool,
+        behind: crate::claude_acp::background::Behind,
     ) -> Result<bool, String> {
         let thread = self
             .orch
@@ -429,9 +498,23 @@ impl Host {
             .map_err(|e| e.to_string())?
             .filter(|thread| thread.deleted_at.is_none())
             .ok_or("the thread is gone")?;
-        if thread.provider_instance_id.as_str() != instance {
-            return Err("the thread went on to another provider".to_owned());
-        }
+        // Another account than the thread's may have paid for the run it goes on with.
+        let run_on = if thread.provider_instance_id.as_str() == instance {
+            None
+        } else {
+            let runs = self
+                .orch
+                .store()
+                .records::<domovoi_model::typed::Run>(thread_id)
+                .map_err(|e| e.to_string())?;
+            let last = runs
+                .iter()
+                .filter(|run| run.started_at.is_some())
+                .max_by_key(|run| run.ordinal)
+                .filter(|run| run.provider_instance_id.as_str() == instance)
+                .ok_or("the thread went on to another provider")?;
+            Some(last.model_selection.clone())
+        };
         let id = crate::util::new_uuid();
         let mut message = domovoi_model::typed::command::MessageDispatch::new(
             format!("agent-began:{id}"),
@@ -442,7 +525,9 @@ impl Host {
             domovoi_model::typed::CreationSource::Server,
         );
         message.started_by_agent = Some(true);
-        message.attended = attended.then_some(true);
+        message.attended = behind.attended.then_some(true);
+        message.plan_allowed = behind.plan_allowed.then_some(true);
+        message.run_on = run_on;
         match self.orch.dispatch(message.into()).await {
             Ok(_) => Ok(true),
             Err(e)
@@ -590,6 +675,21 @@ impl Host {
             finalize_run(&self.orch, thread_id, &dead_run).await;
         }
         Err(ProviderError::TurnEnded)
+    }
+
+    pub(crate) fn orch(&self) -> &Orchestrator {
+        &self.orch
+    }
+
+    /// Updates a live agent session's recorded cwd when the agent itself
+    /// enters or exits a worktree, keeping the process (and background tasks) alive.
+    pub(crate) async fn set_session_cwd(&self, thread_id: &str, cwd: &str) {
+        if let Some(s) = self.acp.lock().await.get(thread_id) {
+            s.set_cwd(cwd.to_owned());
+        }
+        if let Some(s) = self.pi.lock().await.get(thread_id) {
+            s.set_cwd(cwd.to_owned());
+        }
     }
 
     /// Ends the thread's own agent process (Claude, pi or ACP), if it has one;
@@ -932,6 +1032,12 @@ impl Host {
                 .runs
                 .iter()
                 .find(|r| Some(&r.id) == t.source_point.run_id.as_ref())?;
+            if t.source_provider_instance_id
+                .as_ref()
+                .is_some_and(|i| crate::antigravity::is_instance(i.as_str()))
+            {
+                return crate::orchestration::commands::antigravity_cursor(&source, at);
+            }
             // OpenCode copies a session up to a prompt, Claude's adapter up to
             // the cursor before a message: either way the next run's.
             native_turn_after(
@@ -951,6 +1057,14 @@ impl Host {
                 )
             })
         });
+        // A bot's chat hears of memory changes it did not make; a provider's
+        // own command must stay the first thing in its message.
+        if !text.starts_with('/')
+            && let Some(note) =
+                crate::bots::turn_note(store, thread_id, run.user_message_id.as_str())
+        {
+            text = format!("{note}\n\n{text}");
+        }
         if let Some(schema) = &run.output_schema {
             text = format!("{text}\n\n{}", crate::run_output::instructions(schema));
         }
@@ -995,6 +1109,10 @@ impl Host {
             thread_id: thread_id.to_owned(),
             title: Some(thread.title.clone()),
             attended: run.attended == Some(true),
+            plan_allowed: run.plan_allowed == Some(true),
+            untrusted_folder: false,
+            paid_by_other: run.attended != Some(true)
+                && run.model_selection.instance_id != thread.model_selection.instance_id,
             imported_opencode: thread.history_origin
                 == Some(domovoi_model::typed::HistoryOrigin::V1Import)
                 && thread.id.as_str().starts_with("import:opencode:"),
@@ -1002,6 +1120,7 @@ impl Host {
                 &self.userdata,
                 Some(&thread.project_id),
                 thread.tool_overrides.as_ref(),
+                thread.id.as_str(),
             )),
         })
     }
@@ -1047,7 +1166,7 @@ impl Host {
         }
         let existing = self.pi.lock().await.get(thread_id).cloned();
         if let Some(s) = existing {
-            if s.usable() && s.runtime_mode == input.runtime_mode && s.cwd == input.cwd {
+            if s.usable() && s.runtime_mode == input.runtime_mode && s.cwd() == input.cwd {
                 return Ok(s);
             }
             self.pi.lock().await.remove(thread_id);
@@ -1075,6 +1194,13 @@ impl Host {
         turn: &turn::Turn,
         input: &TurnInput,
     ) -> Result<Arc<acp::AcpSession>, String> {
+        let input = &TurnInput {
+            untrusted_folder: turn.driver == "claudeAgent"
+                && crate::folder_trust::untrusted(self.orch.store().db(), &input.cwd)
+                    .await
+                    .is_some(),
+            ..input.clone()
+        };
         let existing = self.acp.lock().await.get(thread_id).cloned();
         if let Some(s) = existing {
             // Antigravity answers approvals from the runtime mode each turn: a
@@ -1085,7 +1211,7 @@ impl Host {
                 || crate::antigravity::is_instance(input.model_selection.instance_id.as_str())
                 || s.is_claude();
             if s.usable()
-                && s.cwd == input.cwd
+                && s.cwd() == input.cwd
                 && same_mode
                 && s.current()
                 && s.fits(&turn.driver, input)
@@ -1259,6 +1385,7 @@ impl ProviderHost for Host {
             ensure_document_text(&file_attachments(&self.userdata, &message.attachments)).await;
         }
         let mut input = self.input_for(thread_id, &turn.run)?;
+        crate::workspace_identity::ensure_worktree_before_turn(&self.orch, thread_id).await?;
         // An instance that is switched off runs nothing (`crate::provider_switch`).
         let instance = input.model_selection.instance_id.as_str();
         if let Some(reason) =
@@ -1327,7 +1454,7 @@ impl ProviderHost for Host {
                         .get(&thread_id)
                         .filter(|s| s.usable() && s.holds(turn.native_thread_id().as_deref()))
                         .cloned()
-                        .ok_or("Claude Code ended before its work could be shown.")?
+                        .ok_or("The agent ended before its work could be shown.")?
                 } else {
                     self.acp_session(&thread_id, &turn, &input).await?
                 };
@@ -1337,7 +1464,7 @@ impl ProviderHost for Host {
                 this.spawn_turn(thread_id, run_id, async move {
                     let (_, usable) = session.run_turn(turn, input, rx).await;
                     if usable {
-                        // Claude is read between turns too (for others this does nothing).
+                        // Claude and Antigravity are read between turns too (for others this does nothing).
                         session.start_idle_drain();
                     } else {
                         let gone = host.acp.lock().await.remove(&tid);
@@ -1700,7 +1827,7 @@ impl ProviderHost for Host {
                 };
                 self.opencode().await?.rollback(&session, &cut).await?;
             }
-            // ACP has no truncation: the checkpoint restores the files and the
+            // ACP has no truncation (but Antigravity's copies): the checkpoint restores the files and the
             // next turn opens a new agent session (t3code `makeAcpAdapterV2`
             // `rollbackThread`), so the agent no longer remembers what was undone.
             Some(driver @ ("acpRegistry" | "antigravity" | "grok" | "kiro" | "fx")) => {
@@ -1711,8 +1838,32 @@ impl ProviderHost for Host {
                     return Ok(());
                 };
                 let mut pt = ProviderThread::clone(provider_thread);
-                pt.native_thread_ref = None;
-                pt.native_conversation_head_ref = None;
+                // Antigravity goes on in a copy that ends with the last turn
+                // kept, when that turn was this session's and kept its place.
+                let kept = outline
+                    .runs
+                    .iter()
+                    .filter(|run| {
+                        run.ordinal <= after && crate::orchestration::context::forkable(&run.status)
+                    })
+                    .max_by_key(|run| run.ordinal)
+                    .filter(|run| {
+                        driver == "antigravity"
+                            && run.provider_thread_id.as_ref() == Some(&provider_thread.id)
+                    })
+                    .and_then(|run| {
+                        crate::orchestration::commands::antigravity_cursor(&outline, run)
+                    });
+                if kept.is_none() {
+                    pt.native_thread_ref = None;
+                }
+                pt.native_conversation_head_ref = kept.map(|cursor| ProviderRef {
+                    driver: driver.into(),
+                    native_id: Some(cursor),
+                    strength: NativeRefStrength::Weak,
+                    fingerprint: None,
+                    ordinal: None,
+                });
                 pt.status = ProviderThreadStatus::Idle;
                 pt.last_run_ordinal = Some(after);
                 pt.updated_at = Timestamp::from(crate::time_fmt::iso_now());
@@ -1834,6 +1985,7 @@ mod tests {
         store
             .create_project(
                 crate::wire::shell::ProjectShell {
+                    tag_ids: None,
                     id: "p".into(),
                     title: "p".into(),
                     has_custom_title: false,
@@ -1847,6 +1999,7 @@ mod tests {
                     scripts: vec![],
                     pinned_at: None,
                     archived_at: None,
+                    bot_id: None,
                     created_at: "t".into(),
                     updated_at: "t".into(),
                 },

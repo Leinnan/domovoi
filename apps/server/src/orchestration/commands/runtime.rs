@@ -435,6 +435,9 @@ impl Orchestrator {
         if restore_files && thread.worktree_path.is_none() {
             return Err(Refusal::RestoreNeedsWorktree);
         }
+        if restore_files && thread.worktree_adopted == Some(true) {
+            return Err(Refusal::RestoreAdoptedWorktree);
+        }
         // Files go back only where they were taken.
         let scope = outline
             .checkpoints

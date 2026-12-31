@@ -59,7 +59,7 @@ struct WorkingNote: View {
     @ObservedObject var core: Core
 
     var body: some View {
-        if core.view.thread?.working == true { NextMessageNote() }
+        if core.view.page?.working == true { NextMessageNote() }
     }
 }
 
@@ -265,11 +265,40 @@ extension ModelRowView {
     var stableKey: ModelRowKey { ModelRowKey(option) }
 }
 
+/// The models a list offers: the composer's, or a bot's form's.
+struct ModelChoices {
+    let query: String
+    let count: UInt32
+    let favorites: [ModelRowView]
+    let groups: [ModelGroupView]
+    let selected: ModelOption?
+    let showHidden: Bool
+
+    init(_ composer: ComposerView) {
+        query = composer.modelQuery
+        count = composer.modelCount
+        favorites = composer.favoriteModels
+        groups = composer.modelGroups
+        selected = composer.selectedModel
+        showHidden = composer.showHiddenModels
+    }
+
+    /// The form shares the composer's search.
+    init(_ form: BotFormView, search composer: ComposerView) {
+        query = composer.modelQuery
+        count = composer.modelCount
+        favorites = form.formFavorites
+        groups = form.formGroups
+        selected = form.formModel
+        showHidden = composer.showHiddenModels
+    }
+}
+
 /// Models: favorites first, then by provider (with a provider's state when it
 /// isn't ready), with a search once the list is long. The star marks a
 /// favorite (on every client); the context menu also hides a model.
 struct ModelList: View {
-    let composer: ComposerView
+    let choices: ModelChoices
     let update: (Event) -> Void
     let select: (ModelOption) -> Void
     /// Puts the cursor in the search field when the list appears (a popover).
@@ -281,10 +310,10 @@ struct ModelList: View {
     /// The query last sent to the core.
     @State private var sent = ""
 
-    private var searching: Bool { !composer.modelQuery.isEmpty }
-    private var showsSearch: Bool { composer.modelCount > 8 || searching }
+    private var searching: Bool { !choices.query.isEmpty }
+    private var showsSearch: Bool { choices.count > 8 || searching }
     private var firstResult: ModelOption? {
-        (composer.favoriteModels.first ?? composer.modelGroups.first(where: { !$0.models.isEmpty })?.models.first)?.option
+        (choices.favorites.first ?? choices.groups.first(where: { !$0.models.isEmpty })?.models.first)?.option
     }
 
     var body: some View {
@@ -302,13 +331,13 @@ struct ModelList: View {
                         select(first)
                     }
             }
-            if !composer.favoriteModels.isEmpty {
-                ModelSection(title: "Favorites", icon: "star.fill", status: "ready", rows: composer.favoriteModels,
-                             selected: composer.selectedModel, update: update, select: select)
+            if !choices.favorites.isEmpty {
+                ModelSection(title: "Favorites", icon: "star.fill", status: "ready", rows: choices.favorites,
+                             selected: choices.selected, update: update, select: select)
             }
-            ForEach(composer.modelGroups, id: \.key) { group in
+            ForEach(choices.groups, id: \.key) { group in
                 ModelSection(title: group.provider, icon: nil, status: group.status, rows: group.models,
-                             selected: composer.selectedModel, update: update, select: select) {
+                             selected: choices.selected, update: update, select: select) {
                     // A provider that isn't ready says why (it may list no models at all).
                     if !group.message.isEmpty {
                         Text(group.message)
@@ -319,8 +348,8 @@ struct ModelList: View {
                             .padding(.vertical, Space.s)
                     }
                     if group.hiddenCount > 0 && !searching {
-                        Button(composer.showHiddenModels ? "Hide Hidden Models" : "Show \(group.hiddenCount) Hidden") {
-                            update(.setShowHiddenModels(show: !composer.showHiddenModels))
+                        Button(choices.showHidden ? "Hide Hidden Models" : "Show \(group.hiddenCount) Hidden") {
+                            update(.setShowHiddenModels(show: !choices.showHidden))
                         }
                         .buttonStyle(.borderless)
                         .font(.footnote)
@@ -329,8 +358,8 @@ struct ModelList: View {
                     }
                 }
             }
-            if searching && composer.favoriteModels.isEmpty && composer.modelGroups.isEmpty {
-                ContentUnavailableView.search(text: composer.modelQuery)
+            if searching && choices.favorites.isEmpty && choices.groups.isEmpty {
+                ContentUnavailableView.search(text: choices.query)
             }
         }
         .onChange(of: search) { _, value in
@@ -338,7 +367,7 @@ struct ModelList: View {
             sent = value
             update(.setModelQuery(query: value))
         }
-        .onChange(of: composer.modelQuery) { _, value in
+        .onChange(of: choices.query) { _, value in
             // Cleared or changed by the core itself (a model picked), not an
             // echo of what was typed.
             if value != sent {
@@ -347,9 +376,9 @@ struct ModelList: View {
             }
         }
         .onAppear {
-            if !composer.modelQuery.isEmpty { update(.setModelQuery(query: "")) }
-            if composer.showHiddenModels { update(.setShowHiddenModels(show: false)) }
-            if focusSearch && composer.modelCount > 8 { searchFocused = true }
+            if !choices.query.isEmpty { update(.setModelQuery(query: "")) }
+            if choices.showHidden { update(.setShowHiddenModels(show: false)) }
+            if focusSearch && choices.count > 8 { searchFocused = true }
         }
     }
 }

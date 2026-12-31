@@ -186,6 +186,7 @@ Want to build from source instead? See [docs/development.md](docs/development.md
 - [Getting started (installation, local setup & first remote pairing)](docs/getting-started.md)
 - [Security, privacy & the iroh protocol (zero data collection)](docs/security-and-privacy.md)
 - [Features and workflows](docs/features.md)
+- [Bots](docs/bots.md)
 - [Orchestrating several models with `@` mentions](docs/orchestration.md)
 - [Native apps and platform guides (macOS, iOS, Android, Linux)](docs/platforms.md)
 - [Remote access, pairing, push notifications, webhooks & Linux servers](docs/remote-access.md)

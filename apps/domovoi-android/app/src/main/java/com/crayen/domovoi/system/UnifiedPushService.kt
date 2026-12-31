@@ -33,9 +33,9 @@ import org.unifiedpush.android.connector.data.PushMessage
  */
 class UnifiedPushService : PushService() {
     override fun onNewEndpoint(endpoint: PushEndpoint, instance: String) {
-        PushStatus.endpoint(this, endpoint.url)
         // Without keys the server could not encrypt for this device.
         val keys = endpoint.pubKeySet ?: return
+        PushStatus.endpoint(this, endpoint.url)
         DomovoiApp.core(this).update(Event.PushEndpoint(endpoint.url, keys.pubKey, keys.auth))
     }
 

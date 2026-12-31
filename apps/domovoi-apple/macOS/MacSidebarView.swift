@@ -8,10 +8,10 @@ struct MacSidebarCallbacks {
     var toggleSection: (String) -> Void
     var toggleProject: (String) -> Void
     var toggleEarlier: (String) -> Void
-    var toggleNeedsYou: () -> Void
-    var toggleSnoozed: () -> Void
     var showAllInSection: (String) -> Void
     var showAllThreads: (String) -> Void
+    var showAllSearchResults: () -> Void
+    var newBot: () -> Void
     var newThreadInProject: (String) -> Void
     var openTerminal: (TerminalDetailView) -> Void
     var openConversation: (String) -> Void
@@ -20,6 +20,15 @@ struct MacSidebarCallbacks {
 }
 
 private final class MacSidebarTableView: NSTableView {
+    /// The rows' layers keep the colors of the look they were drawn in.
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            reloadData()
+            layoutSubtreeIfNeeded()
+        }
+    }
+
     var onReturnPressed: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {
@@ -294,12 +303,9 @@ final class MacSidebarController: NSObject, NSTableViewDataSource, NSTableViewDe
                 onOpen: { callbacks.openTerminal(terminal) },
                 onOpenConversation: { callbacks.openConversation($0) }
             )
-        case (let c as MacSidebarSectionHeaderCell, .sectionHeader(let title, let kind, let count, let expanded, let isStatic)):
-            c.configure(title: title, kind: kind, count: count, expanded: expanded) {
-                if isStatic {
-                    if kind == "needs-you" { callbacks.toggleNeedsYou() }
-                    else if kind == "snoozed" { callbacks.toggleSnoozed() }
-                } else {
+        case (let c as MacSidebarSectionHeaderCell, .sectionHeader(let title, let kind, let count, let expanded, let isStatic, let topGap)):
+            c.configure(title: title, kind: kind, count: count, expanded: expanded, topGap: topGap, onAdd: kind == "bots" ? callbacks.newBot : nil) {
+                if !isStatic {
                     callbacks.toggleSection(kind)
                 }
             }
@@ -326,6 +332,8 @@ final class MacSidebarController: NSObject, NSTableViewDataSource, NSTableViewDe
                 case .showAllInSection(let kind): callbacks.showAllInSection(kind)
                 case .showAllThreads(let pid): callbacks.showAllThreads(pid)
                 case .toggleEarlier(let pid): callbacks.toggleEarlier(pid)
+                case .showAllSearchResults: callbacks.showAllSearchResults()
+                case .nothing: break
                 }
             }
         default:

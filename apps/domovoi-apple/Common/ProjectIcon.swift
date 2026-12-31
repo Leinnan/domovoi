@@ -87,22 +87,36 @@ struct ProjectIconTile: View, @preconcurrency Equatable {
 
 struct ThreadAvatar: View, @MainActor Equatable {
     let icon: ProjectIconView
+    /// A bot's picture stands for the project's icon.
+    var bot: ThreadBotView? = nil
     let status: String
     var unread: Bool = false
     var selected: Bool = false
+    var planReady: Bool = false
+    var sectionKind: String? = nil
     let size: CGFloat
     let core: Core
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.icon == rhs.icon
+            && lhs.bot?.botLook == rhs.bot?.botLook
+            && lhs.bot?.botPaused == rhs.bot?.botPaused
             && lhs.status == rhs.status
             && lhs.unread == rhs.unread
             && lhs.selected == rhs.selected
+            && lhs.planReady == rhs.planReady
+            && lhs.sectionKind == rhs.sectionKind
             && lhs.size == rhs.size
     }
 
     var body: some View {
-        ProjectIconTile(icon: icon, size: size, core: core)
+        Group {
+            if let bot {
+                BotPicture(look: bot.botLook, paused: bot.botPaused, size: size)
+            } else {
+                ProjectIconTile(icon: icon, size: size, core: core)
+            }
+        }
             .overlay(alignment: .topLeading) {
                 if unread {
                     let dot = ThreadListMetrics.unreadBadge
@@ -135,6 +149,20 @@ struct ThreadAvatar: View, @MainActor Equatable {
                             }
                         }
                         .offset(x: size * 0.10, y: size * 0.10)
+                } else if planReady, sectionKind != "plan-ready" {
+                    let badge = max(12, size * 0.52)
+                    Image(systemName: "list.bullet.clipboard.fill")
+                        .font(.system(size: badge * 0.62, weight: .semibold))
+                        .foregroundStyle(selected ? .white : Tint.plan)
+                        .frame(width: badge, height: badge)
+                        .background {
+                            if selected {
+                                Circle().fill(Color.accentColor)
+                            } else {
+                                Circle().fill(.background)
+                            }
+                        }
+                        .offset(x: size * 0.10, y: size * 0.10)
                 }
             }
             .accessibilityHidden(true)
@@ -144,7 +172,9 @@ struct ThreadAvatar: View, @MainActor Equatable {
 enum SectionStyle {
     static func symbol(_ kind: String) -> String {
         switch kind {
+        case "bots": "person.2.fill"
         case "inbox": "tray.fill"
+        case "plan-ready": "list.bullet.clipboard.fill"
         case "running": "play.circle"
         case "inactive": "moon.zzz.fill"
         case "archived": "archivebox.fill"
@@ -154,12 +184,23 @@ enum SectionStyle {
     }
     static func tint(_ kind: String) -> Color {
         switch kind {
+        case "bots": .teal
         case "inbox": .accentColor
+        case "plan-ready": Tint.plan
         case "running": .green
         case "inactive": .indigo
         case "snoozed": .purple
         case "needs-you": Tint.caution
         default: .secondary
+        }
+    }
+    static func badgeTint(_ kind: String) -> Color? {
+        switch kind {
+        case "needs-you": Tint.caution
+        case "plan-ready": Tint.plan
+        case "running": .green
+        case "inbox": .accentColor
+        default: nil
         }
     }
 }
@@ -184,10 +225,11 @@ struct SectionGlyph: View {
 struct CountCapsule: View {
     let count: UInt32
     var muted: Bool = false
+    var tint: Color? = nil
     var body: some View {
         Text("\(count)").monospacedDigit()
-            .foregroundStyle(muted ? .tertiary : .secondary)
-            .badgeCapsule()
+            .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? (muted ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary)))
+            .badgeCapsule(tint: tint)
             .accessibilityHidden(true)
     }
 }
@@ -206,17 +248,25 @@ extension SidebarProjectView {
 
 extension ThreadRowView {
     var spokenLabel: String {
-        [title.isEmpty ? "New thread" : title, projectTitle, statusLabel.isEmpty ? age : statusLabel, unread ? "Unread" : "", pinned ? "Pinned" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
+        [title.isEmpty ? "New thread" : title, bot.map { "Bot, \($0.liveLine)" } ?? projectTitle, statusLabel.isEmpty ? age : statusLabel, unread ? "Unread" : "", pinned ? "Pinned" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
     }
     func subtitle(showsProject: Bool) -> String {
-        [showsProject ? projectTitle : "", modelLabel, branch.map { "⑂ \($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        if let bot { return bot.liveLine }
+        return threadSubtitle(showsProject: showsProject)
+    }
+    private func threadSubtitle(showsProject: Bool) -> String {
+        [fromBot.map { "From \($0.originBotName)" } ?? "", showsProject ? projectTitle : "", modelLabel, branch.map { "⑂ \($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     /// Compact trailing time or status text: inside the `Running` section, the
     /// header and avatar spinner already say "Working", so show just the elapsed
-    /// duration (`"7m"` instead of `"Working 7m"`), while keeping `"Planning 2m"`,
-    /// `"Plan ready"`, `"Needs you"`, `"Failed"`, and Project-grouped labels intact.
+    /// duration (`"7m"` instead of `"Working 7m"`). Inside `Plan Ready`, omit
+    /// the redundant `"Plan ready"` text and show age. Inside `Snoozed`, show
+    /// the wake time.
     func displayStatusLabel(inSection sectionKind: String?) -> String {
+        if sectionKind == "snoozed", snoozedUntilMs > 0 {
+            return SnoozeTimes.label(snoozedUntilMs)
+        }
         if !statusLabel.isEmpty {
             if sectionKind == "running", status == "working", !isPlanning {
                 if statusLabel.hasPrefix("Working ") {
@@ -225,6 +275,9 @@ extension ThreadRowView {
                 if statusLabel == "Working" {
                     return ""
                 }
+            }
+            if sectionKind == "plan-ready", statusLabel == "Plan ready" {
+                return age
             }
             return statusLabel
         }

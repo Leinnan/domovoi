@@ -45,6 +45,11 @@
 
     { "sh": "git clone -q --bare seed remotes/acme/later.git", "tag": "projectClone.retry", "payload": { "projectId": "pf-bad" }, "note": "the repository is there now" },
     { "sh": "await-done pf-bad", "tag": "subscribeProjectClones", "payload": {}, "expect": "chunk", "note": "the retried clone is done" },
-    { "http": "GET /api/orchestration/shell", "status": 200, "note": "a project for every clone that started; only the one that was cloned has its repository" }
+    { "http": "GET /api/orchestration/shell", "status": 200, "note": "a project for every clone that started; only the one that was cloned has its repository" },
+
+    { "tag": "projectClone.start", "payload": { "projectId": "pf-gone", "title": "Wrong address", "createdAt": "2026-01-01T00:00:00.000Z", "remoteUrl": "git@github.test:acme/never.git", "destinationPath": "$DIR/clones/f-gone" }, "note": "another clone that fails" },
+    { "sh": "await-exit f-gone", "sleep_ms": 700, "tag": "projectClone.start", "payload": { "projectId": "pf-again", "title": "Right address", "createdAt": "2026-01-01T00:00:00.000Z", "remoteUrl": "git@github.test:acme/local.git", "destinationPath": "$DIR/clones/f-gone" }, "expect": "failure", "error": "SourceControlRepositoryError", "note": "the failed one holds the folder while its project is there" },
+    { "tag": "projects.mutate", "payload": { "type": "project.delete", "commandId": "pf-remove", "projectId": "pf-gone" }, "note": "its project is removed" },
+    { "tag": "projectClone.start", "payload": { "projectId": "pf-again", "title": "Right address", "createdAt": "2026-01-01T00:00:00.000Z", "remoteUrl": "git@github.test:acme/local.git", "destinationPath": "$DIR/clones/f-gone" }, "note": "and the folder is free" }
   ]
 }

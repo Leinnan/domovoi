@@ -29,6 +29,8 @@ pub struct PanelRow {
     pub icon: Option<ProjectIconView>,
     /// What the panel's search field matches (lower-cased on comparison).
     pub search: String,
+    /// A hidden project: listed only while searching, or once revealed.
+    pub tucked: bool,
 }
 
 impl PanelRow {
@@ -40,7 +42,13 @@ impl PanelRow {
             checked: None,
             icon: None,
             search: String::new(),
+            tucked: false,
         }
+    }
+
+    pub fn tucked(mut self) -> Self {
+        self.tucked = true;
+        self
     }
 
     pub fn action(mut self, action: Action) -> Self {
@@ -87,6 +95,8 @@ struct ChipState {
     workspace_mode: String,
     base_branch: Option<String>,
     branches: Vec<String>,
+    existing_worktrees: Vec<WorktreeView>,
+    existing_worktree_path: Option<String>,
     workspace_required: bool,
     pr_worktree: String,
     active_project: Option<(String, ProjectIconView)>,
@@ -176,6 +186,8 @@ fn snapshot(
         workspace_mode: view.workspace_mode.clone(),
         base_branch: view.base_branch.clone(),
         branches: view.branches.clone(),
+        existing_worktrees: view.existing_worktrees.clone(),
+        existing_worktree_path: view.existing_worktree_path.clone(),
         workspace_required: view.workspace_required,
         pr_worktree: view.pr_worktree.clone(),
         active_project,
@@ -199,16 +211,23 @@ fn provider_name(id: &str) -> String {
 
 pub struct ComposerChips {
     pub root: Rid,
+    /// The quiet line under the composer: where a new thread works.
+    place: Rid,
     state: Option<ChipState>,
     icons: Vec<(IconTile, ProjectIconView)>,
 }
 
 impl ComposerChips {
-    pub fn with_root(root: Rid) -> Self {
-        unsafe { Rwidget_set_name(root, c"composer-chips".as_ptr()) };
+    pub fn with_roots(root: Rid, place: Rid) -> Self {
+        unsafe {
+            Rwidget_set_name(root, c"composer-chips".as_ptr());
+            Rwidget_set_name(place, c"composer-place".as_ptr());
+        }
         visible(root, false);
+        visible(place, false);
         Self {
             root,
+            place,
             state: None,
             icons: Vec::new(),
         }
@@ -230,9 +249,16 @@ impl ComposerChips {
     ) {
         let state = snapshot(view, sidebar, project, open);
         if self.state.as_ref() != Some(&state) {
-            unsafe { Rwidget_clear_children(self.root) };
+            unsafe {
+                Rwidget_clear_children(self.root);
+                Rwidget_clear_children(self.place);
+            }
             self.icons.clear();
             self.chips(&state, actions);
+            self.place(&state, actions);
+            visible(self.place, unsafe {
+                Rwidget_get_child_count(self.place) > 0
+            });
             visible(self.root, unsafe { Rwidget_get_child_count(self.root) > 0 });
             self.state = Some(state);
         }
@@ -242,26 +268,6 @@ impl ComposerChips {
     }
 
     fn chips(&mut self, state: &ChipState, actions: &Actions) {
-        if state.is_new_thread {
-            if let Some((title, icon)) = &state.active_project {
-                let chip = chip_shell(
-                    self.root,
-                    "composer-chip-project",
-                    actions,
-                    Action::Chip(ChipPanel::Project),
-                );
-                unsafe { Rwidget_set_tooltip(chip, c"Project".as_ptr()) };
-                let row = add(chip, panel(R_WIDGET_HBOX, 4.0));
-                let tile = IconTile::new(row);
-                unsafe { Rslot_set_valign(tile.root, R_VALIGN_CENTER) };
-                let label = add(row, label(title, 12.0, false));
-                unsafe {
-                    Rlabel_set_wrap(label, 0);
-                    Rslot_set_valign(label, R_VALIGN_CENTER);
-                }
-                self.icons.push((tile, icon.clone()));
-            }
-        }
         if let Some(issue) = &state.issue {
             let mut entries = vec![
                 (
@@ -301,45 +307,25 @@ impl ComposerChips {
                 "composer-chip-plan",
                 "list-todo",
                 "Plan",
-                if state.plan { "chip plan-on" } else { "chip" },
+                if state.plan {
+                    "chip chip-plan"
+                } else {
+                    "chip chip-quiet"
+                },
                 actions,
                 Action::core(Event::SetInteractionMode {
                     mode: if state.plan { "default" } else { "plan" }.into(),
                 }),
-                "Plan first, then act (⇧⇥)",
-            );
-            let _ = chip;
-        }
-        if !state.efforts.is_empty() || !state.traits.is_empty() {
-            let label = if state.efforts.is_empty() {
-                "Options".to_owned()
-            } else {
-                state
-                    .efforts
-                    .iter()
-                    .find(|(value, _)| Some(value) == state.selected_effort.as_ref())
-                    .map_or_else(|| "Default".to_owned(), |(_, label)| label.clone())
-            };
-            let tooltip = if state.efforts.is_empty() {
-                "Model options".to_owned()
-            } else {
-                let name = if state.effort_label.is_empty() {
-                    "Effort"
+                if state.plan {
+                    "Leave plan mode (⇧⇥)"
                 } else {
-                    &state.effort_label
-                };
-                format!("{name}: {label} ({})", shortcuts::keys("⌘[ and ⌘]"))
-            };
-            chip_button(
-                self.root,
-                "composer-chip-effort",
-                "bar-chart",
-                &label,
-                "chip",
-                actions,
-                Action::Chip(ChipPanel::Effort),
-                &tooltip,
+                    "Plan first, then act (⇧⇥)"
+                },
             );
+            if state.plan {
+                let close = icon(unsafe { Rwidget_get_child(chip, 0) }, "x", 11.0);
+                unsafe { Rslot_set_valign(close, R_VALIGN_CENTER) };
+            }
         }
         let permission = state
             .runtime_modes
@@ -366,7 +352,11 @@ impl ComposerChips {
                 "shield"
             },
             &permission,
-            if full_access { "chip warn" } else { "chip" },
+            if full_access {
+                "chip chip-caution"
+            } else {
+                "chip chip-quiet"
+            },
             actions,
             Action::Chip(ChipPanel::Permissions),
             &format!("Permissions: {permission}"),
@@ -385,11 +375,42 @@ impl ComposerChips {
             "composer-chip-model",
             "bot",
             &label,
-            "chip",
+            "chip chip-quiet",
             actions,
             Action::ModelPicker,
             &format!("Model: {model} ({})", shortcuts::keys("⌘⇧M")),
         );
+        if !state.efforts.is_empty() || !state.traits.is_empty() {
+            let label = if state.efforts.is_empty() {
+                "Options".to_owned()
+            } else {
+                state
+                    .efforts
+                    .iter()
+                    .find(|(value, _)| Some(value) == state.selected_effort.as_ref())
+                    .map_or_else(|| "Default".to_owned(), |(_, label)| label.clone())
+            };
+            let tooltip = if state.efforts.is_empty() {
+                "Model options".to_owned()
+            } else {
+                let name = if state.effort_label.is_empty() {
+                    "Effort"
+                } else {
+                    &state.effort_label
+                };
+                format!("{name}: {label} ({})", shortcuts::keys("⌘[ and ⌘]"))
+            };
+            chip_button(
+                self.root,
+                "composer-chip-effort",
+                "bar-chart",
+                &label,
+                "chip chip-quiet",
+                actions,
+                Action::Chip(ChipPanel::Effort),
+                &tooltip,
+            );
+        }
         if !state.limits_chip.is_empty() {
             let high_usage = state.limits.iter().any(|(_, pct, _)| *pct >= 75);
             chip_button(
@@ -404,46 +425,11 @@ impl ComposerChips {
                 if high_usage {
                     "chip chip-caution"
                 } else {
-                    "chip"
+                    "chip chip-quiet"
                 },
                 actions,
                 Action::Chip(ChipPanel::Limits),
                 "Usage limits",
-            );
-        }
-        if !state.pr_worktree.is_empty() {
-            let chip = chip_button(
-                self.root,
-                "composer-chip-workspace",
-                "git-branch",
-                &state.pr_worktree,
-                "chip",
-                actions,
-                Action::Chip(ChipPanel::Workspace),
-                "The thread works in this pull request's worktree",
-            );
-            enabled(chip, false);
-        } else if state.is_new_thread {
-            let worktree = state.is_new_thread && state.workspace_mode == "worktree";
-            let label = if worktree {
-                format!(
-                    "Worktree · {}",
-                    state.base_branch.as_deref().unwrap_or("HEAD")
-                )
-            } else if state.is_new_thread && state.workspace_required {
-                "Choose workspace".to_owned()
-            } else {
-                "Current checkout".to_owned()
-            };
-            chip_button(
-                self.root,
-                "composer-chip-workspace",
-                "git-branch",
-                &label,
-                "chip",
-                actions,
-                Action::Chip(ChipPanel::Workspace),
-                "Where the thread works",
             );
         }
         if state.can_force_stop {
@@ -456,6 +442,78 @@ impl ComposerChips {
                 actions,
                 Action::core(Event::ForceStop),
                 "End the turn even though the agent hasn't stopped",
+            );
+        }
+    }
+
+    fn place(&mut self, state: &ChipState, actions: &Actions) {
+        if state.is_new_thread {
+            if let Some((title, icon)) = &state.active_project {
+                let chip = chip_shell(
+                    self.place,
+                    "composer-chip-project",
+                    actions,
+                    Action::Chip(ChipPanel::Project),
+                );
+                class(chip, "chip chip-quiet");
+                unsafe { Rwidget_set_tooltip(chip, c"Project".as_ptr()) };
+                let row = add(chip, panel(R_WIDGET_HBOX, 4.0));
+                let tile = IconTile::new(row);
+                unsafe { Rslot_set_valign(tile.root, R_VALIGN_CENTER) };
+                let label = add(row, label(title, 11.5, false));
+                unsafe {
+                    Rlabel_set_wrap(label, 0);
+                    Rslot_set_valign(label, R_VALIGN_CENTER);
+                }
+                self.icons.push((tile, icon.clone()));
+            }
+        }
+        if !state.pr_worktree.is_empty() {
+            let chip = chip_button(
+                self.place,
+                "composer-chip-workspace",
+                "git-branch",
+                &state.pr_worktree,
+                "chip chip-quiet",
+                actions,
+                Action::Chip(ChipPanel::Workspace),
+                "The thread works in this pull request's worktree",
+            );
+            enabled(chip, false);
+        } else if state.is_new_thread {
+            let label = if state.workspace_mode == "existing_worktree" {
+                let name = state
+                    .existing_worktree_path
+                    .as_deref()
+                    .and_then(|p| state.existing_worktrees.iter().find(|w| w.path == p))
+                    .map(|w| {
+                        if w.branch.is_empty() || w.detached {
+                            "detached".to_owned()
+                        } else {
+                            w.branch.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| "pick".to_owned());
+                format!("Existing · {name}")
+            } else if state.workspace_mode == "worktree" {
+                format!(
+                    "Worktree · {}",
+                    state.base_branch.as_deref().unwrap_or("HEAD")
+                )
+            } else if state.workspace_required {
+                "Choose workspace".to_owned()
+            } else {
+                "Current checkout".to_owned()
+            };
+            chip_button(
+                self.place,
+                "composer-chip-workspace",
+                "git-branch",
+                &label,
+                "chip chip-quiet",
+                actions,
+                Action::Chip(ChipPanel::Workspace),
+                "Where the thread works",
             );
         }
     }
@@ -493,10 +551,12 @@ fn chip_button(
     let row = add(button, panel(R_WIDGET_HBOX, 3.0));
     let glyph = icon(row, icon_name, 13.0);
     let label = add(row, label(text, 11.5, false));
-    if classes.split_whitespace().any(|name| name == "warn") {
-        unsafe {
-            Rlabel_set_font(label, Rfont_get_variant(Rfont_get_default(), R_FONT_BOLD));
-        }
+    // The icon carries the warning; the words stay as quiet as the others.
+    if classes
+        .split_whitespace()
+        .any(|name| name == "chip-caution")
+    {
+        class(label, "meta");
     }
     unsafe {
         Rlabel_set_wrap(label, 0);
@@ -594,7 +654,10 @@ pub fn panel_rows(kind: ChipPanel, view: &ComposerView, sidebar: &SidebarView) -
                     .action(Action::core(Event::SetWorkspaceMode {
                         mode: "local".into(),
                     }))
-                    .checked(view.workspace_mode != "worktree"),
+                    .checked(
+                        view.workspace_mode != "worktree"
+                            && view.workspace_mode != "existing_worktree",
+                    ),
             );
             rows.push(
                 PanelRow::new("New worktree")
@@ -603,6 +666,14 @@ pub fn panel_rows(kind: ChipPanel, view: &ComposerView, sidebar: &SidebarView) -
                         mode: "worktree".into(),
                     }))
                     .checked(view.workspace_mode == "worktree"),
+            );
+            rows.push(
+                PanelRow::new("Existing worktree")
+                    .detail("Work inside a checkout that already exists.")
+                    .action(Action::core(Event::SetWorkspaceMode {
+                        mode: "existing_worktree".into(),
+                    }))
+                    .checked(view.workspace_mode == "existing_worktree"),
             );
             if view.workspace_mode == "worktree" {
                 for branch in &view.branches {
@@ -615,24 +686,70 @@ pub fn panel_rows(kind: ChipPanel, view: &ComposerView, sidebar: &SidebarView) -
                     );
                 }
             }
+            if view.workspace_mode == "existing_worktree" {
+                for wt in &view.existing_worktrees {
+                    let label = if wt.branch.is_empty() || wt.detached {
+                        "detached"
+                    } else {
+                        wt.branch.as_str()
+                    };
+                    rows.push(
+                        PanelRow::new(label.to_owned())
+                            .detail(wt.path.clone())
+                            .action(Action::core(Event::SetExistingWorktree {
+                                path: wt.path.clone(),
+                                branch: (!wt.branch.is_empty() && !wt.detached)
+                                    .then(|| wt.branch.clone()),
+                            }))
+                            .checked(view.existing_worktree_path.as_deref() == Some(wt.path.as_str())),
+                    );
+                }
+            }
         }
         ChipPanel::Project => {
-            for project in sidebar
+            let mut listed: Vec<_> = sidebar
                 .projects
                 .iter()
+                .chain(&sidebar.hidden_projects)
                 .filter(|project| !project.is_scratch)
-            {
+                .collect();
+            // Pinned first, then the ones used last.
+            listed
+                .sort_by_key(|project| std::cmp::Reverse((project.pinned, project.last_active_ms)));
+            // With the sidebar showing them, hidden projects are listed here too.
+            let tucked: std::collections::HashSet<_> = sidebar
+                .hidden_projects
+                .iter()
+                .map(|project| project.id.as_str())
+                .collect();
+            for project in listed {
+                let detail = [
+                    project.hidden.then_some("Hidden"),
+                    Some(project.last_active.as_str()).filter(|age| !age.is_empty()),
+                    Some(project.workspace_root.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+                let row = PanelRow::new(project.title.clone())
+                    .detail(detail)
+                    .icon(project.icon.clone())
+                    .search(format!("{} {}", project.title, project.workspace_root))
+                    .action(Action::core(Event::NewThread {
+                        project_id: Some(project.id.clone()),
+                    }))
+                    .checked(sidebar.selected_project_id.as_deref() == Some(project.id.as_str()));
+                rows.push(if tucked.contains(project.id.as_str()) {
+                    row.tucked()
+                } else {
+                    row
+                });
+            }
+            if !tucked.is_empty() {
                 rows.push(
-                    PanelRow::new(project.title.clone())
-                        .detail(project.workspace_root.clone())
-                        .icon(project.icon.clone())
-                        .search(format!("{} {}", project.title, project.workspace_root))
-                        .action(Action::core(Event::NewThread {
-                            project_id: Some(project.id.clone()),
-                        }))
-                        .checked(
-                            sidebar.selected_project_id.as_deref() == Some(project.id.as_str()),
-                        ),
+                    PanelRow::new(format!("Show hidden projects ({})", tucked.len()))
+                        .action(Action::RevealHiddenProjects),
                 );
             }
         }

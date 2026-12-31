@@ -63,6 +63,10 @@ struct WriteFileInput {
     cwd: String,
     relative_path: String,
     contents: String,
+    /// SHA-256 of the text an edit started from; the write is refused when the
+    /// file no longer matches.
+    #[serde(default)]
+    expected_sha256: Option<String>,
 }
 
 /// `ProjectWriteFileResult`: the path written, with `/` between its parts.
@@ -137,6 +141,7 @@ pub(crate) fn new_project_shell(
 ) -> ProjectShell {
     let now = crate::time_fmt::iso_now();
     ProjectShell {
+        tag_ids: None,
         id,
         title,
         has_custom_title: false,
@@ -150,6 +155,7 @@ pub(crate) fn new_project_shell(
         scripts: vec![],
         pinned_at: None,
         archived_at: None,
+        bot_id: None,
         created_at: now.clone(),
         updated_at: now,
     }
@@ -199,35 +205,39 @@ async fn ensure_scratch(
     ctx: Arc<ConnCtx>,
     _input: IgnoredAny,
 ) -> Result<ProjectEnsureScratchResult, Failure> {
-    let root = crate::managed::scratch_root().ok_or_else(|| {
-        dispatch_error("Threads without a project are off because Domovoi's home is inside a Git repository. Point --home-dir at a folder outside it, then restart.")
-    })?;
+    scratch_project(&ctx.state.store)
+        .map(|id| ProjectEnsureScratchResult {
+            project_id: id.into(),
+        })
+        .map_err(dispatch_error)
+}
+
+/// The "No project" project's id, made when there is none yet.
+pub(crate) fn scratch_project(store: &crate::store::Store) -> Result<String, String> {
+    let root = crate::managed::scratch_root().ok_or(
+        "Threads without a project are off because Domovoi's home is inside a Git repository. Point --home-dir at a folder outside it, then restart.",
+    )?;
     std::fs::create_dir_all(&root)
-        .map_err(|e| dispatch_error(format!("Could not create {}: {e}", root.display())))?;
+        .map_err(|e| format!("Could not create {}: {e}", root.display()))?;
     let root_s = root.to_string_lossy().into_owned();
     let id = crate::util::new_uuid();
-    let (project_id, created) = bootstrap_project(
-        &ctx,
+    let (project_id, created) = bootstrap_in(
+        store,
         &format!("scratch-project:{id}"),
         "No project",
         &root_s,
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
     if created {
         // Set once at create, so a user's own icon choice is never overwritten.
-        let store = &ctx.state.store;
-        if let Some(mut p) = store
-            .get_project(&project_id)
-            .map_err(|e| dispatch_error(e.to_string()))?
-        {
+        if let Some(mut p) = store.get_project(&project_id).map_err(|e| e.to_string())? {
             p.project_icon = Some(crate::project_icons::scratch_default());
             store
                 .update_project(p, Some(&format!("scratch-project-icon:{id}")))
-                .map_err(|e| dispatch_error(e.to_string()))?;
+                .map_err(|e| e.to_string())?;
         }
     }
-    Ok(ProjectEnsureScratchResult {
-        project_id: project_id.into(),
-    })
+    Ok(project_id)
 }
 
 #[derive(Deserialize)]
@@ -381,6 +391,30 @@ async fn create_from_thread(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DismissDetectedWorkspaceInput {
+    thread_id: String,
+}
+
+/// `threads.dismissDetectedWorkspace`: clears a weak workspace suggestion chip.
+async fn dismiss_detected_workspace(
+    ctx: Arc<ConnCtx>,
+    input: DismissDetectedWorkspaceInput,
+) -> Result<(), Failure> {
+    let cmd = domovoi_model::typed::command::ThreadDetectedWorkspaceSet {
+        command_id: format!("workspace-detected-dismiss:{}", crate::util::new_uuid()).into(),
+        thread_id: input.thread_id.as_str().into(),
+        detected_workspace: Some(None),
+    };
+    ctx.state
+        .orchestrator
+        .dispatch(cmd.into())
+        .await
+        .map(|_| ())
+        .map_err(|_| dispatch_error("Could not dismiss the workspace suggestion."))
+}
+
 /// `threads.moveWorkspace`: finds the folder meant, then moves the thread
 /// there, which the command refuses if it has work open.
 async fn move_workspace(
@@ -484,8 +518,51 @@ fn list_failure(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WatchChangesInput {
+    cwd: String,
+}
+
+fn changes_stream(
+    watcher: Arc<crate::watcher::WorkspaceWatcher>,
+    input: WatchChangesInput,
+) -> futures::stream::BoxStream<
+    'static,
+    Result<crate::watcher::WorkspaceChangeEvent, workspace::Failure>,
+> {
+    use futures::StreamExt;
+    async_stream::stream! {
+        // Only a folder that is there is watched.
+        if let Err(e) = workspace::normalize_root(&input.cwd) {
+            yield Err(list_failure(&input.cwd, None)(e));
+            return;
+        }
+        let guard = watcher.acquire(&input.cwd).await;
+        let mut rx = guard.subscribe_tree();
+        // What changed while nobody watched is not known.
+        yield Ok(crate::watcher::WorkspaceChangeEvent::reset());
+        loop {
+            match rx.recv().await {
+                Ok(event) => yield Ok(event),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    yield Ok(crate::watcher::WorkspaceChangeEvent::reset());
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
+    .boxed()
+}
+
 pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
-    r.unary(
+    r.stream(
+        "projects.subscribeChanges",
+        |ctx: Arc<ConnCtx>, input: WatchChangesInput| {
+            changes_stream(ctx.state.watcher.clone(), input)
+        },
+    )
+    .unary(
         "projects.listEntries",
         |_ctx: Arc<ConnCtx>, input: ListEntriesInput| async move {
             blocking(move || {
@@ -613,7 +690,13 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
                 });
             }
             blocking(move || {
-                match workspace::write_file(&input.cwd, &input.relative_path, &input.contents) {
+                let written = workspace::write_file(
+                    &input.cwd,
+                    &input.relative_path,
+                    &input.contents,
+                    input.expected_sha256.as_deref(),
+                );
+                match written {
                     Ok(relative_path) => Ok(WriteFileResult { relative_path }),
                     Err(e) => Err(workspace::Failure::WriteFile {
                         cwd: input.cwd,
@@ -666,6 +749,10 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     .unary("projects.createNew", create_new)
     .unary("projects.createFromThread", create_from_thread)
     .unary("threads.moveWorkspace", move_workspace)
+    .unary(
+        "threads.dismissDetectedWorkspace",
+        dismiss_detected_workspace,
+    )
     .unary(
         "projects.indexStatus",
         |ctx: Arc<ConnCtx>, RecordOrNot(input): RecordOrNot<IndexProjectInput>| async move {

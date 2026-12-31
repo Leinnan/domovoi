@@ -139,12 +139,27 @@ mod tests {
         for expected in [
             "deepseek",
             "zai",
+            "omlx",
             "local-anthropic",
             "local-responses",
             "custom",
         ] {
             assert!(ids.contains(expected), "{expected}");
         }
+        let omlx = find("omlx").unwrap();
+        assert!(omlx.self_hosted);
+        assert_eq!(
+            omlx.credential_policy,
+            ModelServiceCredentialPolicy::Optional
+        );
+        assert_eq!(
+            omlx.endpoints.anthropic.as_ref().map(|a| a.url.as_str()),
+            Some("http://localhost:8000")
+        );
+        assert_eq!(
+            omlx.endpoints.responses.as_ref().map(|r| r.url.as_str()),
+            Some("http://localhost:8000/v1")
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # Stand-in for Linear's GraphQL API in the `issues-trackers` RPC group:
 # `linear.py <folder> <port>` serves http://127.0.0.1:<port>/graphql, answering
-# the operations domovoi-server sends (`apps/server/src/rpc/issues/linear.rs`)
+# the operations domovoi-server sends (`crates/domovoi-forge/src/issues/linear.rs`)
 # by their names, for one workspace (`acme`) with the teams ENG and OPS.
 #
 # API keys: `lin_good` is accepted; `lin_bad` is refused (HTTP 401); `lin_limited`

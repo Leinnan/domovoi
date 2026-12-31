@@ -309,6 +309,15 @@ pub struct TerminalSummary {
     pub instance_id: Option<String>,
 }
 
+/// Live foreground CLI agent status inferred by the host server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalAgent {
+    pub agent: String,
+    pub activity: String,
+    pub revision: u64,
+}
+
 /// One terminal of the host's catalog (`domovoi.terminals.host.catalog`):
 /// a thread's terminal, or a standalone shell, which has an empty thread id.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -332,6 +341,15 @@ pub struct HostTerminal {
     pub exit_code: Option<i64>,
     /// A screen was saved for the ended terminal (replayed as text).
     pub has_saved_screen: bool,
+    /// The terminal was restored as an ended record after a server restart.
+    #[serde(default)]
+    pub restored: bool,
+    /// Live CLI agent detected in this terminal on Unix hosts.
+    #[serde(default)]
+    pub agent: Option<TerminalAgent>,
+    /// Managed thread matched to the agent's resumed session, when unique.
+    #[serde(default)]
+    pub agent_thread_id: Option<String>,
     /// When the terminal last changed; the schema leaves its format open.
     pub updated_at: String,
 }
@@ -691,6 +709,13 @@ pub struct ThreadTurnDiff {
     pub thread_id: ThreadId,
     /// A unified diff; one the server cut off ends with `\n\n[truncated]`.
     pub diff: String,
+    /// The changed files, when the server lists them ahead of their patches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<ReviewDiffFileStat>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patches_deferred: Option<bool>,
 }
 
 string_enum! {
@@ -711,6 +736,17 @@ pub struct ReviewDiffFileStat {
     pub previous_path: Option<String>,
     pub additions: Number,
     pub deletions: Number,
+    /// Absent for a file that was there before and still is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<ReviewDiffFileChange>,
+}
+
+/// A change that leaves a file on one side of a diff only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewDiffFileChange {
+    Added,
+    Deleted,
 }
 
 /// One diff of a preview (`ReviewDiffPreviewSource`): the uncommitted
@@ -747,4 +783,52 @@ pub struct ReviewDiffPreviewResult {
     /// Whether a source could not be read in full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<bool>,
+}
+
+/// Resolution state of one side (`before` or `after`) of an image diff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiffImageSideStatus {
+    Ready,
+    Missing,
+    NotImage,
+    TooLarge,
+    Unreadable,
+    LfsMissing,
+    LfsTooLarge,
+    LfsUnreadable,
+}
+
+/// One side of a binary/image diff preview returned by `review.getDiffImages`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffImageSide {
+    pub status: DiffImageSideStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub is_svg: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lfs: Option<ProjectFileLfs>,
+}
+
+/// The result of `review.getDiffImages`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewDiffImagesResult {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<DiffImageSide>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<DiffImageSide>,
 }

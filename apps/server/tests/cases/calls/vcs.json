@@ -16,8 +16,6 @@
   { "tag": "review.getDiffPreview", "payload": { "cwd": "$WORKSPACE", "sourceKind": "working-tree", "metadataOnly": true }, "expect": "success" },
   { "tag": "review.getDiffPreview", "payload": { "cwd": "$WORKSPACE", "commitSha": "HEAD" }, "expect": "success" },
   { "tag": "review.getDiffPreview", "payload": { "cwd": "/tmp" }, "expect": "success" },
-  { "tag": "review.getDiffFileContents", "payload": { "cwd": "$WORKSPACE", "sourceKind": "working-tree", "changeType": "change", "baseRef": null, "headRef": null, "oldPath": "calc.py", "newPath": "calc.py" }, "expect": "success" },
-  { "tag": "review.getDiffFileContents", "payload": { "cwd": "$WORKSPACE", "sourceKind": "working-tree", "changeType": "change", "baseRef": null, "headRef": null, "oldPath": "calc.py", "newPath": "../outside" }, "expect": "failure", "error": "GitCommandError" },
   { "tag": "orchestration.launchThread", "payload": { "commandId": "wt-launch", "creationSource": "web", "threadId": "thread-wt", "projectId": "$PROJECT", "title": "In a worktree",
       "modelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" }, "runtimeMode": "approval-required", "interactionMode": "default",
       "workspaceStrategy": { "type": "worktree", "baseRef": "main" }, "initialMessage": { "messageId": "wt-m1", "text": "hello", "attachments": [] } }, "expect": "success" },

@@ -61,7 +61,7 @@ struct DomovoiIOSApp: App {
                 .linkRequestDialog(core: core)
                 .task {
                     core.launch()
-                    network.start(online: { core.update(.networkStatus(online: $0)) }) { core.update(.networkChanged) }
+                    network.start(online: { core.update(.networkStatus(online: $0)) }) { _ in core.update(.networkChanged) }
                     delegate.attach(core)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: DeviceNotificationPrefs.didChangeNotification)) { _ in
@@ -76,23 +76,29 @@ struct DomovoiIOSApp: App {
                     .keyboardShortcut("k")
                     .disabled(!["connected", "reconnecting"].contains(core.view.connection.state))
                 Button("Find in Thread") {
-                    if core.view.thread?.find != nil { FindFocus.shared.revision += 1 } else { core.update(.findInThread(query: "")) }
+                    if core.view.page?.find != nil { FindFocus.shared.revision += 1 } else { core.update(.findInThread(query: "")) }
                 }
                 .keyboardShortcut("f")
-                .disabled(core.view.thread == nil)
+                .disabled(core.view.page == nil)
                 Button("Find Next") { core.update(.findNext(forward: true)) }
                     .keyboardShortcut("g")
-                    .disabled((core.view.thread?.find?.total ?? 0) == 0)
+                    .disabled((core.view.page?.find?.total ?? 0) == 0)
                 Button("Find Previous") { core.update(.findNext(forward: false)) }
                     .keyboardShortcut("g", modifiers: [.command, .shift])
-                    .disabled((core.view.thread?.find?.total ?? 0) == 0)
+                    .disabled((core.view.page?.find?.total ?? 0) == 0)
             }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background:
-                QuickActions.update(from: core)
-                core.enterBackground()
+                // Multi-scene iPad: only suspend when no other scene remains active.
+                let hasForegroundScene = UIApplication.shared.connectedScenes.contains { scene in
+                    scene.activationState == .foregroundActive || scene.activationState == .foregroundInactive
+                }
+                if !hasForegroundScene {
+                    QuickActions.update(from: core)
+                    core.enterBackground()
+                }
             case .active:
                 network.refresh()
                 core.enterForeground()
@@ -138,11 +144,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         return true
     }
 
+    private let headlessNetwork = NetworkWatcher()
+
     /// Starts the Core headlessly when woken by a push or Live Activity intent.
     func ensureBackgroundCoreStarted() {
         guard core == nil else { return }
         let runtime = AppRuntime.core
         runtime.launch()
+        headlessNetwork.start(online: { runtime.update(.networkStatus(online: $0)) }) { _ in
+            runtime.update(.networkChanged)
+        }
         attach(runtime)
         runtime.enterBackground()
         Task { await SystemSurfaces.shared.followInBackground(runtime) }

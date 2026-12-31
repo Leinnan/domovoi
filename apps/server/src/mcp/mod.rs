@@ -96,15 +96,19 @@ pub fn codex_config(thread_id: &str) -> Option<Value> {
 
 mod artifacts;
 mod attachments;
+mod bots;
 pub mod bridge;
 mod environments;
+pub mod forward;
 mod html;
 mod issues;
 mod message;
 mod preview;
 mod pull_requests;
+pub mod schema_filter;
+mod schema_repair;
 mod secrets;
-mod tasks;
+pub(crate) mod tasks;
 pub(crate) use tasks::{provider_rows, resolve_model, stop_task, task_report};
 mod threads;
 mod worktree;
@@ -154,6 +158,7 @@ pub fn tools() -> Vec<Value> {
     all.extend(issues::tools());
     all.extend(environments::tools());
     all.extend(preview::tools());
+    all.extend(bots::tools());
     all
 }
 
@@ -170,6 +175,8 @@ pub(crate) struct Caller {
     pub thread_id: String,
     pub thread: AppThread,
     pub project_id: String,
+    /// The bot whose thread it is.
+    pub bot: Option<domovoi_model::typed::Bot>,
 }
 
 type OutputSchema = serde_json::Map<String, Value>;
@@ -270,7 +277,9 @@ impl Call<'_> {
         if command["type"] == "message.dispatch"
             && let Some(fields) = command.as_object_mut()
         {
-            fields.remove("attended");
+            for of_the_server in ["attended", "planAllowed", "runOn"] {
+                fields.remove(of_the_server);
+            }
             if self.attended() {
                 fields.insert("attended".into(), Value::Bool(true));
             }
@@ -383,7 +392,44 @@ pub(crate) fn active_run(runs: &[Arc<Run>]) -> Option<&Run> {
 }
 
 impl Caller {
-    /// A thread the caller may act on: one of its project, not deleted.
+    /// The project the caller works on: a bot's is the one it is linked to,
+    /// for its own folder holds no repository.
+    pub(crate) fn work_project(&self) -> &str {
+        self.bot
+            .as_ref()
+            .and_then(|bot| bot.project_id.as_ref())
+            .map_or(self.project_id.as_str(), |linked| linked.as_str())
+    }
+
+    /// Its own project, and the one it works on when that is another.
+    pub(crate) fn projects(&self) -> Vec<String> {
+        let mut projects = vec![self.project_id.clone()];
+        if self.work_project() != self.project_id {
+            projects.push(self.work_project().to_owned());
+        }
+        projects
+    }
+
+    /// Whether the caller may see and act on `t`: a thread of its project, and
+    /// for a bot those of its linked project and the work it handed over.
+    pub(crate) fn reaches(&self, store: &crate::store::Store, t: &AppThread) -> bool {
+        if t.project_id.as_str() == self.project_id {
+            return true;
+        }
+        let Some(bot) = &self.bot else {
+            return false;
+        };
+        t.project_id.as_str() == self.work_project()
+            || t.delegated_from
+                .as_ref()
+                .and_then(Option::as_ref)
+                .is_some_and(|from| {
+                    crate::bots::workspace::of_thread(store, from.thread_id.as_str())
+                        .is_ok_and(|by| by.is_some_and(|by| by.id == bot.id))
+                })
+    }
+
+    /// A thread the caller may act on, not deleted.
     pub(crate) fn peer(&self, store: &crate::store::Store, id: &str) -> Result<AppThread, String> {
         let t = store
             .app_thread(id)
@@ -391,7 +437,7 @@ impl Caller {
             .flatten()
             .filter(|t| t.deleted_at.is_none())
             .ok_or_else(|| format!("No thread {id}."))?;
-        if t.project_id.as_str() != self.project_id {
+        if !self.reaches(store, &t) {
             return Err(format!("Thread {id} is not in this project."));
         }
         Ok(t)
@@ -445,6 +491,9 @@ async fn call_tool(
         return answer;
     }
     if let Some(answer) = artifacts::call(&call, name).await {
+        return answer;
+    }
+    if let Some(answer) = bots::call(&call, name).await {
         return answer;
     }
     if let Some(answer) = secrets::call(&call, name).await {
@@ -538,6 +587,9 @@ pub async fn handle(state: &Arc<AppState>, token: &str, msg: &Value) -> Option<V
             };
             let caller = Caller {
                 project_id: thread.project_id.as_str().to_owned(),
+                bot: crate::bots::workspace::of_thread(&state.store, &thread_id)
+                    .ok()
+                    .flatten(),
                 thread_id,
                 thread,
             };
@@ -654,10 +706,7 @@ pub async fn report_to_parent(
     );
     report.sender_thread_id = sender.map(Into::into);
     report.attended = attended;
-    orch.dispatch(report.into())
-        .await
-        .map(|_| ())
-        .map_err(|err| err.to_string())
+    crate::claude_acp::background::send(orch, report).await
 }
 
 #[cfg(test)]

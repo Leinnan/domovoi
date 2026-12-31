@@ -26,8 +26,9 @@ struct GeneralField {
 pub const SCHEDULED: usize = 6;
 const SHORTCUTS: usize = 7;
 const NOTIFICATIONS: usize = 8;
+pub const TAGS: usize = 9;
 
-const TABS: [(&str, usize); 9] = [
+const TABS: [(&str, usize); 10] = [
     ("General", 0),
     ("Projects", 1),
     ("Scheduled", SCHEDULED),
@@ -37,14 +38,15 @@ const TABS: [(&str, usize); 9] = [
     ("Maintenance", 3),
     ("Appearance", 5),
     ("Notifications", NOTIFICATIONS),
+    ("Tags", TAGS),
 ];
 
 pub struct SettingsPane {
     pub root: Rid,
     /// The pages, by tab number.
-    views: [Rid; 9],
+    views: [Rid; 10],
     /// The tab buttons in the order shown, with their tab numbers.
-    tabs: [(usize, Rid); 9],
+    tabs: [(usize, Rid); 10],
     pub scheduled: ScheduledPage,
     access: AccessPage,
     shortcuts: Option<(bool, Vec<KeybindingView>)>,
@@ -52,6 +54,7 @@ pub struct SettingsPane {
     general_fields: Vec<GeneralField>,
     general_signature: String,
     projects_signature: String,
+    tags_signature: String,
     archived_signature: String,
     maintenance_signature: String,
     appearance_signature: String,
@@ -103,6 +106,7 @@ impl SettingsPane {
             general_fields: Vec::new(),
             general_signature: String::new(),
             projects_signature: String::new(),
+            tags_signature: String::new(),
             archived_signature: String::new(),
             maintenance_signature: String::new(),
             shortcuts: None,
@@ -137,6 +141,8 @@ impl SettingsPane {
         if tab == 1 {
             self.projects_signature.clear();
             icons.reconcile(std::iter::empty());
+        } else if tab == TAGS {
+            self.tags_signature.clear();
         } else if tab == 2 {
             self.archived_signature.clear();
         } else if tab == 3 {
@@ -154,11 +160,13 @@ impl SettingsPane {
         use domovoi_desktop_host::prefs::{Appearance, GlassBackdrop, ThemeLook};
 
         let sig = format!(
-            "{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}",
             prefs.appearance.name(),
             prefs.theme_look.name(),
             prefs.glass_backdrop.name(),
-            system_glass
+            system_glass,
+            prefs.keep_work_open,
+            prefs.wide_column
         );
         if self.appearance_signature == sig {
             return;
@@ -197,6 +205,41 @@ impl SettingsPane {
                 },
             );
         }
+
+        // Conversation card.
+        let reading_card = card(page, "card", 14.0, 12.0);
+        let reading_box = add(reading_card, panel(R_WIDGET_VBOX, SPACE_SM));
+        let reading_title = add(reading_box, label("Conversation", 13.0, true));
+        class(reading_title, "section-title");
+        let keep = add(
+            reading_box,
+            checkbox(
+                "Keep finished work open",
+                actions,
+                Action::SetKeepWorkOpen(!prefs.keep_work_open),
+            ),
+        );
+        name(keep, "keep-work-open");
+        unsafe { Rcheckbox_set_checked(keep, prefs.keep_work_open.into()) };
+        let wide = add(
+            reading_box,
+            checkbox(
+                "Wide column",
+                actions,
+                Action::SetWideColumn(!prefs.wide_column),
+            ),
+        );
+        name(wide, "wide-column");
+        unsafe { Rcheckbox_set_checked(wide, prefs.wide_column.into()) };
+        let reading_hint = add(
+            reading_box,
+            label(
+                "A finished turn folds its steps under “Worked for…” unless you keep them open.",
+                12.0,
+                false,
+            ),
+        );
+        class(reading_hint, "meta");
 
         // Theme / Look card.
         let theme_card = card(page, "card", 14.0, 12.0);
@@ -321,7 +364,7 @@ impl SettingsPane {
                 .iter()
                 .map(|p| {
                     format!(
-                        "{}|{}|{}|{}|{}|{}|{:?}|{:?}",
+                        "{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{}|{}|{}",
                         p.id,
                         p.title,
                         p.workspace_root,
@@ -330,6 +373,10 @@ impl SettingsPane {
                         p.icon.saving,
                         p.index,
                         p.linear_scope,
+                        p.hidden,
+                        p.pinned,
+                        p.last_active,
+                        p.last_active_ms,
                     )
                 })
                 .chain(std::iter::once(format!(
@@ -343,6 +390,26 @@ impl SettingsPane {
                 self.build_projects(settings, actions);
             }
             self.draw_project_icons(settings, icons, dark);
+        }
+        if self.active == TAGS {
+            let signature = format!(
+                "{connected} {} {} {}",
+                settings.default_thread_query,
+                settings.tag_palette.join(","),
+                settings
+                    .tags
+                    .iter()
+                    .map(|tag| format!(
+                        "{}|{}|{}|{}|{}",
+                        tag.id, tag.name, tag.color, tag.thread_count, tag.project_count
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            if self.tags_signature != signature {
+                self.tags_signature = signature;
+                self.build_tags(settings, actions, &view.sidebar.search_help);
+            }
         }
         if self.active == 2 {
             let signature = settings
@@ -383,6 +450,200 @@ impl SettingsPane {
             if self.shortcuts.as_ref() != Some(&next) {
                 self.build_shortcuts(&next.1, connected, actions);
                 self.shortcuts = Some(next);
+            }
+        }
+    }
+
+    fn build_tags(
+        &mut self,
+        settings: &SettingsView,
+        actions: &Actions,
+        help: &[domovoi_core::view::SearchHelpView],
+    ) {
+        let body = self.views[TAGS];
+        unsafe { Rwidget_clear_children(body) };
+        note(
+            body,
+            "Tags are stored on the server and shared across your devices. Threads inherit their project's tags in search.",
+            "muted",
+        );
+        let toolbar = add(body, panel(R_WIDGET_HBOX, SPACE_SM));
+        let new_tag = add(
+            toolbar,
+            button(
+                "New tag…",
+                R_BUTTON_PRIMARY,
+                actions,
+                prompt_tag(TagTarget::New, "", &settings.tag_palette, ""),
+            ),
+        );
+        class(new_tag, "chip");
+        enabled(new_tag, self.connected);
+        if settings.tags.is_empty() {
+            let empty = add(
+                body,
+                label(
+                    "No tags yet. Create one to tag threads and projects.",
+                    12.5,
+                    false,
+                ),
+            );
+            class(empty, "muted");
+        }
+        for tag in &settings.tags {
+            let item = card(body, "card", CARD_PAD_X, CARD_PAD_Y);
+            let line = add(item, panel(R_WIDGET_HBOX, SPACE_SM));
+            swatch(line, &tag.color);
+            let info = fill(line, panel(R_WIDGET_VBOX, 2.0));
+            let name = add(info, label(&tag.name, 13.0, true));
+            class(name, "row-title");
+            let details = format!(
+                "{} · {}",
+                plural(tag.thread_count, "thread", "threads"),
+                plural(tag.project_count, "project", "projects")
+            );
+            let detail = add(info, label(&details, 11.5, false));
+            class(detail, "muted");
+            let rename = add(
+                line,
+                button(
+                    "Edit…",
+                    R_BUTTON_DEFAULT,
+                    actions,
+                    prompt_tag(
+                        TagTarget::Edit(tag.id.clone()),
+                        &tag.name,
+                        &settings.tag_palette,
+                        &tag.color,
+                    ),
+                ),
+            );
+            class(rename, "chip");
+            enabled(rename, self.connected);
+            let others: Vec<(String, String)> = settings
+                .tags
+                .iter()
+                .filter(|other| other.id != tag.id)
+                .map(|other| (other.id.clone(), other.name.clone()))
+                .collect();
+            if let Some((first, _)) = others.first().cloned() {
+                let from = tag.id.clone();
+                let merge = add(
+                    line,
+                    button(
+                        "Merge…",
+                        R_BUTTON_DEFAULT,
+                        actions,
+                        Action::Prompt(Box::new(Prompt::new(
+                            "Merge tag",
+                            "Merge",
+                            vec![Field::Choice {
+                                label: format!("Move everything tagged {} to", tag.name),
+                                options: others,
+                                value: first,
+                            }],
+                            move |answers| {
+                                Some(Event::MergeTags {
+                                    from: from.clone(),
+                                    to: answers[0].clone(),
+                                })
+                            },
+                        ))),
+                    ),
+                );
+                class(merge, "chip");
+                enabled(merge, self.connected);
+            }
+            let remove = add(
+                line,
+                button(
+                    "Delete…",
+                    R_BUTTON_DEFAULT,
+                    actions,
+                    Action::Confirm {
+                        title: "Delete tag?".into(),
+                        detail: format!("{} is removed from every thread and project.", tag.name),
+                        event: Box::new(Event::DeleteTag { id: tag.id.clone() }),
+                    },
+                ),
+            );
+            class(remove, "chip");
+            enabled(remove, self.connected);
+        }
+
+        let section = card(body, "card", CARD_PAD_X, CARD_PAD_Y);
+        let column = add(section, panel(R_WIDGET_VBOX, SPACE_SM));
+        let title = add(column, label("Default search query", 13.0, true));
+        class(title, "row-title");
+        let current = if settings.default_thread_query.is_empty() {
+            "None: every thread is shown.".to_owned()
+        } else {
+            format!(
+                "Applies to the thread list and to every search: {}",
+                settings.default_thread_query
+            )
+        };
+        let current_label = add(column, label(&current, 11.5, false));
+        class(current_label, "muted");
+        let change = add(
+            column,
+            button("Change default query…", R_BUTTON_DEFAULT, actions, {
+                let current = settings.default_thread_query.clone();
+                Action::Prompt(Box::new(Prompt::new(
+                    "Default search query",
+                    "Save",
+                    vec![Field::text("Query (empty clears it)", &current)],
+                    |answers| {
+                        Some(Event::SetDefaultThreadQuery {
+                            query: answers[0].trim().to_owned(),
+                        })
+                    },
+                )))
+            }),
+        );
+        class(change, "chip");
+        enabled(change, self.connected);
+
+        let palette_section = card(body, "card", CARD_PAD_X, CARD_PAD_Y);
+        let palette_column = add(palette_section, panel(R_WIDGET_VBOX, SPACE_SM));
+        let palette_title = add(palette_column, label("Tag colour suggestions", 13.0, true));
+        class(palette_title, "row-title");
+        let dots = add(palette_column, panel(R_WIDGET_HBOX, SPACE_SM));
+        for color in &settings.tag_palette {
+            let dot = swatch(dots, color);
+            unsafe { Rwidget_set_tooltip(dot, string(color).as_ptr()) };
+        }
+        let edit_palette = add(
+            palette_column,
+            button("Edit colours…", R_BUTTON_DEFAULT, actions, {
+                let current = settings.tag_palette.join(", ");
+                Action::Prompt(Box::new(Prompt::new(
+                    "Tag colour suggestions",
+                    "Save",
+                    vec![Field::text("Comma-separated #rrggbb colours", &current)],
+                    |answers| {
+                        let colors: Vec<String> = answers[0]
+                            .split(',')
+                            .map(|color| color.trim().to_owned())
+                            .filter(|color| !color.is_empty())
+                            .collect();
+                        Some(Event::SetTagPalette { colors })
+                    },
+                )))
+            }),
+        );
+        class(edit_palette, "chip");
+        enabled(edit_palette, self.connected);
+
+        if !help.is_empty() {
+            let syntax = card(body, "card", CARD_PAD_X, CARD_PAD_Y);
+            let syntax_column = add(syntax, panel(R_WIDGET_VBOX, SPACE_SM));
+            let syntax_title = add(syntax_column, label("Query syntax", 13.0, true));
+            class(syntax_title, "row-title");
+            for row in help {
+                let line = format!("{} — {}", row.example, row.meaning);
+                let text = add(syntax_column, label(&line, 11.5, false));
+                class(text, "muted");
             }
         }
     }
@@ -679,7 +940,10 @@ impl SettingsPane {
         let heading = add(box_v, label("Subagents & Side Chats", 13.5, true));
         class(heading, "row-title");
         let row_h = add(box_v, panel(R_WIDGET_HBOX, 10.0));
-        let lbl = fill(row_h, label("Open subagents and side chats in", 12.5, false));
+        let lbl = fill(
+            row_h,
+            label("Open subagents and side chats in", 12.5, false),
+        );
         class(lbl, "muted");
         let current = if settings.side_thread_open_target == "main" {
             "main"
@@ -702,7 +966,14 @@ impl SettingsPane {
                     }),
                 ),
             );
-            class(btn, if current == value { "segment active" } else { "segment" });
+            class(
+                btn,
+                if current == value {
+                    "segment active"
+                } else {
+                    "segment"
+                },
+            );
         }
     }
 
@@ -772,6 +1043,37 @@ impl SettingsPane {
         );
         class(import, "chip");
         enabled(import, self.connected);
+        let (hidden, shown): (Vec<_>, Vec<_>) = settings
+            .projects
+            .iter()
+            .filter(|project| !project.is_scratch)
+            .partition(|project| project.hidden);
+        for (projects, hide, text) in [
+            (shown, true, "Hide all".to_owned()),
+            (
+                hidden.clone(),
+                false,
+                format!("Show all hidden ({})", hidden.len()),
+            ),
+        ] {
+            if projects.is_empty() {
+                continue;
+            }
+            let all = add(
+                toolbar,
+                button(
+                    &text,
+                    R_BUTTON_FLAT,
+                    actions,
+                    Action::core(Event::SetProjectsHidden {
+                        project_ids: projects.iter().map(|p| p.id.clone()).collect(),
+                        hidden: hide,
+                    }),
+                ),
+            );
+            class(all, "chip");
+            enabled(all, self.connected);
+        }
         note(
             body,
             "Projects and their icons are stored on the server and shared across your devices.",
@@ -790,7 +1092,10 @@ impl SettingsPane {
             class(empty, "muted");
             return;
         }
-        for project in &settings.projects {
+        // Pinned first, then the ones used last.
+        let mut projects: Vec<_> = settings.projects.iter().collect();
+        projects.sort_by_key(|project| std::cmp::Reverse((project.pinned, project.last_active_ms)));
+        for project in projects {
             let item = card(body, "card", CARD_PAD_X, CARD_PAD_Y);
             let column = add(item, panel(R_WIDGET_VBOX, SPACE_SM));
             let row = add(column, panel(R_WIDGET_HBOX, SPACE_SM));
@@ -804,11 +1109,17 @@ impl SettingsPane {
             let details = if project.is_scratch {
                 "Threads without a project".to_owned()
             } else {
-                format!(
-                    "{} · {}",
-                    plural(project.thread_count, "thread", "threads"),
-                    index_label(project)
-                )
+                [
+                    Some(plural(project.thread_count, "thread", "threads")),
+                    Some(project.last_active.clone()).filter(|age| !age.is_empty()),
+                    project.pinned.then(|| "Pinned".to_owned()),
+                    project.hidden.then(|| "Hidden".to_owned()),
+                    Some(index_label(project)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ")
             };
             let meta = add(info, label(&details, 11.5, false));
             class(meta, "muted");
@@ -836,6 +1147,30 @@ impl SettingsPane {
             );
             class(change, "chip");
             enabled(change, self.connected && !project.icon.saving);
+            for (text, event) in [
+                (
+                    if project.pinned { "Unpin" } else { "Pin" },
+                    Event::SetProjectPinned {
+                        project_id: project.id.clone(),
+                        pinned: !project.pinned,
+                    },
+                ),
+                (
+                    if project.hidden { "Show" } else { "Hide" },
+                    Event::SetProjectHidden {
+                        project_id: project.id.clone(),
+                        hidden: !project.hidden,
+                    },
+                ),
+            ] {
+                let control = add(
+                    buttons,
+                    button(text, R_BUTTON_FLAT, actions, Action::core(event)),
+                );
+                class(control, "chip");
+                enabled(control, self.connected);
+                unsafe { Rslot_set_valign(control, R_VALIGN_CENTER) };
+            }
             let rename = add(
                 buttons,
                 button(
@@ -1185,4 +1520,91 @@ fn index_label(project: &domovoi_core::view::ProjectSettingsView) -> String {
         ),
         _ => "Not indexed".into(),
     }
+}
+
+/// What a tag prompt makes or changes.
+pub enum TagTarget {
+    /// A new tag, put on nothing.
+    New,
+    Thread(String),
+    Project(String),
+    /// The tag with this id.
+    Edit(String),
+}
+
+/// What the built-in colours are called; a custom one goes by its value.
+fn colour_name(color: &str) -> String {
+    match color {
+        "#e5484d" => "Red",
+        "#f78c2e" => "Orange",
+        "#f2c91b" => "Yellow",
+        "#46a758" => "Green",
+        "#3a84f5" => "Blue",
+        "#a45dd8" => "Purple",
+        "#8e8e93" => "Grey",
+        "#e93d82" => "Pink",
+        "#12a594" => "Teal",
+        "#0090ff" => "Sky",
+        "#f5a623" => "Amber",
+        "#8e4ec6" => "Violet",
+        other => other,
+    }
+    .to_owned()
+}
+
+/// A prompt that creates a tag (and puts it on `target`) or edits one.
+pub fn prompt_tag(target: TagTarget, name: &str, palette: &[String], color: &str) -> Action {
+    let mut colours: Vec<&str> = palette.iter().map(String::as_str).collect();
+    // Keeping the colour it has must be a choice.
+    if !color.is_empty() && !colours.contains(&color) {
+        colours.insert(0, color);
+    }
+    if colours.is_empty() {
+        colours.push("#8e8e93");
+    }
+    let options: Vec<(String, String)> = colours
+        .iter()
+        .map(|colour| ((*colour).to_owned(), colour_name(colour)))
+        .collect();
+    // Empty: the core picks the next colour no tag uses.
+    let color = color.to_owned();
+    let mut options = options;
+    if color.is_empty() {
+        options.insert(0, (String::new(), "Automatic".into()));
+    }
+    let editing = matches!(target, TagTarget::Edit(_));
+    Action::Prompt(Box::new(Prompt::new(
+        if editing { "Edit tag" } else { "New tag" },
+        if editing { "Save" } else { "Create" },
+        vec![
+            Field::text("Name", name),
+            Field::Choice {
+                label: "Colour".into(),
+                options,
+                value: color,
+            },
+        ],
+        move |answers| {
+            let name = given(&answers[0])?;
+            let color = answers.get(1).cloned().unwrap_or_default();
+            let (thread_id, project_id) = match &target {
+                TagTarget::Edit(id) => {
+                    return Some(Event::UpdateTag {
+                        id: id.clone(),
+                        name,
+                        color,
+                    });
+                }
+                TagTarget::New => (None, None),
+                TagTarget::Thread(id) => (Some(id.clone()), None),
+                TagTarget::Project(id) => (None, Some(id.clone())),
+            };
+            Some(Event::CreateTag {
+                name,
+                color,
+                thread_id,
+                project_id,
+            })
+        },
+    )))
 }

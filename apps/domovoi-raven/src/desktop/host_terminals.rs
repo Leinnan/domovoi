@@ -43,6 +43,8 @@ struct Row {
     thread_id: Option<String>,
     subtitle: String,
     running: bool,
+    restored: bool,
+    agent_label: Option<String>,
     open: bool,
     watching: bool,
     selected: bool,
@@ -55,6 +57,8 @@ impl PartialEq for Row {
             && self.thread_id == other.thread_id
             && self.subtitle == other.subtitle
             && self.running == other.running
+            && self.restored == other.restored
+            && self.agent_label == other.agent_label
             && self.open == other.open
             && self.watching == other.watching
             && self.selected == other.selected
@@ -163,6 +167,22 @@ impl HostTerminals {
                     None => entry.subtitle.clone(),
                 },
                 running: entry.running,
+                restored: entry.restored,
+                agent_label: entry.agent.as_ref().map(|agent| {
+                    let who = match agent.agent.as_str() {
+                        "claudeCode" => "Claude Code",
+                        "codex" => "Codex",
+                        other => other,
+                    };
+                    let state = match agent.activity.as_str() {
+                        "needsInput" => "needs input",
+                        "working" => "working",
+                        "finished" => "finished",
+                        "idle" => "idle",
+                        other => other,
+                    };
+                    format!("{who} · {state}")
+                }),
                 open: entry.open,
                 watching: entry.watching,
                 selected: entry.selected,
@@ -279,9 +299,12 @@ impl HostTerminals {
                 badges.push("thread");
             }
             if !row.running {
-                badges.push("ended");
+                badges.push(if row.restored { "restored" } else { "ended" });
             } else if row.open && row.watching {
                 badges.push("watching");
+            }
+            if let Some(agent) = row.agent_label.as_deref() {
+                badges.push(agent);
             }
             if !badges.is_empty() {
                 let chips = add(item, panel(R_WIDGET_HBOX, 4.0));

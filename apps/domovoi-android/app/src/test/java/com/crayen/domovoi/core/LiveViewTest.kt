@@ -2,6 +2,7 @@ package com.crayen.domovoi.core
 
 import com.crayen.domovoi.app.ThreadChange
 import com.crayen.domovoi.app.ThreadPatch
+import com.crayen.domovoi.app.ThreadRowView
 import com.crayen.domovoi.app.ViewDelta
 import com.crayen.domovoi.screens.Fixtures
 import org.junit.Assert.assertEquals
@@ -29,6 +30,31 @@ class LiveViewTest {
                 "${it.id}|${it.title}|$rows"
             } ?: "-"
             assertEquals("delta step $index", expected, summary)
+        }
+    }
+
+    /** The thread list, composer and settings patches as Rust wrote them give what Rust holds after each. */
+    @Test fun appliesTheRecordedPatchesInOrder() {
+        val folder = File("src/test/fixtures/view-patches")
+        fun delta(index: Int) = ViewDelta.bincodeDeserialize(folder.resolve("$index.bin").readBytes())
+        fun rows(rows: List<ThreadRowView>) = rows.joinToString(",") { "${it.id}:${it.status}" }
+        val view = LiveView(delta(0))
+        folder.resolve("expected.txt").readText().split("\n").forEachIndexed { index, expected ->
+            if (index > 0) view.apply(delta(index))
+            val list = view.sidebar.value
+            val composer = view.composer.value
+            val settings = view.settings.value
+            val lists = list.sections.map { "${it.kind}=${rows(it.rows)}" } +
+                list.projects.map { "${it.id}=${rows(it.threads)}/${rows(it.earlier)}" }
+            val actual = listOf(
+                lists.joinToString(";"), rows(list.settled), rows(list.snoozed), rows(list.surfaceThreads),
+                composer.draft,
+                composer.modelGroups.joinToString(",") { it.key },
+                composer.favoriteModels.joinToString(",") { it.option.model },
+                settings.projects.joinToString(",") { "${it.id}:${it.threadCount}" },
+                settings.scheduledThreadChoices.joinToString(",") { it.id },
+            ).joinToString("|")
+            assertEquals("patch $index", expected, actual)
         }
     }
 

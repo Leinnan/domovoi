@@ -278,8 +278,10 @@ struct UsageMeter: View {
     var compact: (() -> Void)?
     var inspectContext: (() -> Void)?
     var closeContext: (() -> Void)?
+    /// Opens Limits & Credits.
+    var showLimits: (() -> Void)?
     /// Opens the Usage page.
-    var showAll: (() -> Void)?
+    var showUsage: (() -> Void)?
     @State private var showing = false
 
     /// What the ring fills to: the context, else the fullest limit.
@@ -287,15 +289,15 @@ struct UsageMeter: View {
         if let context = usage.context {
             return context.maxTokens > 0 ? (context.percent, context.compactAtPercent, context.tint) : nil
         }
-        return usage.fullest.map { ($0.percent, 0, $0.tint) }
+        return usage.fullest.map { ($0.remainingPercent, $0.paceRemainingTick, $0.remainingTint) }
     }
 
     private var label: String {
         if let context = usage.context { return context.maxTokens > 0 ? "\(context.percent)%" : context.label }
-        if let fullest = usage.fullest { return "\(fullest.percent)%" }
+        if let fullest = usage.fullest { return "\(fullest.remainingPercent)% left" }
         if let balance = usage.balance {
             if balance.observed && !balance.usable { return "Exhausted" }
-            if let first = balance.amounts.first { return "\(first.currency) \(first.total)" }
+            if let first = balance.amounts.first { return CurrencyFormat.total(first) }
             return "Balance"
         }
         return ""
@@ -323,7 +325,7 @@ struct UsageMeter: View {
             lines.append("Context: \(context.label)\(context.maxTokens > 0 ? " (\(context.percent)%)" : "")")
         }
         if let fullest = usage.fullest, let provider = usage.limits?.provider {
-            lines.append("\(provider) \(fullest.label): \(fullest.percent)% used\(fullest.resets.isEmpty ? "" : ", resets \(fullest.resets)")")
+            lines.append("\(provider) \(fullest.label): \(fullest.remainingPercent)% remaining (\(fullest.percent)% used)\(fullest.resets.isEmpty ? "" : ", resets \(fullest.resets)")")
         } else if !usage.limitsNotice.isEmpty, let provider = usage.limits?.provider {
             lines.append("\(provider) limits: \(usage.limitsNotice)")
         }
@@ -396,7 +398,8 @@ struct UsageMeter: View {
                     }
                 },
                 inspectContext: inspectContext,
-                showAll: showAll.map { showAll in { showing = false; showAll() } }
+                showLimits: showLimits.map { showLimits in { showing = false; showLimits() } },
+                showUsage: showUsage.map { showUsage in { showing = false; showUsage() } }
             )
             .presentationCompactAdaptation(.popover)
         }
@@ -405,7 +408,7 @@ struct UsageMeter: View {
         }
         .accessibilityLabel("Usage")
         .accessibilityValue(summary.joined(separator: ". "))
-        .accessibilityHint("Shows the context window and the provider's limits")
+        .accessibilityHint("Shows context, limits, and shortcuts to Limits and Usage")
     }
 }
 
@@ -481,7 +484,7 @@ struct WorkProgressStrip: View {
         }
         .buttonStyle(.plain)
         #if os(iOS)
-        .glassPanel(in: Capsule())
+        .mevGlassPill(interactive: false)
         #else
         .glassChip(in: RoundedRectangle(cornerRadius: Radius.chip + 2, style: .continuous))
         #endif
@@ -585,6 +588,60 @@ struct WorkProgressPanel: View {
         }
         if let explanation = tasks.explanation { Text(explanation).font(.callout) }
         TodoSteps(todos: tasks.todos)
+    }
+}
+
+/// A folder with a fork's code, where Claude works without the folder's own
+/// settings until a person trusts it.
+struct UntrustedFolderCard: View {
+    let folder: UntrustedFolderView
+    let send: (Event) -> Void
+    @State private var confirming = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            Label(folder.title, systemImage: "shield.lefthalf.filled").fontWeight(.medium)
+            Text(folder.detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: Space.s) {
+                Button("Trust This Folder…") { confirming = true }.buttonStyle(.bordered)
+                if let url = URL(string: folder.url), !folder.url.isEmpty { Link("Pull Request", destination: url) }
+            }
+        }
+        .font(TypeRole.meta)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .confirmationDialog("Trust this folder?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Trust This Folder", role: .destructive) { send(.trustFolder(path: folder.folderPath)) }
+        } message: {
+            Text(folder.confirmation)
+        }
+    }
+}
+
+/// Whether a claude.ai plan may pay for Claude's work, asked once.
+struct SubscriptionChoiceCard: View {
+    let choice: SubscriptionChoiceView
+    let send: (Event) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            Label(choice.title, systemImage: "creditcard").fontWeight(.medium)
+            Text(choice.detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let url = URL(string: choice.url) { Link("Anthropic’s Terms", destination: url) }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Space.s) { buttons }
+                VStack(alignment: .leading, spacing: Space.s) { buttons }
+            }
+        }
+        .font(TypeRole.meta)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var buttons: some View {
+        ForEach(choice.choices, id: \.value) { option in
+            // Borderless in a form row takes the whole row's tap; bordered does not.
+            Button(option.label) { send(.setSettingText(key: choice.key, value: option.value)) }
+                .buttonStyle(.bordered)
+        }
     }
 }
 

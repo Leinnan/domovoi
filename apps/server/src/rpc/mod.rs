@@ -4,6 +4,7 @@ mod access;
 pub(crate) mod admin_failure;
 pub(crate) mod agent_sessions;
 mod artifacts;
+mod bots;
 mod connect;
 mod fs;
 mod git_ops;
@@ -41,6 +42,7 @@ pub fn router() -> Router<ConnCtx> {
         "server.signalProcess",
     ]);
     let r = server::register(r);
+    let r = bots::register(r);
     let r = shell::register(r);
     let r = fs::register(r);
     let r = terminal::register(r);
@@ -66,16 +68,7 @@ pub fn router() -> Router<ConnCtx> {
     vcs::register(r)
 }
 
-/// The failure of a call that cannot fail, and the element of a list that is
-/// always empty: a type with no value.
-#[derive(Debug, Clone, Copy)]
-pub enum Never {}
-
-impl serde::Serialize for Never {
-    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-        match *self {}
-    }
-}
+pub use domovoi_sys::never::Never;
 
 /// Emits `items`, then stays open until the client interrupts (subscriptions
 /// that have no further updates yet).
@@ -95,12 +88,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// The methods the client core calls, read from where it builds its
-    /// requests (`apps/domovoi-core/src/requests.rs`): the literal given to
+    /// requests (`crates/domovoi-core/src/requests.rs`): the literal given to
     /// `built(`, `bare(` or `method:`, and a method named by a constant.
     fn called_by_the_client_core() -> BTreeSet<String> {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../domovoi-core/src/requests.rs"
+            "/../../crates/domovoi-core/src/requests.rs"
         );
         let source = std::fs::read_to_string(path).expect("the client core's requests");
         let source = source.split("#[cfg(test)]").next().unwrap_or_default();

@@ -19,6 +19,7 @@ In any client, open the server's **Providers** settings. **Model services** list
 | --- | --- | --- | --- |
 | DeepSeek | `https://api.deepseek.com/anthropic` | `https://api.deepseek.com` | required |
 | Z.ai (GLM) | `https://api.z.ai/api/anthropic` | `https://api.z.ai/api/v1` | required |
+| oMLX | `http://localhost:8000` | `http://localhost:8000/v1` | optional |
 | Self-hosted (Anthropic API) | `http://localhost:4000` (edit it) | none | optional |
 | Self-hosted (Responses API) | none | `http://localhost:11434/v1` (edit it) | optional |
 | Custom | none (enter it) | none (enter it) | required |
@@ -43,6 +44,8 @@ A service's models get a section of their own in the model picker, beside the ag
 
 ```sh
 domovoi-server services presets
+domovoi-server services detect
+domovoi-server services add --preset omlx --model qwen3-coder="Qwen3 Coder"
 printenv DEEPSEEK_API_KEY | domovoi-server services add --preset deepseek --key-stdin
 domovoi-server services test deepseek
 domovoi-server services default claude deepseek
@@ -68,6 +71,21 @@ HTTPS addresses are accepted everywhere. Plain HTTP is accepted only for hosts t
 - names that resolve only locally: `.local`, `.lan`, `.internal`, `.home.arpa`, `.ts.net`, `.localhost` and `.test`.
 
 This keeps a key from crossing the internet in the clear.
+
+### oMLX
+
+The **oMLX** preset connects both Claude Code (`http://localhost:8000`) and Codex (`http://localhost:8000/v1`) to a local oMLX server with optional authentication (`Authorization: Bearer` by default; `x-api-key` also works).
+
+In **Settings → Providers → Model Services**, click **Detect oMLX** (or run `domovoi-server services detect`) to probe for a running local oMLX server. Detection never runs automatically on server startup, Settings open, or Usage/Limits. When clicked, it checks:
+
+- local endpoints of already-saved oMLX services;
+- non-secret fields from `~/.omlx/settings.json` (`server.host`, `server.port`, legacy top-level `host`/`port`, `model.default_model`, `skip_api_key_verification`, and `auth.allow_unauthenticated_inference` — never `auth.api_key`, `sub_keys`, or `admin_key`);
+- optional `DOMOVOI_OMLX_URL` (local addresses only) and `OMLX_PORT` environment variables;
+- default port `8000` (`127.0.0.1`, falling back to `[::1]` on connect failure).
+
+When oMLX is found, Domovoi reads `/v1/models/status` (falling back to `/v1/models` with `max_model_len` on older releases), keeps chat/VLM models (`llm`, `vlm`, or untyped) while excluding embeddings, rerankers, and decision models, and offers **Add oMLX** (or **Sync N new models** if already added) with the editor pre-filled. Once saved, the detected address, models, main Claude Code role, and credential policy persist in `model-services.json` across restarts with no automatic re-probing.
+
+Local connection checks allow up to 90 seconds so large MLX models can cold-load from SSD. Because Claude Code runs with an isolated per-revision `CLAUDE_CONFIG_DIR`, entries in `~/.claude/settings.json` do not override the oMLX address. Codex requires an oMLX release that implements `POST /v1/responses`; note upstream caveat [jundot/omlx#3371](https://github.com/jundot/omlx/issues/3371) regarding non-`function` (namespaced) MCP tool types on `/v1/responses`.
 
 ## What a conversation keeps
 

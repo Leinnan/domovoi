@@ -37,6 +37,18 @@ struct DiagramPreview: View {
     /// The server is drawing it.
     private var rendering: Bool { diagram?.pending == true && !failed }
 
+    /// Dedicated cookie-free, cache-free session matching `ImageStore` / `Core`.
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
+        return URLSession(configuration: config)
+    }()
+
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {
             if let openArtifact {
@@ -100,7 +112,7 @@ struct DiagramPreview: View {
             guard let address = diagram?.url, let url = URL(string: address) else { return }
             loadFailed = false
             do {
-                let (data, response) = try await URLSession.shared.data(from: url)
+                let (data, response) = try await Self.session.data(from: url)
                 guard !Task.isCancelled else { return }
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
                 #if os(macOS)

@@ -33,21 +33,28 @@ import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.ManageSearch
 import androidx.compose.material.icons.outlined.Merge
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.PanTool
 import androidx.compose.material.icons.outlined.Tag
+import androidx.compose.material3.AssistChip
+import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Checklist
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.CreateNewFolder
+import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Layers
@@ -58,6 +65,8 @@ import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.MergeType
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.material3.Surface
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -110,6 +119,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -123,11 +133,19 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.crayen.domovoi.ui.common.run
+import com.crayen.domovoi.ui.common.icon
+import com.crayen.domovoi.ui.common.DeleteBotDialog
+import com.crayen.domovoi.ui.common.BotPicture
+import com.crayen.domovoi.app.BotAction
+import com.crayen.domovoi.app.ThreadBotView
 import com.crayen.domovoi.app.Event
+import com.crayen.domovoi.ui.projects.CloneRow
 import com.crayen.domovoi.app.SidebarProjectView
 import com.crayen.domovoi.app.ThreadRowView
 import com.crayen.domovoi.core.Core
 import com.crayen.domovoi.ui.common.ConnectionBanner
+import com.crayen.domovoi.ui.common.CountBadge
 import com.crayen.domovoi.ui.common.EmptyState
 import com.crayen.domovoi.ui.common.ProjectIconTile
 import com.crayen.domovoi.ui.common.SectionHeader
@@ -150,15 +168,18 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
     val sidebar by core.view.sidebar.watch()
     val connection by core.view.connection.watch()
     val sessions by core.view.agentSessions.watch()
-    var search by rememberSaveable { mutableStateOf(sidebar.searchQuery) }
+    val cloneSheet by core.view.cloneSheet.watch()
+    val clones by core.view.clones.watch()
+    // The project whose tags are being picked, and what a new tag goes on.
+    var taggingProject by remember { mutableStateOf<String?>(null) }
+    var newTag by remember { mutableStateOf<Pair<String?, String?>?>(null) }
     var acting by remember { mutableStateOf<ThreadRowView?>(null) }
+    var deletingBot by remember { mutableStateOf<ThreadBotView?>(null) }
+    var renamingBot by remember { mutableStateOf<ThreadRowView?>(null) }
     var snoozing by remember { mutableStateOf<ThreadRowView?>(null) }
     var pickingDate by remember { mutableStateOf<ThreadRowView?>(null) }
     var pickingTime by remember { mutableStateOf<Pair<ThreadRowView, java.time.LocalDate>?>(null) }
     var iconProject by remember { mutableStateOf<String?>(null) }
-    // Needs you and Snoozed fold like the status sections; the list keeps which (as on iOS).
-    var needsYouExpanded by rememberSaveable { mutableStateOf(true) }
-    var snoozedExpanded by rememberSaveable { mutableStateOf(true) }
     var deleting by remember { mutableStateOf<ThreadRowView?>(null) }
     var askingName by remember { mutableStateOf(false) }
     val earlierShown = remember { mutableStateOf(setOf<String>()) }
@@ -184,6 +205,23 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
         }
     }
 
+    // A bot without a chat gets one first; the core opens it, and then it shows.
+    var startingChat by remember { mutableStateOf(false) }
+    val shownThread by core.view.threadId.watch()
+    LaunchedEffect(shownThread) {
+        val thread = shownThread
+        if (startingChat && thread != null) {
+            startingChat = false
+            nav.show(Screen.Thread(thread))
+        }
+    }
+    val openRow: (String) -> Unit = { id ->
+        if (id.startsWith("bot:")) {
+            startingChat = true
+            core.update(Event.SelectThread(id))
+        } else nav.show(Screen.Thread(id))
+    }
+
     val newThread: (String?) -> Unit = { project ->
         core.update(Event.NewThread(project))
         nav.show(Screen.NewThread)
@@ -193,9 +231,10 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
         browse = { nav.open(Screen.BrowseFolders) },
         newProject = { askingName = true },
         withoutProject = {
-            val scratch = sidebar.projects.firstOrNull { it.isScratch }
+            val scratch = (sidebar.projects + sidebar.hiddenProjects).firstOrNull { it.isScratch }
             if (scratch != null) newThread(scratch.id) else { core.update(Event.OpenScratch); nav.show(Screen.NewThread) }
         },
+        clone = if (cloneSheet.supported) ({ nav.open(Screen.CloneRepository) }) else null,
     )
 
     Scaffold(
@@ -205,6 +244,7 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                 title = { ServerMenu(core, nav) },
                 actions = {
                     IconButton(onClick = { core.update(Event.OpenPalette) }) { Icon(Icons.Outlined.Search, "Command palette") }
+                    IconButton(onClick = { nav.open(Screen.Bots) }) { Icon(Icons.Outlined.SmartToy, "Bots") }
                     IconButton(onClick = { nav.open(Screen.HostTerminals) }) { Icon(Icons.Outlined.Terminal, "Terminals") }
                     AddProjectMenu(addActions)
                 },
@@ -228,9 +268,32 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
             val reveal = remember { RevealGroup() }
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
                 item("banner") { ConnectionBanner(core) }
-                item("search") {
-                    SearchField(search) { search = it; core.update(Event.SetSearch(it)) }
+                items(clones, key = { "clone/${it.projectId}" }) { row ->
+                    CloneRow(row) { action, value -> core.update(Event.ProjectClone(action, value)) }
                 }
+                item("search") { ThreadSearchBar(sidebar, core) }
+                if (sidebar.searchActive || sidebar.searchSuggestions.isNotEmpty()) {
+                    searchContent(
+                        sidebar = sidebar,
+                        core = core,
+                        openThread = { id -> openRow(id) },
+                        resultRow = { thread ->
+                            item(key = "search/${thread.id}") {
+                                ThreadRow(
+                                    thread = thread,
+                                    core = core,
+                                    showsProject = true,
+                                    byStatus = byStatus,
+                                    selected = thread.id == selectedId,
+                                    onOpen = { openRow(thread.id) },
+                                    onLongPress = { acting = thread },
+                                    onAction = { act(thread, it) },
+                                    reveal = reveal,
+                                )
+                            }
+                        },
+                    )
+                } else {
                 item("filters") {
                     // Material's chips say "selected" themselves.
                     val chips: @Composable RowScope.() -> Unit = {
@@ -238,58 +301,49 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                         FilterChip(selected = sidebar.unreadOnly, onClick = { core.update(Event.SetUnreadOnly(true)) }, label = { Text("Unread") })
                         Spacer(Modifier.weight(1f))
                         FilterChip(
+                            selected = byStatus,
+                            onClick = { core.update(Event.SetSidebarGrouping("status")) },
+                            label = { Text("Status") },
+                        )
+                        FilterChip(
                             selected = !byStatus,
-                            onClick = { core.update(Event.SetSidebarGrouping(if (byStatus) "project" else "status")) },
-                            label = { Text("By project") },
-                            leadingIcon = { Icon(Icons.Outlined.Folder, null, modifier = Modifier.size(16.dp)) },
+                            onClick = { core.update(Event.SetSidebarGrouping("project")) },
+                            label = { Text("Project") },
                         )
                     }
                     // At large text the three no longer fit side by side: the last one moves to its own line.
                     if (isLargeText()) FlowRow(Modifier.padding(horizontal = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s)) { chips() }
                     else Row(Modifier.padding(horizontal = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s)) { chips() }
                 }
+                if (sidebar.hiddenProjectCount > 0u || sidebar.showHiddenProjects) {
+                    item("hidden-projects") {
+                        FilterChip(
+                            selected = sidebar.showHiddenProjects,
+                            onClick = { core.update(Event.SetShowHiddenProjects(!sidebar.showHiddenProjects)) },
+                            label = {
+                                // Shown, they are listed with the others and no longer counted apart.
+                                Text(if (sidebar.showHiddenProjects) "Showing hidden projects" else "Show hidden projects (${sidebar.hiddenProjectCount})")
+                            },
+                            modifier = Modifier.padding(horizontal = Space.l),
+                        )
+                    }
+                }
                 val row: LazyListScope.(ThreadRowView, String) -> Unit = { thread, section ->
                     item(key = "$section/${thread.id}") {
                         ThreadRow(
                             thread = thread,
                             core = core,
-                            // Under a status, Needs you or Snoozed, no header names the project.
-                            showsProject = byStatus || section == "needs" || section == "snoozed",
+                            // Under a status/tray section, no header names the project.
+                            showsProject = byStatus || section in setOf("needs-you", "plan-ready", "running", "snoozed", "bots"),
+                            sectionKind = section.takeIf { it in setOf("bots", "inbox", "needs-you", "plan-ready", "running", "snoozed", "inactive", "archived") },
                             byStatus = byStatus,
                             selected = thread.id == selectedId,
-                            onOpen = { nav.show(Screen.Thread(thread.id)) },
+                            onOpen = { openRow(thread.id) },
                             onLongPress = { acting = thread },
                             onAction = { act(thread, it) },
                             reveal = reveal,
                         )
                     }
-                }
-                if (search.isNotEmpty() && (sidebar.searching || sidebar.searchResults.isNotEmpty())) {
-                    item("results-h") { SectionHeader(if (sidebar.searching) "Searching…" else "Results", modifier = Modifier.semantics { heading() }) }
-                    // A hit shows its thread's icon and state when the list has the thread.
-                    val listed = (sidebar.sections.flatMap { it.rows } + sidebar.projects.flatMap { it.threads + it.earlier } + sidebar.snoozed).associateBy { it.id }
-                    items(sidebar.searchResults, key = { "hit/${it.threadId}" }) { hit ->
-                        val thread = listed[hit.threadId]
-                        // Said as one: the hit, then its thread's state where the icons show it.
-                        val spoken = listOfNotNull(
-                            hit.title, hit.projectTitle, hit.snippet,
-                            thread?.statusLabel, "Stopped".takeIf { thread?.status == "interrupted" }, "Unread".takeIf { thread?.unread == true },
-                        ).filter { it.isNotEmpty() }.joinToString(", ")
-                        ListItem(
-                            leadingContent = {
-                                if (thread != null) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
-                                    ProjectIconTile(thread.projectIcon, core, size = 24.dp)
-                                    StatusIcon(thread.status, thread.unread)
-                                } else Icon(Icons.Outlined.ManageSearch, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            },
-                            headlineContent = { Text(hit.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                            supportingContent = { Text("${hit.projectTitle} · ${hit.snippet}", maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                            modifier = Modifier.combinedClickable(onClick = { nav.show(Screen.Thread(hit.threadId)) }).clearAndSetSemantics { contentDescription = spoken },
-                        )
-                    }
-                }
-                if (search.isNotEmpty() && !sidebar.searching && sidebar.searchResults.isEmpty() && nothingListed) {
-                    item("no-results") { EmptyState(Icons.Outlined.Search, "No results for “$search”") }
                 }
                 if (sidebar.terminalAttention.isNotEmpty()) {
                     item("terminal-attention") { SectionHeader("Terminal activity", modifier = Modifier.semantics { heading() }) }
@@ -326,24 +380,25 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                         )
                     }
                 }
-                for (section in if (byStatus) sidebar.sections else emptyList()) {
+                // By status: every core section in order. By project: active trays
+                // (Bots, Needs You, Plan Ready, Running) above Projects, Snoozed below.
+                for (section in sidebar.sections.filter { byStatus || it.kind != "snoozed" }) {
                     item("s/${section.kind}") {
-                        CollapsibleHeader(section.title, section.count, section.expanded, running = section.kind == "running") { core.update(Event.ToggleSection(section.kind)) }
+                        CollapsibleHeader(
+                            title = section.title,
+                            kind = section.kind,
+                            count = section.count,
+                            expanded = section.expanded,
+                            running = section.kind == "running",
+                            onAdd = if (section.kind == "bots") ({ core.update(Event.Bots(BotAction.OpenForm(""))) }) else null,
+                        ) { core.update(Event.ToggleSection(section.kind)) }
                     }
                     section.rows.forEach { row(it, section.kind) }
                     if (section.hiddenCount > 0u) {
                         item("more/${section.kind}") {
-                            TextButton(onClick = { core.update(Event.ShowAllInSection(section.kind)) }, modifier = Modifier.padding(start = Space.s)) { Text("Show ${section.hiddenCount} more") }
+                            TextButton(onClick = { core.update(Event.ShowAllInSection(section.kind)) }, modifier = Modifier.padding(start = 44.dp)) { Text("Show ${section.hiddenCount} more") }
                         }
                     }
-                }
-                // Grouped by status, the Inbox lists what waits on you first.
-                val waiting = if (byStatus) emptyList() else sidebar.projects.flatMap { it.threads }.filter { it.status == "approval" }
-                if (search.isEmpty() && waiting.isNotEmpty()) {
-                    item("needs-h") {
-                        CollapsibleHeader("Needs you", waiting.size.toUInt(), needsYouExpanded, tint = LocalTints.current.caution) { needsYouExpanded = !needsYouExpanded }
-                    }
-                    if (needsYouExpanded) waiting.forEach { row(it, "needs") }
                 }
                 for (project in if (byStatus) emptyList() else sidebar.projects) {
                     item("p/${project.id}") {
@@ -354,32 +409,47 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                             onStartFromIssue = { core.update(Event.OpenIssuePicker(project.id, false)) },
                             // The picker reads the project's settings, which the list alone doesn't load.
                             onChangeIcon = { core.update(Event.LoadSettings("projects")); iconProject = project.id },
+                            onPin = { core.update(Event.SetProjectPinned(project.id, !project.pinned)) },
+                            onHide = { core.update(Event.SetProjectHidden(project.id, !project.hidden)) },
+                            onTags = { taggingProject = project.id },
                         )
                     }
                     if (!project.expanded) continue
                     project.threads.forEach { row(it, project.id) }
                     if (project.hiddenCount > 0u) {
                         item("more/${project.id}") {
-                            TextButton(onClick = { core.update(Event.ShowAllThreads(project.id)) }, modifier = Modifier.padding(start = Space.s)) { Text("Show ${project.hiddenCount} more") }
+                            TextButton(onClick = { core.update(Event.ShowAllThreads(project.id)) }, modifier = Modifier.padding(start = 32.dp)) { Text("Show ${project.hiddenCount} more") }
                         }
                     }
                     if (project.earlierCount > 0u) earlier(project, earlierShown.value.contains(project.id), { shown ->
                         earlierShown.value = if (shown) earlierShown.value + project.id else earlierShown.value - project.id
                     }, row, onShowAll = { core.update(Event.ShowAllThreads(project.id)) })
                 }
-                if (!byStatus && sidebar.snoozed.isNotEmpty() && search.isEmpty()) {
-                    item("snoozed-h") {
-                        CollapsibleHeader("Snoozed", sidebar.snoozed.size.toUInt(), snoozedExpanded, tint = MaterialTheme.colorScheme.onSurfaceVariant) { snoozedExpanded = !snoozedExpanded }
+                if (!byStatus) {
+                    for (section in sidebar.sections.filter { it.kind == "snoozed" }) {
+                        item("s/${section.kind}") {
+                            CollapsibleHeader(
+                                title = section.title,
+                                kind = section.kind,
+                                count = section.count,
+                                expanded = section.expanded,
+                            ) { core.update(Event.ToggleSection(section.kind)) }
+                        }
+                        section.rows.forEach { row(it, section.kind) }
+                        if (section.hiddenCount > 0u) {
+                            item("more/${section.kind}") {
+                                TextButton(onClick = { core.update(Event.ShowAllInSection(section.kind)) }, modifier = Modifier.padding(start = 44.dp)) { Text("Show ${section.hiddenCount} more") }
+                            }
+                        }
                     }
-                    if (snoozedExpanded) sidebar.snoozed.forEach { row(it, "snoozed") }
                 }
-                if (sidebar.unreadOnly && search.isEmpty() && nothingListed) {
+                if (sidebar.unreadOnly && !sidebar.searchActive && nothingListed) {
                     item("caught-up") {
                         EmptyState(Icons.Outlined.CheckCircle, "All caught up", "No thread has news you haven't seen.") {
                             OutlinedButton(onClick = { core.update(Event.SetUnreadOnly(false)) }) { Text("Show all threads") }
                         }
                     }
-                } else if (sidebar.projects.isEmpty() && connection.state == "connected" && search.isEmpty()) {
+                } else if (sidebar.projects.isEmpty() && connection.state == "connected" && !sidebar.searchActive) {
                     item("empty") {
                         val available = sessions.available.toInt()
                         EmptyState(
@@ -390,6 +460,7 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                             Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
                                 Button(onClick = addActions.importSessions, modifier = Modifier.fillMaxWidth()) { Text("Import from Claude Code") }
                                 OutlinedButton(onClick = addActions.browse, modifier = Modifier.fillMaxWidth()) { Text("Add folder on server") }
+                                addActions.clone?.let { OutlinedButton(onClick = it, modifier = Modifier.fillMaxWidth()) { Text("Clone repository") } }
                                 Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                                     OutlinedButton(onClick = addActions.newProject, modifier = Modifier.weight(1f)) { Text("New project") }
                                     OutlinedButton(onClick = addActions.withoutProject, modifier = Modifier.weight(1f)) { Text("No project") }
@@ -397,7 +468,7 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                             }
                         }
                     }
-                } else if (sidebar.projects.isEmpty() && search.isEmpty()) {
+                } else if (sidebar.projects.isEmpty() && !sidebar.searchActive) {
                     // Nothing kept from last time and no server yet: said, not an empty list.
                     item("unreachable") {
                         if (connection.state in setOf("connecting", "reconnecting", "pairing")) {
@@ -405,17 +476,55 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                         } else {
                             EmptyState(Icons.Outlined.CloudOff, "Can't reach the server", connection.error) {
                                 Button(onClick = {
-                                    if (connection.activeEnvironmentId.isEmpty()) core.update(Event.NetworkChanged) else core.update(Event.SelectEnvironment(connection.activeEnvironmentId))
+                                    if (connection.activeEnvironmentId.isEmpty()) core.update(Event.NetworkChanged) else core.update(Event.Reconnect)
                                 }) { Text("Try again") }
                             }
                         }
                     }
                 }
+                }
             }
         }
     }
 
-    acting?.let { thread ->
+    acting?.takeIf { it.bot != null }?.let { thread ->
+        val bot = thread.bot ?: return@let
+        val context = LocalContext.current
+        ModalBottomSheet(onDismissRequest = { acting = null }) {
+            Text(bot.botName, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = Space.xl, vertical = Space.s))
+            bot.botMenu.forEach { item ->
+                val color = if (item.entry == "delete") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                ListItem(
+                    headlineContent = { Text(item.entryLabel, color = color) },
+                    leadingContent = { Icon(item.icon, null, tint = color) },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.combinedClickable(onClick = {
+                        acting = null
+                        item.run(
+                            bot, core::update, openBots = { nav.open(Screen.Bots) },
+                            openFiles = { nav.show(Screen.Thread(thread.id)); nav.open(Screen.Files) },
+                            archive = { core.update(Event.ArchiveThread(thread.id, true)) },
+                            copyId = { copyText(context, thread.id) }, rename = { renamingBot = thread }, confirm = { deletingBot = bot },
+                        )
+                    }),
+                )
+            }
+            Spacer(Modifier.height(Space.l))
+        }
+    }
+    renamingBot?.let { row ->
+        NameDialog("Rename bot", "Name", "Rename", row.title, onDismiss = { renamingBot = null }) {
+            renamingBot = null
+            core.update(Event.RenameThread(row.id, it))
+        }
+    }
+    deletingBot?.let { bot ->
+        DeleteBotDialog(bot, onDismiss = { deletingBot = null }) {
+            deletingBot = null
+            core.update(Event.Bots(BotAction.Delete(bot.botId)))
+        }
+    }
+    acting?.takeIf { it.bot == null }?.let { thread ->
         ThreadActionsSheet(
             thread = thread,
             byStatus = byStatus,
@@ -424,7 +533,28 @@ fun ThreadListPane(core: Core, nav: Navigator, snackbars: SnackbarHostState, sel
                 acting = null
                 act(thread, action)
             },
+            tags = sidebar.tags,
+            onTag = { tagId, on -> acting = null; core.update(Event.SetThreadTag(thread.id, tagId, on)) },
+            onNewTag = { acting = null; newTag = thread.id to null },
         )
+    }
+    taggingProject?.let { id ->
+        (sidebar.projects + sidebar.hiddenProjects).firstOrNull { it.id == id }?.let { project ->
+            TagsDialog(
+                title = project.title,
+                tags = sidebar.tags,
+                held = project.tags.map { it.id }.toSet(),
+                onDismiss = { taggingProject = null },
+                onToggle = { tagId, on -> core.update(Event.SetProjectTag(id, tagId, on)) },
+                onNew = { taggingProject = null; newTag = null to id },
+            )
+        }
+    }
+    newTag?.let { (threadId, projectId) ->
+        NameDialog("New tag", "Name", "Create", onDismiss = { newTag = null }) { name ->
+            newTag = null
+            core.update(Event.CreateTag(name, "", threadId, projectId))
+        }
     }
     snoozing?.let { thread ->
         SnoozeSheet(
@@ -542,36 +672,13 @@ private fun LazyListScope.earlier(
 
 private fun Modifier.rotateIf(on: Boolean) = this.rotate(if (on) 180f else 0f)
 
-@Composable
-private fun SearchField(value: String, onChange: (String) -> Unit) {
-    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
-    val requests = com.crayen.domovoi.ui.nav.LocalSearchRequests.current
-    LaunchedEffect(requests) { requests.collect { focus.requestFocus() } }
-    TextField(
-        value = value,
-        onValueChange = onChange,
-        placeholder = { Text("Search threads") },
-        leadingIcon = { Icon(Icons.Outlined.Search, null) },
-        trailingIcon = { if (value.isNotEmpty()) IconButton(onClick = { onChange("") }) { Icon(Icons.Outlined.Close, "Clear search") } },
-        singleLine = true,
-        shape = CircleShape,
-        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        colors = TextFieldDefaults.colors(
-            focusedIndicatorColor = Color.Transparent,
-            unfocusedIndicatorColor = Color.Transparent,
-            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s).focusRequester(focus),
-    )
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ThreadRow(
     thread: ThreadRowView,
     core: Core,
     showsProject: Boolean,
+    sectionKind: String? = null,
     byStatus: Boolean,
     selected: Boolean,
     onOpen: () -> Unit,
@@ -583,76 +690,128 @@ private fun ThreadRow(
     val scheme = MaterialTheme.colorScheme
     val tints = LocalTints.current
     // Behind the row's end, outermost last: Settle, Snooze, Archive. Behind its start: Pin, Unread.
-    val trailing = listOf(
+    val bot = thread.bot
+    val trailing = if (bot != null) emptyList() else listOf(
         RowSwipeAction(settleLabel(thread, byStatus), Icons.Outlined.Inventory2, scheme.tertiaryContainer, scheme.onTertiaryContainer) { onAction(RowAction.Settle) },
         if (thread.snoozedUntilMs > 0) RowSwipeAction("Wake", Icons.Outlined.WbSunny, tints.planContainer, tints.plan) { onAction(RowAction.Wake) }
         else RowSwipeAction("Snooze", Icons.Outlined.Bedtime, tints.planContainer, tints.plan) { onAction(RowAction.Snooze) },
         RowSwipeAction(if (thread.archived) "Unarchive" else "Archive", Icons.Outlined.Archive, scheme.surfaceVariant, scheme.onSurfaceVariant) { onAction(RowAction.Archive) },
     )
-    val leading = listOfNotNull(
+    val leading = if (bot != null) emptyList() else listOfNotNull(
         RowSwipeAction(if (thread.pinned) "Unpin" else "Pin", Icons.Outlined.PushPin, tints.caution, scheme.surface) { onAction(RowAction.Pin) },
         RowSwipeAction("Unread", Icons.Outlined.MarkChatUnread, scheme.primaryContainer, scheme.onPrimaryContainer, spoken = "Mark as unread") { onAction(RowAction.Unread) }.takeIf { !thread.unread },
     )
     val large = isLargeText()
     // "project · model" (the project when no header names it), and the branch.
-    val subtitle = listOfNotNull(thread.projectTitle.takeIf { showsProject }, thread.modelLabel).filter { it.isNotEmpty() }.joinToString(" · ")
-    val details: (@Composable () -> Unit)? = when {
-        large -> { { LargeTextDetails(thread, subtitle) } }
-        subtitle.isEmpty() && thread.branch == null -> null
-        else -> {
-            {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
-                    if (subtitle.isNotEmpty()) Text(subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f, fill = false))
-                    thread.branch?.let { branch ->
-                        Icon(Icons.AutoMirrored.Outlined.CallSplit, null, modifier = Modifier.size(12.dp))
-                        Text(branch, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+    val subtitle = bot?.liveLine ?: listOfNotNull(thread.fromBot?.let { "From ${it.originBotName}" }, thread.projectTitle.takeIf { showsProject }, thread.modelLabel).filter { it.isNotEmpty() }.joinToString(" · ")
+    val hasMarks = thread.secretPending || thread.muted || thread.activeSubagentCount > 0u || thread.waitingChildCount > 0u || thread.scheduledTaskCount > 0u || thread.relation == "fork" || thread.inWorktree || (thread.planReady && thread.statusLabel != "Plan ready") || (thread.source.isNotEmpty() && thread.source != "domovoi") || thread.pinned || thread.issueBadge != null || thread.pullRequest.isNotEmpty()
+    val containerColor = if (selected) scheme.secondaryContainer else scheme.surface
+    val spoken = spokenLabel(thread)
+    RevealRow(leading, trailing, group = reveal, id = thread.id) {
+        Row(
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(Space.m),
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(containerColor)
+                .combinedClickable(
+                    onClick = onOpen,
+                    onLongClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); onLongPress() },
+                    onLongClickLabel = "More actions",
+                )
+                .swipeActions(leading + trailing)
+                .padding(horizontal = Space.m, vertical = Space.s)
+                .clearAndSetSemantics {
+                    contentDescription = spoken
+                    if (selected) this.selected = true
+                },
+        ) {
+            if (bot?.besideChat == true) {
+                Box(Modifier.padding(start = 36.dp, top = 2.dp)) { StatusIcon(thread.status, thread.unread) }
+            } else if (bot != null) {
+                Box(Modifier.size(32.dp)) {
+                    BotPicture(bot.botLook, bot.botPaused, 32.dp)
+                    if (thread.status != "idle" || thread.unread) {
+                        Box(
+                            Modifier.align(Alignment.BottomEnd)
+                                .background(containerColor, CircleShape)
+                                .padding(1.dp),
+                        ) { StatusIcon(thread.status, thread.unread, modifier = Modifier.size(14.dp)) }
+                    }
+                }
+            } else if (showsProject) {
+                Box(Modifier.size(32.dp)) {
+                    ProjectIconTile(thread.projectIcon, core, size = 32.dp)
+                    if (thread.unread) {
+                        Box(
+                            Modifier.align(Alignment.TopStart)
+                                .size(9.dp)
+                                .background(scheme.primary, CircleShape)
+                                .border(1.5.dp, containerColor, CircleShape),
+                        )
+                    }
+                    if (thread.status in setOf("working", "approval", "failed", "interrupted")) {
+                        Box(
+                            Modifier.align(Alignment.BottomEnd)
+                                .background(containerColor, CircleShape)
+                                .padding(1.dp),
+                        ) { StatusIcon(thread.status, false, modifier = Modifier.size(14.dp)) }
+                    } else if (thread.planReady && sectionKind != "plan-ready") {
+                        Box(
+                            Modifier.align(Alignment.BottomEnd)
+                                .background(containerColor, CircleShape)
+                                .padding(1.dp),
+                        ) { Icon(Icons.Outlined.Checklist, null, tint = tints.plan, modifier = Modifier.size(12.dp)) }
+                    }
+                }
+            } else {
+                Box(Modifier.padding(top = 2.dp)) { StatusIcon(thread.status, thread.unread) }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        thread.title,
+                        maxLines = if (large) 4 else 2,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (thread.unread) FontWeight.SemiBold else FontWeight.Normal,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!large) RowTime(thread, sectionKind)
+                }
+                if (large) {
+                    LargeTextDetails(thread, subtitle, sectionKind)
+                } else if (subtitle.isNotEmpty() || thread.branch != null || hasMarks || thread.tags.isNotEmpty()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Space.xs),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            TagMarks(thread.tags)
+                            if (subtitle.isNotEmpty()) {
+                                Text(subtitle, color = subtitleColor(thread).takeIf { it != Color.Unspecified } ?: scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f, fill = false))
+                            }
+                            thread.branch?.let { branch ->
+                                Icon(Icons.AutoMirrored.Outlined.CallSplit, null, tint = scheme.onSurfaceVariant, modifier = Modifier.size(11.dp))
+                                Text(branch, color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        if (hasMarks) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) { RowMarks(thread) }
+                        }
                     }
                 }
             }
         }
-    }
-    // Beside the title; at large text the same marks sit under it (`LargeTextDetails`).
-    val aside: (@Composable () -> Unit)? = if (large) null else {
-        {
-            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(Space.xs)) {
-                RowTime(thread)
-                Row(horizontalArrangement = Arrangement.spacedBy(Space.xs), verticalAlignment = Alignment.CenterVertically) { RowMarks(thread) }
-            }
-        }
-    }
-    val spoken = spokenLabel(thread)
-    RevealRow(leading, trailing, group = reveal, id = thread.id) {
-        ListItem(
-            colors = ListItemDefaults.colors(containerColor = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface),
-            leadingContent = {
-                if (showsProject) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
-                        ProjectIconTile(thread.projectIcon, core, size = 24.dp)
-                        StatusIcon(thread.status, thread.unread)
-                    }
-                } else StatusIcon(thread.status, thread.unread)
-            },
-            headlineContent = {
-                Text(
-                    thread.title, maxLines = if (large) 4 else 2, overflow = TextOverflow.Ellipsis,
-                    fontWeight = if (thread.unread) FontWeight.SemiBold else FontWeight.Normal,
-                )
-            },
-            supportingContent = details,
-            trailingContent = aside,
-            // One element for TalkBack, which says the row as VoiceOver does instead of
-            // reading each mark; the clearing comes last, so it keeps the click, the
-            // long press and the swipe actions set before it.
-            modifier = Modifier.combinedClickable(
-                onClick = onOpen,
-                onLongClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); onLongPress() },
-                onLongClickLabel = "More actions",
-            ).swipeActions(leading + trailing).clearAndSetSemantics {
-                contentDescription = spoken
-                // Only where it is true (the wide layout's open thread): every other row would say "not selected".
-                if (selected) this.selected = true
-            },
-        )
     }
 }
 
@@ -669,7 +828,8 @@ private fun spokenLabel(thread: ThreadRowView): String {
     val sources = thread.source.split(" · ").filter { it.isNotEmpty() && it != "domovoi" }
     return listOf(
         thread.title.ifEmpty { "New thread" },
-        thread.projectTitle,
+        thread.bot?.let { "Bot, ${it.liveLine}" } ?: thread.projectTitle,
+        thread.fromBot?.let { "handed over by ${it.originBotName}" }.orEmpty(),
         // The stop icon has no status label of its own.
         if (thread.statusLabel.isEmpty() && thread.status == "interrupted") "Stopped" else "",
         // A snoozed row shows when it wakes in place of its age.
@@ -696,30 +856,41 @@ private fun spokenLabel(thread: ThreadRowView): String {
         },
         if (thread.planReady && thread.statusLabel != "Plan ready") "Plan ready" else "",
         if (thread.relation == "fork") "fork" else "",
-        if (thread.inWorktree) "in its own worktree" else "",
+        if (thread.inWorktree) thread.worktreeTooltip ?: "in its own worktree" else "",
         if (sources.isEmpty()) "" else "from ${sources.joinToString(" and ")}",
         thread.issueBadge?.let { "issue $it" }.orEmpty(),
         if (thread.pullRequest.isEmpty()) "" else listOf("pull request", thread.pullRequest, thread.pullRequestState).filter { it.isNotEmpty() }.joinToString(" "),
         thread.branch?.let { "branch $it" }.orEmpty(),
+        if (thread.tags.isEmpty()) "" else "tagged ${thread.tags.joinToString(" and ") { it.name }}",
     ).filter { it.isNotEmpty() }.joinToString(", ")
 }
 
 /** The row's status ("Needs you", "Working 6m"), its wake time when snoozed, or its age. */
 @Composable
-private fun RowTime(thread: ThreadRowView) {
-    // A plan waits for you, or a run in plan mode ("Planning 6m"): its status as a plan-coloured badge.
-    if (thread.planReady) Pill(thread.statusLabel.ifEmpty { "Plan ready" }, LocalTints.current.plan)
-    else if (thread.planMode && thread.status == "working") Pill(thread.statusLabel.ifEmpty { "Planning" }, LocalTints.current.plan)
-    else Text(
-        when {
-            thread.statusLabel.isNotEmpty() -> thread.statusLabel
-            thread.snoozedUntilMs > 0 -> SnoozeTimes.label(thread.snoozedUntilMs)
-            else -> thread.age
-        },
-        style = MaterialTheme.typography.labelSmall,
-        color = if (thread.status == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-        fontWeight = if (thread.statusLabel.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
-    )
+private fun RowTime(thread: ThreadRowView, sectionKind: String? = null) {
+    val tints = LocalTints.current
+    val isChildWaiting = thread.waitingChildCount > 0u && thread.status != "approval" && thread.statusLabel == "Input needed"
+    val isPlanReadyLabel = thread.planReady && thread.statusLabel == "Plan ready"
+    val compactLabel = when {
+        sectionKind == "snoozed" && thread.snoozedUntilMs > 0 -> SnoozeTimes.label(thread.snoozedUntilMs)
+        sectionKind == "running" && thread.status == "working" && !(thread.planMode && thread.status == "working") ->
+            thread.statusLabel.removePrefix("Working ").takeIf { it != "Working" }.orEmpty()
+        sectionKind == "plan-ready" && isPlanReadyLabel -> thread.age
+        thread.statusLabel.isNotEmpty() -> thread.statusLabel
+        thread.snoozedUntilMs > 0 -> SnoozeTimes.label(thread.snoozedUntilMs)
+        else -> thread.age
+    }
+    when {
+        isChildWaiting -> Pill(thread.statusLabel, tints.caution)
+        isPlanReadyLabel && sectionKind != "plan-ready" -> Pill("Plan ready", tints.plan)
+        thread.planMode && thread.status == "working" -> Pill(thread.statusLabel.ifEmpty { "Planning" }, tints.plan)
+        compactLabel.isNotEmpty() -> Text(
+            compactLabel,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (thread.status == "failed") MaterialTheme.colorScheme.error else if (thread.status == "approval") tints.caution else MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = if (thread.statusLabel.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
+        )
+    }
 }
 
 /**
@@ -746,11 +917,17 @@ private fun RowMarks(thread: ThreadRowView, size: Dp = 12.dp) {
     }
     if (thread.relation == "fork") Icon(Icons.AutoMirrored.Outlined.CallSplit, null, modifier = Modifier.size(size), tint = quiet)
     if (thread.inWorktree) Icon(Icons.Outlined.Layers, null, modifier = Modifier.size(size), tint = quiet)
+    if (thread.planReady && thread.statusLabel != "Plan ready") Icon(Icons.Outlined.Checklist, null, modifier = Modifier.size(size), tint = LocalTints.current.plan)
     SourceBadge(thread.source)
     if (thread.pinned) Icon(Icons.Filled.PushPin, null, modifier = Modifier.size(size), tint = quiet)
     thread.issueBadge?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
     if (thread.pullRequest.isNotEmpty()) PullRequestBadge(thread.pullRequest, thread.pullRequestState)
 }
+
+/** A bot's failed run stands out; every other line is as quiet as the row makes it. */
+@Composable
+private fun subtitleColor(thread: ThreadRowView): Color =
+    if (thread.bot?.liveTone == "failed") MaterialTheme.colorScheme.error else Color.Unspecified
 
 /**
  * Under the title at large text, as the iPhone app lays a row out at its
@@ -759,13 +936,13 @@ private fun RowMarks(thread: ThreadRowView, size: Dp = 12.dp) {
  * the title.
  */
 @Composable
-private fun LargeTextDetails(thread: ThreadRowView, subtitle: String) {
+private fun LargeTextDetails(thread: ThreadRowView, subtitle: String, sectionKind: String? = null) {
     // Icons sized in dp stay small beside text this large: they grow with it.
     val icon = 12.dp * LocalDensity.current.fontScale
     Column(verticalArrangement = Arrangement.spacedBy(Space.xs)) {
         if (subtitle.isNotEmpty() || thread.branch != null) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs), itemVerticalAlignment = Alignment.CenterVertically) {
-                if (subtitle.isNotEmpty()) Text(subtitle, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                if (subtitle.isNotEmpty()) Text(subtitle, color = subtitleColor(thread), maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
                 thread.branch?.let { branch ->
                     // The icon stays with its name when the two wrap.
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
@@ -781,7 +958,7 @@ private fun LargeTextDetails(thread: ThreadRowView, subtitle: String) {
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             RowMarks(thread, size = icon)
-            RowTime(thread)
+            RowTime(thread, sectionKind)
         }
     }
 }
@@ -816,12 +993,44 @@ private fun PullRequestBadge(number: String, state: String) {
 /** "1 thread", "4 threads": a header's count, said. */
 private fun spokenCount(count: UInt) = if (count == 1u) "1 thread" else "$count threads"
 
+@Composable
+private fun sectionTint(kind: String): Color? = when (kind) {
+    "bots" -> LocalTints.current.codex
+    "inbox" -> MaterialTheme.colorScheme.primary
+    "needs-you" -> LocalTints.current.caution
+    "plan-ready" -> LocalTints.current.plan
+    "running" -> LocalTints.current.success
+    "snoozed" -> LocalTints.current.plan
+    else -> null
+}
+
+private fun sectionIcon(kind: String): androidx.compose.ui.graphics.vector.ImageVector = when (kind) {
+    "bots" -> Icons.Outlined.SmartToy
+    "inbox" -> Icons.Outlined.Inbox
+    "needs-you" -> Icons.Outlined.PanTool
+    "plan-ready" -> Icons.Outlined.Checklist
+    "snoozed" -> Icons.Outlined.Bedtime
+    "inactive" -> Icons.Outlined.DarkMode
+    "archived" -> Icons.Outlined.Archive
+    else -> Icons.Outlined.Folder
+}
+
 /**
- * A header that folds its rows: a chevron, the title and how many threads it holds (a status section, Needs you, Snoozed).
+ * A header that folds its rows: a chevron, a semantic section icon, the title, and a count capsule.
  * To TalkBack it is one heading, "Inbox, 4 threads", that says whether it is expanded (as the iPhone app's does).
  */
 @Composable
-private fun CollapsibleHeader(title: String, count: UInt, expanded: Boolean, tint: Color? = null, running: Boolean = false, onToggle: () -> Unit) {
+private fun CollapsibleHeader(title: String, kind: String, count: UInt, expanded: Boolean, running: Boolean = false, onAdd: (() -> Unit)? = null, onToggle: () -> Unit) {
+    if (onAdd != null) {
+        // Its own stop for a screen reader, beside the header.
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { CollapsibleHeader(title, kind, count, expanded, running, null, onToggle) }
+            IconButton(onClick = onAdd) { Icon(Icons.Outlined.Add, "New bot") }
+        }
+        return
+    }
+    val tint = sectionTint(kind)
+    val badgeTint = tint?.takeIf { kind in setOf("needs-you", "plan-ready", "running", "inbox") }
     SectionHeader(
         title,
         modifier = Modifier
@@ -832,13 +1041,24 @@ private fun CollapsibleHeader(title: String, count: UInt, expanded: Boolean, tin
                 contentDescription = "$title, ${spokenCount(count)}"
                 stateDescription = if (expanded) "Expanded" else "Collapsed"
             },
-        icon = if (expanded) Icons.Outlined.ExpandMore else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-        tint = tint,
-        trailing = {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s), modifier = Modifier.padding(end = Space.m)) {
-                if (running && count > 0u) CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp)
-                if (count > 0u) Text("$count", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        leading = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
+                Icon(
+                    if (expanded) Icons.Outlined.ExpandMore else Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                    null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                )
+                if (running && count > 0u) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 1.5.dp, color = tint ?: MaterialTheme.colorScheme.primary)
+                } else {
+                    Icon(sectionIcon(kind), null, tint = tint ?: MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                }
             }
+        },
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        trailing = {
+            if (count > 0u) CountBadge(count, tint = badgeTint)
         },
     )
 }
@@ -858,6 +1078,9 @@ private fun ProjectHeader(
     onNewThread: () -> Unit,
     onStartFromIssue: () -> Unit,
     onChangeIcon: () -> Unit,
+    onPin: () -> Unit,
+    onHide: () -> Unit,
+    onTags: () -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
     var menu by remember { mutableStateOf(false) }
@@ -874,11 +1097,12 @@ private fun ProjectHeader(
         else -> null
     }
     // "w, 2 threads" as on the iPhone, then the pin and the folded mark this header also shows.
-    val spoken = listOfNotNull("${project.title}, ${spokenCount(count)}", "Pinned".takeIf { project.pinned }, inside).joinToString(", ")
+    val spoken = listOfNotNull("${project.title}, ${spokenCount(count)}", "Pinned".takeIf { project.pinned }, "Hidden".takeIf { project.hidden }, inside).joinToString(", ")
     Box {
         Row(
             Modifier
                 .fillMaxWidth()
+                .alpha(if (project.hidden) 0.6f else 1f)
                 .combinedClickable(
                     onClickLabel = if (project.expanded) "Collapse" else "Expand",
                     onLongClickLabel = "Project actions",
@@ -911,6 +1135,7 @@ private fun ProjectHeader(
                     // One line with its middle cut; at large text that leaves a few letters, so two lines.
                     maxLines = if (large) 2 else 1, overflow = if (large) TextOverflow.Ellipsis else TextOverflow.MiddleEllipsis, modifier = Modifier.weight(1f, fill = false),
                 )
+                TagMarks(project.tags, names = false)
                 if (project.pinned) Icon(Icons.Filled.PushPin, null, modifier = Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (!project.expanded) when {
@@ -931,6 +1156,9 @@ private fun ProjectHeader(
             DropdownMenuItem(text = { Text("New thread") }, leadingIcon = { Icon(Icons.Outlined.Edit, null) }, onClick = { menu = false; onNewThread() })
             DropdownMenuItem(text = { Text("Start from issue…") }, leadingIcon = { Icon(Icons.Outlined.Tag, null) }, onClick = { menu = false; onStartFromIssue() })
             DropdownMenuItem(text = { Text("Change icon…") }, leadingIcon = { Icon(Icons.Outlined.Palette, null) }, onClick = { menu = false; onChangeIcon() })
+            DropdownMenuItem(text = { Text("Tags…") }, leadingIcon = { Icon(Icons.Outlined.Tag, null) }, onClick = { menu = false; onTags() })
+            DropdownMenuItem(text = { Text(if (project.pinned) "Unpin project" else "Pin project") }, leadingIcon = { Icon(Icons.Outlined.PushPin, null) }, onClick = { menu = false; onPin() })
+            DropdownMenuItem(text = { Text(if (project.hidden) "Show project" else "Hide project") }, leadingIcon = { Icon(if (project.hidden) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff, null) }, onClick = { menu = false; onHide() })
         }
     }
 }
@@ -945,10 +1173,39 @@ private enum class RowAction { Pin, Unread, Snooze, Wake, Settle, Mute, CopyId, 
 
 /** Everything a row can do, on a long press. */
 @Composable
-private fun ThreadActionsSheet(thread: ThreadRowView, byStatus: Boolean, onDismiss: () -> Unit, onAction: (RowAction) -> Unit) {
+private fun ThreadActionsSheet(
+    thread: ThreadRowView,
+    byStatus: Boolean,
+    onDismiss: () -> Unit,
+    onAction: (RowAction) -> Unit,
+    tags: List<com.crayen.domovoi.app.TagRefView> = emptyList(),
+    onTag: (String, Boolean) -> Unit = { _, _ -> },
+    onNewTag: () -> Unit,
+) {
     val context = LocalContext.current
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Text(thread.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = Space.xl, vertical = Space.s))
+        run {
+            FlowRow(
+                modifier = Modifier.padding(horizontal = Space.xl),
+                horizontalArrangement = Arrangement.spacedBy(Space.xs),
+            ) {
+                tags.forEach { tag ->
+                    val held = thread.tags.any { it.id == tag.id && !it.inherited }
+                    FilterChip(
+                        selected = held,
+                        onClick = { onTag(tag.id, !held) },
+                        label = { Text(tag.name) },
+                        leadingIcon = {
+                            Box(
+                                Modifier.size(8.dp).clip(CircleShape).background(tagSwatch(tag.color))
+                            )
+                        },
+                    )
+                }
+                AssistChip(onClick = onNewTag, label = { Text("New tag…") })
+            }
+        }
         @Composable
         fun action(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, a: RowAction, danger: Boolean = false) {
             val color = if (danger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
@@ -1003,7 +1260,14 @@ fun SnoozeSheet(title: String, onDismiss: () -> Unit, onPick: (Long) -> Unit, on
     }
 }
 
-data class AddProjectActions(val importSessions: () -> Unit, val browse: () -> Unit, val newProject: () -> Unit, val withoutProject: () -> Unit)
+data class AddProjectActions(
+    val importSessions: () -> Unit,
+    val browse: () -> Unit,
+    val newProject: () -> Unit,
+    val withoutProject: () -> Unit,
+    /** Null when the server cannot clone into a new project. */
+    val clone: (() -> Unit)?,
+)
 
 @Composable
 private fun AddProjectMenu(actions: AddProjectActions) {
@@ -1014,6 +1278,9 @@ private fun AddProjectMenu(actions: AddProjectActions) {
             DropdownMenuItem(text = { Text("Import from Claude Code") }, leadingIcon = { Icon(Icons.Outlined.Download, null) }, onClick = { open = false; actions.importSessions() })
             DropdownMenuItem(text = { Text("Add folder on server") }, leadingIcon = { Icon(Icons.Outlined.CreateNewFolder, null) }, onClick = { open = false; actions.browse() })
             DropdownMenuItem(text = { Text("New project") }, leadingIcon = { Icon(Icons.Outlined.Folder, null) }, onClick = { open = false; actions.newProject() })
+            actions.clone?.let { clone ->
+                DropdownMenuItem(text = { Text("Clone repository") }, leadingIcon = { Icon(Icons.Outlined.Download, null) }, onClick = { open = false; clone() })
+            }
             DropdownMenuItem(text = { Text("Thread without project") }, leadingIcon = { Icon(Icons.Outlined.Edit, null) }, onClick = { open = false; actions.withoutProject() })
         }
     }
@@ -1021,7 +1288,7 @@ private fun AddProjectMenu(actions: AddProjectActions) {
 
 /** A one-field dialog (new project, rename). */
 @Composable
-fun NameDialog(title: String, label: String, confirm: String, initial: String = "", onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+fun NameDialog(title: String, label: String, confirm: String, initial: String = "", allowBlank: Boolean = false, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
     var text by rememberSaveable { mutableStateOf(initial) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1029,7 +1296,7 @@ fun NameDialog(title: String, label: String, confirm: String, initial: String = 
         text = {
             OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text(label) }, singleLine = true, modifier = Modifier.fillMaxWidth())
         },
-        confirmButton = { TextButton(onClick = { onConfirm(text.trim()) }, enabled = text.isNotBlank()) { Text(confirm) } },
+        confirmButton = { TextButton(onClick = { onConfirm(text.trim()) }, enabled = allowBlank || text.isNotBlank()) { Text(confirm) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

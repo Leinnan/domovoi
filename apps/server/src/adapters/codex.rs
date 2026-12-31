@@ -403,8 +403,18 @@ impl CodexServer {
         }
         params["collaborationMode"] = json!({ "mode": if input.interaction_mode == "plan" { "plan" } else { "default" }, "settings": settings });
         // What Domovoi's tools are for, while the thread's agent has them.
+        let mut context = serde_json::Map::new();
+        // A bot's chat is told who it is, tools or not.
+        for (i, section) in crate::bots::prompt::for_thread(&input.thread_id)
+            .into_iter()
+            .enumerate()
+        {
+            context.insert(
+                format!("domovoi_bot_{:02}", i + 1),
+                json!({ "kind": "application", "value": section }),
+            );
+        }
         if crate::mcp::session_for(&input.thread_id).is_some() {
-            let mut context = serde_json::Map::new();
             for (i, section) in crate::agent_instructions::SECTIONS.iter().enumerate() {
                 context.insert(
                     format!("domovoi_orchestration_{:02}", i + 1),
@@ -419,6 +429,8 @@ impl CodexServer {
                     json!({ "kind": "application", "value": note }),
                 );
             }
+        }
+        if !context.is_empty() {
             params["additionalContext"] = Value::Object(context);
         }
         let native_turn = match self.ask("turn/start", params, OPENING).await {
@@ -1051,6 +1063,14 @@ fn record_item(
             }
         }
         "commandExecution" => {
+            if let Some(cwd) = item["cwd"].as_str().filter(|s| !s.trim().is_empty()) {
+                crate::workspace_identity::observe_in_background(
+                    turn.thread_id.as_str(),
+                    cwd,
+                    crate::workspace_identity::Signal::CommandCwd,
+                    false,
+                );
+            }
             let work = Work::Command {
                 input: item["command"].as_str().unwrap_or_default().to_owned(),
                 output: item["aggregatedOutput"].as_str().map(str::to_owned),
@@ -1230,6 +1250,8 @@ fn record_item(
             &id,
             Work::Compaction {
                 before_token_count: None,
+                after_token_count: None,
+                summary: None,
             },
             status,
         ),

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -284,6 +285,7 @@ fun SettingsScreen(core: Core, nav: Navigator) {
     val context = LocalContext.current
     val appearance by AppPreferences.appearance.collectAsState()
     val dynamicColor by AppPreferences.dynamicColor.collectAsState()
+    val keepWorkOpen by AppPreferences.keepWorkOpen.collectAsState()
 
     var renamingEnv by remember { mutableStateOf<com.crayen.domovoi.app.EnvironmentView?>(null) }
     var forgetting by remember { mutableStateOf<com.crayen.domovoi.app.EnvironmentView?>(null) }
@@ -394,6 +396,17 @@ fun SettingsScreen(core: Core, nav: Navigator) {
                         modifier = Modifier.switchRow(dynamicColor) { AppPreferences.setDynamicColor(context, it) },
                     )
                 }
+            }
+            item("keep-work-open") {
+                ListItem(
+                    headlineContent = { Text("Keep finished work open") },
+                    supportingContent = { Text("A finished turn folds its steps under “Worked for…” unless you keep them open.") },
+                    trailingContent = {
+                        Switch(checked = keepWorkOpen, onCheckedChange = { AppPreferences.setKeepWorkOpen(context, it) }, modifier = Modifier.clearAndSetSemantics {})
+                    },
+                    colors = ListItemDefaults.colors(containerColor = clear),
+                    modifier = Modifier.switchRow(keepWorkOpen) { AppPreferences.setKeepWorkOpen(context, it) },
+                )
             }
             item("notifications") {
                 ListItem(
@@ -574,6 +587,12 @@ fun ServerHubScreen(core: Core, environmentId: String, nav: Navigator) {
                             badge = if (isConnected) "${settings.projects.size}" else null,
                             enabled = isConnected,
                         ) { nav.open(Screen.ServerProjects) }
+                        Nav(
+                            "Tags",
+                            Icons.Outlined.Tag,
+                            badge = if (isConnected && settings.tags.isNotEmpty()) "${settings.tags.size}" else null,
+                            enabled = isConnected,
+                        ) { nav.open(Screen.ServerTags) }
                         val activeScheduled = settings.scheduledTasks.count { it.enabled }
                         Nav(
                             "Scheduled tasks",
@@ -713,12 +732,35 @@ fun ServerProjectsScreen(core: Core, nav: Navigator, onBack: () -> Unit) {
             if (settings.projects.isEmpty()) {
                 item("empty") { EmptyState(Icons.Outlined.Folder, "No projects yet", "Add a folder or import existing sessions on this server.") }
             }
-            items(settings.projects, key = { "project/${it.id}" }) { project ->
+            val (hidden, shown) = settings.projects.filter { !it.isScratch }.partition { it.hidden }
+            if (hidden.size + shown.size > 1) {
+                item("visibility") {
+                    FlowRow(Modifier.padding(horizontal = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                        if (shown.isNotEmpty()) TextButton(onClick = { core.update(Event.SetProjectsHidden(shown.map { it.id }, true)) }, enabled = connection.state == "connected") { Text("Hide all") }
+                        if (hidden.isNotEmpty()) TextButton(onClick = { core.update(Event.SetProjectsHidden(hidden.map { it.id }, false)) }, enabled = connection.state == "connected") { Text("Show all hidden (${hidden.size})") }
+                    }
+                }
+            }
+            // Pinned first, then the ones used last.
+            val listed = settings.projects.sortedWith(compareByDescending<com.crayen.domovoi.app.ProjectSettingsView> { it.pinned }.thenByDescending { it.lastActiveMs })
+            items(listed, key = { "project/${it.id}" }) { project ->
                 var menu by remember { mutableStateOf(false) }
-                Column {
+                Column(Modifier.alpha(if (project.hidden) 0.6f else 1f)) {
                     ListItem(
                         headlineContent = { Text(project.title) },
-                        supportingContent = { Text("${project.workspaceRoot} · ${project.threadCount} threads", maxLines = 1, overflow = TextOverflow.StartEllipsis) },
+                        supportingContent = {
+                            Column {
+                                Text(project.workspaceRoot, maxLines = 1, overflow = TextOverflow.StartEllipsis)
+                                Text(
+                                    listOfNotNull(
+                                        "${project.threadCount} threads",
+                                        project.lastActive.takeIf { it.isNotEmpty() },
+                                        "Pinned".takeIf { project.pinned },
+                                        "Hidden".takeIf { project.hidden },
+                                    ).joinToString(" · "),
+                                )
+                            }
+                        },
                         leadingContent = { ProjectIconTile(project.icon, core) },
                         trailingContent = {
                             Box {
@@ -726,6 +768,8 @@ fun ServerProjectsScreen(core: Core, nav: Navigator, onBack: () -> Unit) {
                                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                                     DropdownMenuItem(text = { Text("Change Icon…") }, enabled = !project.icon.saving && connection.state == "connected", onClick = { menu = false; pickingProject = project.id })
                                     DropdownMenuItem(text = { Text("Rename…") }, onClick = { menu = false; renamingProject = project })
+                                    DropdownMenuItem(text = { Text(if (project.pinned) "Unpin" else "Pin") }, enabled = connection.state == "connected", onClick = { menu = false; core.update(Event.SetProjectPinned(project.id, !project.pinned)) })
+                                    DropdownMenuItem(text = { Text(if (project.hidden) "Show" else "Hide") }, enabled = connection.state == "connected", onClick = { menu = false; core.update(Event.SetProjectHidden(project.id, !project.hidden)) })
                                     DropdownMenuItem(text = { Text("Remove", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; removing = project })
                                 }
                             }
@@ -1403,6 +1447,9 @@ fun ScheduledTaskDetailSheet(
                                 Text(d.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                 Text(d.received, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
+                            val open = settings.webhookDeliveryId == d.id
+                            TextButton(onClick = { core.update(Event.LoadWebhookDelivery(task.id, if (open) "" else d.id)) }) { Text(if (open) "Hide" else "Details") }
+                            if (open) Text(settings.webhookDeliveryText, fontFamily = Mono, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -1736,6 +1783,7 @@ fun ScheduledTaskEditorFor(core: Core, draft: com.crayen.domovoi.app.ScheduledTa
         // Favorites are left out of the groups: listed first here.
         models = composer.favoriteModels.map { "${it.option.instanceId}|${it.option.model}" to "\u2605 ${if (it.detail.isEmpty()) it.option.label else "${it.detail} · ${it.name}"}" } +
             composer.modelGroups.flatMap { g -> g.models.map { "${it.option.instanceId}|${it.option.model}" to "${g.provider} · ${it.name}" } },
+        bots = core.view.bots.watch().value.rows.map { it.botId to it.botName },
         serverTimeZone = settings.scheduledTimeZone,
         onDismiss = onDismiss,
     ) { task, threadMode ->

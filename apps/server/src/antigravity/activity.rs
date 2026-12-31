@@ -15,6 +15,10 @@ use tokio::time::Instant;
 
 const INACTIVITY_LIMIT: Duration = Duration::from_secs(15 * 60);
 const MAX_COMMAND_WAIT: Duration = Duration::from_secs(60 * 60);
+const CPU_QUIET_AFTER: Duration = Duration::from_secs(30);
+const CPU_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// Minimum descendant CPU advance (ms) between samples to count as real work.
+const CPU_MIN_DELTA_MS: u64 = 100;
 
 /// The integration tests shorten the 15-minute window.
 pub fn inactivity_limit() -> Duration {
@@ -39,6 +43,8 @@ pub struct Activity {
     pub last_progress: Instant,
     pub source: &'static str,
     commands: HashMap<String, Command>,
+    last_tree_cpu: Option<HashMap<u32, u64>>,
+    cpu_checked_at: Option<Instant>,
 }
 
 impl Default for Activity {
@@ -47,6 +53,8 @@ impl Default for Activity {
             last_progress: Instant::now(),
             source: "prompt",
             commands: HashMap::new(),
+            last_tree_cpu: None,
+            cpu_checked_at: None,
         }
     }
 }
@@ -178,6 +186,87 @@ impl Activity {
             }
         }
     }
+
+    /// Checks whether any strict descendant of `root_pid` accumulated CPU work
+    /// while a `run_command` is active (e.g., silent `rustc` fat LTO / builds).
+    /// Only polls once a running command has been quiet for `CPU_QUIET_AFTER`,
+    /// at most every `CPU_POLL_INTERVAL`, and stops extending once every
+    /// running command has passed `MAX_COMMAND_WAIT`.
+    pub fn poll_command_cpu(&mut self, root_pid: u32) {
+        let now = Instant::now();
+        if !self.should_poll_cpu(now) {
+            return;
+        }
+        self.cpu_checked_at = Some(now);
+        if let Some(sample) = sample_descendant_cpu(root_pid) {
+            self.record_tree_cpu(sample, now);
+        }
+    }
+
+    fn should_poll_cpu(&mut self, now: Instant) -> bool {
+        let has_eligible = self.commands.values().any(|command| {
+            command
+                .started
+                .is_some_and(|started| now.saturating_duration_since(started) < MAX_COMMAND_WAIT)
+        });
+        if !has_eligible {
+            self.last_tree_cpu = None;
+            self.cpu_checked_at = None;
+            return false;
+        }
+        if now.saturating_duration_since(self.last_progress) < CPU_QUIET_AFTER {
+            return false;
+        }
+        self.cpu_checked_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= CPU_POLL_INTERVAL)
+    }
+
+    fn record_tree_cpu(&mut self, sample: HashMap<u32, u64>, now: Instant) -> bool {
+        let advanced = match &self.last_tree_cpu {
+            None => false,
+            Some(prev) => {
+                let delta: u64 = sample
+                    .iter()
+                    .map(|(pid, cpu)| cpu.saturating_sub(prev.get(pid).copied().unwrap_or(0)))
+                    .sum();
+                delta >= CPU_MIN_DELTA_MS
+            }
+        };
+        self.last_tree_cpu = Some(sample);
+        if advanced && now > self.last_progress {
+            self.last_progress = now;
+            self.source = "command cpu";
+        }
+        advanced
+    }
+}
+
+fn sample_descendant_cpu(root_pid: u32) -> Option<HashMap<u32, u64>> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut sys = System::new().ok()?;
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cpu(),
+    );
+    let root = Pid::from_u32(root_pid);
+    let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
+    for (pid, proc_) in sys.processes() {
+        if let Some(parent) = proc_.parent() {
+            children.entry(parent).or_default().push(*pid);
+        }
+    }
+    let mut stack = children.remove(&root).unwrap_or_default();
+    let mut out = HashMap::new();
+    while let Some(pid) = stack.pop() {
+        if let Some(proc_) = sys.process(pid) {
+            out.insert(pid.as_u32(), proc_.accumulated_cpu_time());
+        }
+        if let Some(next) = children.remove(&pid) {
+            stack.extend(next);
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -234,5 +323,48 @@ mod tests {
             activity.deadline(INACTIVITY_LIMIT),
             activity.last_progress + INACTIVITY_LIMIT
         );
+    }
+
+    #[test]
+    fn silent_running_command_with_advancing_cpu_stays_alive_up_to_cap() {
+        let mut activity = Activity::default();
+        let start = Instant::now();
+        activity.last_progress = start;
+        activity.tool_update(
+            "call",
+            &json!({"name": "run_command", "status": "in_progress"}),
+            true,
+        );
+        activity.commands.get_mut("call").unwrap().started = Some(start);
+        activity.last_progress = start;
+
+        let t1 = start + Duration::from_secs(60);
+        assert!(activity.should_poll_cpu(t1));
+        assert!(!activity.record_tree_cpu(HashMap::from([(42, 500)]), t1));
+        assert_eq!(activity.last_progress, start, "baseline does not extend");
+
+        let t2 = start + Duration::from_secs(120);
+        assert!(!activity.record_tree_cpu(HashMap::from([(42, 550)]), t2));
+        assert_eq!(activity.last_progress, start, "tiny idle jitter ignored");
+
+        let t3 = start + Duration::from_secs(180);
+        assert!(activity.record_tree_cpu(HashMap::from([(42, 900)]), t3));
+        assert_eq!(activity.last_progress, t3);
+        assert_eq!(activity.source, "command cpu");
+
+        // Short-lived replacement child PID also counts as progress.
+        let t4 = start + Duration::from_secs(240);
+        assert!(activity.record_tree_cpu(HashMap::from([(99, 250)]), t4));
+        assert_eq!(activity.last_progress, t4);
+
+        // After MAX_COMMAND_WAIT, CPU polling stops extending the turn.
+        assert!(!activity.should_poll_cpu(start + MAX_COMMAND_WAIT));
+    }
+
+    #[test]
+    fn idle_turn_without_running_commands_skips_cpu_polling() {
+        let mut activity = Activity::default();
+        activity.last_progress = Instant::now() - Duration::from_secs(120);
+        assert!(!activity.should_poll_cpu(Instant::now()));
     }
 }

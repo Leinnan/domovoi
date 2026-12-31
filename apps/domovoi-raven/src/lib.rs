@@ -26,6 +26,7 @@ pub struct Changes {
     pub side_chat: bool,
     pub settings: bool,
     pub workspace_terminals: bool,
+    pub bots: bool,
     pub rows: HashSet<String>,
 }
 
@@ -36,6 +37,7 @@ impl Changes {
         self.composer |= delta.composer.is_some() || delta.route.is_some();
         self.toast |= delta.toast.is_some();
         self.panel |= delta.panel.is_some();
+        self.bots |= delta.bots.is_some();
         self.side_chat |= delta.side_chat.is_some();
         self.settings |= delta.settings.is_some();
         self.workspace_terminals |= delta.workspace_terminals.is_some();

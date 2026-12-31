@@ -253,6 +253,10 @@ fn examples() -> Vec<Value> {
         on("thread.pin", json!({ "orderKey": "a0" })),
         on("thread.unpin", json!({})),
         on("thread.tag.set", json!({ "tag": "bug", "tagged": true })),
+        on(
+            "thread.tags.set",
+            json!({ "tagIds": ["7f3c9a51-2b6e-4d1a-9c1f-2a4b6c8d0e11"] }),
+        ),
         on("thread.pin.reorder", json!({ "orderKey": "a1" })),
         on("thread.active.reorder", json!({ "orderKey": "b1" })),
         on(

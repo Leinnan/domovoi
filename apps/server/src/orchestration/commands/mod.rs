@@ -39,7 +39,11 @@ pub(crate) use thread::cannot_move;
 
 pub use failure::{DispatchFailure, LaunchFailure, LaunchRefusal, Refusal};
 pub use launch::LaunchResult;
-pub(crate) use message::rewound_fork_handoff;
+pub(crate) use message::{
+    antigravity_cursor, is_slash_command, lost_session_context, rewound_fork_handoff,
+};
+#[cfg(test)]
+pub(crate) use message::conversation_provider_thread;
 
 use super::events::{Origin, enc};
 use crate::store::{Store, StoreError};
@@ -225,14 +229,22 @@ fn now() -> Timestamp {
     Timestamp::from(crate::time_fmt::iso_now())
 }
 
+pub(crate) fn compact_digest(key: &str) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(key.as_bytes());
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash);
+    encoded[..22].to_owned()
+}
+
 pub fn run_id(thread_id: &str, ordinal: u64) -> String {
     format!("run:thread:{}:ordinal:{ordinal}", enc(thread_id))
 }
 pub fn attempt_id(run_id: &str, n: u64) -> String {
-    format!("run-attempt:run:{}:attempt:{n}", enc(run_id))
+    format!("run-attempt:{}:{n}", compact_digest(run_id))
 }
 pub fn root_node_id(run_id: &str) -> String {
-    format!("node:run:{}:root", enc(run_id))
+    format!("node:run:{}", compact_digest(run_id))
 }
 pub fn scope_id(thread_id: &str) -> String {
     format!("checkpoint-scope:thread:{}:name:root", enc(thread_id))
@@ -500,6 +512,8 @@ impl Orchestrator {
             ),
             Command::ThreadProjectAdoptFolder(c) => self.adopt_folder(c),
             Command::ThreadWorkspaceMove(c) => self.workspace_move(c),
+            Command::ThreadWorkspaceAdopt(c) => self.workspace_adopt(c),
+            Command::ThreadDetectedWorkspaceSet(c) => self.detected_workspace_set(c),
             Command::ThreadMetadataUpdate(c) => self.metadata_update(c),
             Command::ThreadTitleRegenerationComplete(c) => self.title_regeneration_complete(c),
             Command::ThreadFork(c) => self.fork(fork::Fork::new_thread(c)),
@@ -533,6 +547,7 @@ impl Orchestrator {
             Command::ThreadAutoSettleSet(c) => self.auto_settle_set(c),
             Command::ThreadToolOverrideSet(c) => self.tool_override_set(c),
             Command::ThreadTagSet(c) => self.tag_set(c),
+            Command::ThreadTagsSet(c) => self.tags_set(c),
             Command::ThreadIssueLinkCommand(c) => self.issue_link(c),
             Command::ThreadIssueUnlink(c) => self.issue_unlink(c),
             Command::ThreadPullRequestLink(c) => self.pull_request_link(c),

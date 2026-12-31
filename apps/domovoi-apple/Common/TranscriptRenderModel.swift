@@ -2,6 +2,48 @@
 import Foundation
 import SwiftUI
 
+/// The measures of a reply's prose. The Mac draws plain replies with TextKit and
+/// the rest with SwiftUI: both take their sizes and gaps from here, so a reply
+/// with a table in it reads as the ones around it do.
+enum Prose {
+    /// Room added to the body's own line height.
+    #if os(iOS)
+    static let lineSpacing: CGFloat = 4
+    #else
+    static var lineSpacing: CGFloat { ChatMetrics.bodyLine - 17 + Reading.line.extra }
+    #endif
+    /// Inline code, against the text it stands in.
+    static let codeRatio: CGFloat = 0.9
+    static let codeFill = 0.06
+    /// How far the tile behind inline code reaches past the code.
+    static let codeInset: CGFloat = 3
+    /// The gap between the code and the character beside it: the tile, and a
+    /// point that keeps it off that character.
+    static let codeRoom: CGFloat = codeInset + 1
+
+    /// From a list item's marker to its text: room for "99.".
+    static let listIndent: CGFloat = 26
+
+    #if os(macOS)
+    static func headingSize(level: UInt32) -> CGFloat {
+        switch level {
+        case 0, 1: ChatMetrics.heading1
+        case 2: ChatMetrics.heading2
+        case 3: ChatMetrics.heading3
+        default: ChatMetrics.heading4
+        }
+    }
+    #endif
+
+    /// The gap between two blocks, from the kind of one to the kind of the next.
+    static func gap(after previous: String, before next: String) -> CGFloat {
+        if next == "heading" { return ChatMetrics.headingAbove }
+        if previous == "heading" { return ChatMetrics.headingBelow }
+        if previous == "list_item", next == "list_item" { return ChatMetrics.listGap }
+        return ChatMetrics.paragraphGap
+    }
+}
+
 /// Fast, thread-safe markdown run styling usable off the main thread.
 func styledMarkdown(_ runs: [MarkdownRun], fallback: String) -> AttributedString {
     guard !runs.isEmpty else { return AttributedString(fallback) }
@@ -11,7 +53,10 @@ func styledMarkdown(_ runs: [MarkdownRun], fallback: String) -> AttributedString
         if run.bold { intent.insert(.stronglyEmphasized) }
         if run.italic { intent.insert(.emphasized) }
         if run.strike { intent.insert(.strikethrough) }
-        if run.code { intent.insert(.code) }
+        if run.code {
+            intent.insert(.code)
+            part.backgroundColor = Color.primary.opacity(Prose.codeFill)
+        }
         if !intent.isEmpty { part.inlinePresentationIntent = intent }
         if let link = run.link {
             part.link = URL(string: link)
@@ -22,6 +67,16 @@ func styledMarkdown(_ runs: [MarkdownRun], fallback: String) -> AttributedString
         }
         text += part
     }
+}
+
+/// Styled text with its inline code in `font`: monospaced letters read larger than
+/// the text around them.
+func proseText(_ text: AttributedString, code font: Font) -> AttributedString {
+    var text = text
+    for run in text.runs where run.inlinePresentationIntent?.contains(.code) == true {
+        text[run.range].font = font
+    }
+    return text
 }
 
 /// Thread-safe cached formatting for turn durations and timestamps, called off
@@ -41,14 +96,25 @@ enum TurnTime {
         return f
     }()
 
-    static func duration(_ ms: Int64) -> String {
-        let s = Int(ms / 1000)
-        if s < 60 { return "\(s) s" }
-        if s < 3600 { return "\(s / 60) min \(s % 60) s" }
-        return "\(s / 3600) h \(s % 3600 / 60) min"
+    /// "14:37", with the day when it was another one and `dated`.
+    static func moment(_ ms: Int64, dated: Bool) -> String {
+        guard ms > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: Double(ms) / 1000)
+        lock.lock()
+        defer { lock.unlock() }
+        return (dated && !Calendar.current.isDateInToday(date) ? otherDayFormatter : todayFormatter).string(from: date)
     }
 
-    static func footer(started: Int64, duration ms: Int64) -> String {
+    static func duration(_ ms: Int64) -> String {
+        let s = Int(ms / 1000)
+        if s < 60 { return "\(s)s" }
+        if s < 3600 { return "\(s / 60)m \(String(format: "%02d", s % 60))s" }
+        return "\(s / 3600)h \(String(format: "%02d", s % 3600 / 60))m"
+    }
+
+    /// "14:37 · 5m 04s"; a side of it that isn't known is left out.
+    static func text(started: Int64, duration ms: Int64) -> String {
+        guard started > 0 else { return ms > 0 ? duration(ms) : "" }
         let date = Date(timeIntervalSince1970: Double(started) / 1000)
         lock.lock()
         let time: String
@@ -58,7 +124,7 @@ enum TurnTime {
             time = otherDayFormatter.string(from: date)
         }
         lock.unlock()
-        return "\(time) · \(duration(ms))"
+        return ms > 0 ? "\(time) · \(duration(max(1000, ms)))" : time
     }
 }
 
@@ -125,6 +191,14 @@ struct PreparedTableRow: @unchecked Sendable {
 enum PreparedMarkdownSegment: Identifiable, @unchecked Sendable {
     case block(Int, PreparedMarkdownBlock)
     case table(Int, [PreparedTableRow], columns: Int)
+
+    /// The kind of block it is, for the gap beside it.
+    var kind: String {
+        switch self {
+        case .block(_, let prepared): prepared.block.kind
+        case .table: "table"
+        }
+    }
 
     var id: Int {
         switch self {
@@ -243,7 +317,6 @@ struct PreparedItem: Identifiable, @unchecked Sendable {
     let renderVersion: UInt64
     let segments: [PreparedMarkdownSegment]
     let caretInline: Bool
-    let turnFooter: String?
     /// True when an assistant message consists solely of simple prose/heading/list/quote blocks
     /// (no code blocks, tables, diagrams, or artifacts), eligible for fast AppKit text rendering.
     let isPureProseAssistant: Bool
@@ -252,6 +325,15 @@ struct PreparedItem: Identifiable, @unchecked Sendable {
     #endif
 
     var id: String { item.id }
+
+    /// A day or a bot's name stands above it, and has the turn's room.
+    var marked: Bool { item.mark.map { !$0.dayLabel.isEmpty || $0.botSpeaks } ?? false }
+
+    /// The room above the row when it starts a turn. Under a group's or a fold's
+    /// line, that line has it.
+    var turnLead: CGFloat {
+        item.startsTurn && item.group.isEmpty && item.fold.isEmpty && !marked ? ChatMetrics.turnLead : 0
+    }
 
     init(item: ItemView, renderVersion: UInt64, previous: PreparedItem? = nil) {
         self.item = item
@@ -267,11 +349,6 @@ struct PreparedItem: Identifiable, @unchecked Sendable {
             self.caretInline = !["code", "html_document", "html_source", "table_row", "rule"].contains(last.kind)
         } else {
             self.caretInline = false
-        }
-        if item.runDurationMs > 0, item.group.isEmpty {
-            self.turnFooter = TurnTime.footer(started: item.runStartedMs, duration: item.runDurationMs)
-        } else {
-            self.turnFooter = nil
         }
         if item.kind == "assistant", !item.blocks.isEmpty {
             self.isPureProseAssistant = item.blocks.allSatisfy { block in
@@ -311,8 +388,9 @@ struct PreparedStepGroup: @unchecked Sendable {
     let running: Bool
     let stopped: Bool
     let failed: Bool
-    let turnFooter: String?
     let groupImages: [ImageView]
+    /// It has the turn's room above it.
+    let startsTurn: Bool
 
     init(id: String, summary: String, items: [PreparedItem], renderVersion: UInt64) {
         self.id = id
@@ -323,11 +401,7 @@ struct PreparedStepGroup: @unchecked Sendable {
         self.stopped = items.contains { $0.item.status == "interrupted" }
         self.failed = items.contains { $0.item.status == "failed" || $0.item.badgeTone == "failed" }
         self.groupImages = items.first?.item.groupImages ?? []
-        if let last = items.last?.item, last.runDurationMs > 0 {
-            self.turnFooter = TurnTime.footer(started: last.runStartedMs, duration: last.runDurationMs)
-        } else {
-            self.turnFooter = nil
-        }
+        self.startsTurn = items.first.map { $0.item.startsTurn && $0.item.fold.isEmpty && !$0.marked } ?? false
         if items.contains(where: { $0.item.kind == "file_change" }) {
             self.icon = "pencil.line"
         } else if items.contains(where: { $0.item.icon == "command" }) {
@@ -346,16 +420,91 @@ struct PreparedStepGroup: @unchecked Sendable {
     }
 }
 
-/// A line of the transcript with precomputed render data: either a standalone row
-/// or a folded turn step group.
+/// The line a finished turn's work folds under.
+struct PreparedFold: @unchecked Sendable {
+    let id: String
+    let summary: String
+    let startsTurn: Bool
+    fileprivate let version: UInt64
+    var open = false
+
+    var renderVersion: UInt64 { version << 1 | (open ? 1 : 0) }
+}
+
+/// The day a row starts and the bot that speaks in it, above the row.
+struct PreparedMark: @unchecked Sendable {
+    let rowId: String
+    let mark: RowMarkView
+    let startsTurn: Bool
+    /// The fold the row is under, unless the row is what the fold starts with.
+    fileprivate let fold: String
+    let renderVersion: UInt64
+
+    var id: String { "mark-\(rowId)" }
+}
+
+/// What stands for a message no person typed.
+struct PreparedAsked: @unchecked Sendable {
+    let item: PreparedItem
+    let mark: RowMarkView
+    /// A line above has the turn's room.
+    let marked: Bool
+    var open = false
+
+    var id: String { item.id }
+    /// What `FoldState` knows it by.
+    var key: String { "asked-\(item.id)" }
+    var renderVersion: UInt64 { item.renderVersion << 1 | (open ? 1 : 0) }
+}
+
+/// The line that closes a turn, under its last row.
+struct PreparedTurnEnd: @unchecked Sendable {
+    let rowId: String
+    let end: TurnEndView
+    /// When the turn ran and for how long.
+    let time: String
+    /// The turn's reply, as Markdown, to copy.
+    let reply: String
+    fileprivate let version: UInt64
+    /// Nothing comes after it: its buttons stay in view.
+    var latest = false
+
+    var id: String { "turn-end-\(rowId)" }
+    var renderVersion: UInt64 { version << 1 | (latest ? 1 : 0) }
+}
+
+/// Which finished turns show their work.
+struct FoldState: Equatable {
+    /// The folds switched from how they start.
+    var switched: Set<String> = []
+    /// They start open: the person asked for it.
+    var keepOpen = false
+
+    func isOpen(_ id: String) -> Bool { switched.contains(id) != keepOpen }
+
+    mutating func toggle(_ id: String) {
+        if switched.remove(id) == nil { switched.insert(id) }
+    }
+}
+
+/// A line of the transcript with precomputed render data: a standalone row, a
+/// folded group of steps, or a line the core puts around a finished turn.
 enum PreparedTranscriptLine: Identifiable, @unchecked Sendable {
     case item(PreparedItem)
     case group(PreparedStepGroup)
+    case fold(PreparedFold)
+    case turnEnd(PreparedTurnEnd)
+    case mark(PreparedMark)
+    case asked(PreparedAsked)
 
     var id: String {
         switch self {
         case .item(let prepared): return prepared.id
         case .group(let group): return "group-\(group.id)"
+        case .fold(let fold): return fold.id
+        case .turnEnd(let turn): return turn.id
+        case .mark(let mark): return mark.id
+        case .asked(let asked): return asked.id
         }
     }
 
@@ -363,6 +512,10 @@ enum PreparedTranscriptLine: Identifiable, @unchecked Sendable {
         switch self {
         case .item(let prepared): return prepared.renderVersion
         case .group(let group): return group.renderVersion
+        case .fold(let fold): return fold.renderVersion
+        case .turnEnd(let turn): return turn.renderVersion
+        case .mark(let mark): return mark.renderVersion
+        case .asked(let asked): return asked.renderVersion
         }
     }
 
@@ -370,6 +523,10 @@ enum PreparedTranscriptLine: Identifiable, @unchecked Sendable {
         switch self {
         case .item(let prepared): return prepared.id == itemID
         case .group(let group): return "group-\(group.id)" == itemID || group.items.contains { $0.id == itemID }
+        case .fold(let fold): return fold.id == itemID
+        case .turnEnd(let turn): return turn.id == itemID
+        case .mark(let mark): return mark.id == itemID
+        case .asked(let asked): return asked.id == itemID
         }
     }
 
@@ -377,20 +534,95 @@ enum PreparedTranscriptLine: Identifiable, @unchecked Sendable {
         switch self {
         case .item(let prepared): return prepared.id
         case .group(let group): return group.items.first?.id
+        case .asked(let asked): return asked.id
+        case .fold, .turnEnd, .mark: return nil
         }
+    }
+
+    /// The fold the line is under (empty: none).
+    private var foldId: String {
+        switch self {
+        case .item(let prepared): return prepared.item.fold
+        case .group(let group): return group.items.first?.item.fold ?? ""
+        case .mark(let mark): return mark.fold
+        case .asked(let asked): return asked.item.item.fold
+        case .fold, .turnEnd: return ""
+        }
+    }
+
+    /// The lines there are to see: all but those in a closed fold. The fold that
+    /// holds `revealing` (a search match) opens for it.
+    static func shown(_ all: [PreparedTranscriptLine], folds: FoldState, revealing: String? = nil) -> [PreparedTranscriptLine] {
+        var out: [PreparedTranscriptLine] = []
+        out.reserveCapacity(all.count)
+        let revealed = revealing.flatMap { id in all.first { !$0.foldId.isEmpty && $0.contains(id) }?.foldId }
+        // Work without a line over it (its start isn't loaded) isn't folded.
+        var closed: String?
+        for line in all {
+            if case .fold(var fold) = line {
+                fold.open = folds.isOpen(fold.id) || fold.id == revealed
+                closed = fold.open ? nil : fold.id
+                out.append(.fold(fold))
+            } else if closed == nil || line.foldId != closed {
+                if case .asked(var asked) = line {
+                    asked.open = folds.switched.contains(asked.key) || asked.id == revealing
+                    out.append(.asked(asked))
+                } else {
+                    out.append(line)
+                }
+            }
+        }
+        if case .turnEnd(var turn)? = out.last {
+            turn.latest = true
+            out[out.count - 1] = .turnEnd(turn)
+        }
+        return out
     }
 
     static func lines(_ items: [PreparedItem], nextVersion: () -> UInt64) -> ([PreparedTranscriptLine], [String: Int]) {
         var out: [PreparedTranscriptLine] = []
         var itemToLine: [String: Int] = [:]
         itemToLine.reserveCapacity(items.count)
+        func closeTurn(_ at: Int) {
+            let last = items[at]
+            guard let end = last.item.turnEnd else { return }
+            // The reply is the turn's last row, or close above it.
+            let reply = end.replyId.isEmpty ? nil : items[...at].last { $0.id == end.replyId }
+            out.append(.turnEnd(PreparedTurnEnd(
+                rowId: last.id,
+                end: end,
+                time: TurnTime.text(started: end.startedMs, duration: end.durationMs),
+                reply: reply?.item.text ?? "",
+                version: last.renderVersion
+            )))
+        }
         var i = 0
         while i < items.count {
-            let groupId = items[i].item.group
+            let row = items[i].item
+            var marked = false
+            if let mark = row.mark, !mark.dayLabel.isEmpty || mark.botSpeaks {
+                marked = true
+                out.append(.mark(PreparedMark(
+                    rowId: row.id, mark: mark, startsTurn: row.startsTurn,
+                    fold: row.foldSummary.isEmpty ? row.fold : "", renderVersion: items[i].renderVersion
+                )))
+            }
+            if !row.foldSummary.isEmpty {
+                out.append(.fold(PreparedFold(id: row.fold, summary: row.foldSummary, startsTurn: row.startsTurn && !marked, version: items[i].renderVersion)))
+            }
+            if let mark = row.mark, !mark.originKind.isEmpty {
+                itemToLine[row.id] = out.count
+                out.append(.asked(PreparedAsked(item: items[i], mark: mark, marked: marked || !row.fold.isEmpty)))
+                closeTurn(i)
+                i += 1
+                continue
+            }
+            let groupId = row.group
             let lineIndex = out.count
             if groupId.isEmpty {
                 itemToLine[items[i].id] = lineIndex
                 out.append(.item(items[i]))
+                closeTurn(i)
                 i += 1
                 continue
             }
@@ -403,7 +635,17 @@ enum PreparedTranscriptLine: Identifiable, @unchecked Sendable {
             let summary = members.first?.item.groupSummary ?? ""
             let group = PreparedStepGroup(id: groupId, summary: summary, items: members, renderVersion: nextVersion())
             out.append(.group(group))
+            closeTurn(i - 1)
         }
         return (out, itemToLine)
+    }
+}
+
+extension ItemView {
+    /// Whether this version of a row changes which lines there are, and not only
+    /// what its own line shows.
+    func changesLines(from old: ItemView) -> Bool {
+        group != old.group || groupSummary != old.groupSummary || fold != old.fold
+            || foldSummary != old.foldSummary || turnEnd != old.turnEnd || mark != old.mark
     }
 }

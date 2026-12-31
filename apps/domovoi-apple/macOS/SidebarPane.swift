@@ -12,7 +12,8 @@ private struct SidebarQuickNavHeader: View {
             activeRoute: core.view.route,
             openIssues: { core.update(.showRoute(route: "issues")) },
             openPullRequests: { core.update(.showRoute(route: "pull-requests")) },
-            openTerminals: { core.update(.showRoute(route: "host-terminals")) }
+            openTerminals: { core.update(.showRoute(route: "host-terminals")) },
+            openBots: { core.update(.showRoute(route: "bots")) }
         )
         .padding(.horizontal, Space.s)
         .padding(.top, Space.xs)
@@ -23,8 +24,6 @@ private struct SidebarQuickNavHeader: View {
 struct SidebarPane: View {
     @ObservedObject var core: Core
     @Environment(\.controlActiveState) private var controlActiveState
-    @State private var search = ""
-    @State private var searchDebounce: Task<Void, Never>?
     /// The footer's width: a narrow sidebar shows Group By as its icon alone.
     @State private var footerWidth: CGFloat = 0
     @State private var renaming: ThreadRowView?
@@ -37,14 +36,18 @@ struct SidebarPane: View {
     @State private var newProjectName = ""
     @State private var showNewProject = false
     @State private var showImport = false
+    @State private var deletingBot: ThreadBotView?
+    @State private var renamingBot: ThreadBotView?
     @State private var showBrowser = false
     /// Projects whose earlier sessions are shown.
     @State private var earlierShown: Set<String> = []
-    @State private var needsYouExpanded = true
-    @State private var snoozedExpanded = true
     /// The row just clicked, shown selected until the core's selection
     /// catches up (arrow keys otherwise flicker back to the old row).
     @State private var picked: String?
+
+    /// The search suggestion the arrow keys are on.
+    @State private var searchHighlight: Int?
+    @State private var newTag: NewTagTarget?
 
     private var sidebar: SidebarView { core.view.sidebar }
     private var activeSelection: String? { picked ?? core.view.sidebarSelectedThreadId }
@@ -55,9 +58,11 @@ struct SidebarPane: View {
         let _ = DebugViews.printChanges ? Self._printChanges() : ()
         #endif
         let currentSidebar = sidebar
-        let entries = buildEntries(sidebar: currentSidebar, waiting: core.view.sidebarWaitingRows)
+        let entries = buildEntries(sidebar: currentSidebar)
         VStack(spacing: 0) {
             SidebarQuickNavHeader(core: core)
+            SearchBarView(core: core, highlight: $searchHighlight)
+            SearchSuggestionsPanel(core: core, highlight: searchHighlight)
             MacSidebarRepresentable(
                 entries: entries,
                 selectedTag: activeSelection,
@@ -66,9 +71,12 @@ struct SidebarPane: View {
                 callbacks: makeCallbacks()
             )
             .overlay {
-                if !search.isEmpty, currentSidebar.searchResults.isEmpty, nothingListed(currentSidebar) {
-                    ContentUnavailableView.search(text: search)
-                } else if currentSidebar.unreadOnly, search.isEmpty, nothingListed(currentSidebar) {
+                if currentSidebar.searchActive {
+                    if currentSidebar.searchResults.isEmpty, currentSidebar.searchRows.isEmpty,
+                       currentSidebar.searchSuggestions.isEmpty, !currentSidebar.searching {
+                        ContentUnavailableView.search(text: noMatches(currentSidebar))
+                    }
+                } else if currentSidebar.unreadOnly, nothingListed(currentSidebar) {
                     ContentUnavailableView {
                         Label("All caught up", systemImage: "checkmark.circle")
                     } description: {
@@ -79,25 +87,26 @@ struct SidebarPane: View {
                 }
             }
         }
-        .searchable(text: $search, placement: .sidebar, prompt: "Search threads")
-        .onChange(of: search) { _, query in
-            searchDebounce?.cancel()
-            if query.isEmpty {
-                core.update(.setSearch(query: ""))
-                return
-            }
-            searchDebounce = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled else { return }
-                core.update(.setSearch(query: query))
-            }
-        }
+        .modifier(NewTagPrompt(core: core, target: $newTag))
         .onChange(of: core.view.sidebarSelectedThreadId) { _, _ in picked = nil }
         .onChange(of: core.view.sidebarRevision, initial: true) { _, _ in
             let s = core.view.sidebar
             ProjectIconStore.shared.reconcile(projects: s.projects, rows: s.listedRows, core: core)
         }
-        .safeAreaInset(edge: .bottom) { footer }
+        .safeAreaInset(edge: .bottom) {
+            VStack(spacing: 0) {
+                if !core.view.clones.isEmpty {
+                    VStack(alignment: .leading, spacing: Space.s) {
+                        ForEach(core.view.clones, id: \.projectId) { row in
+                            CloneRow(row: row) { core.update(.projectClone(action: $0, value: $1)) }
+                        }
+                    }
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
+                }
+                footer
+            }
+        }
         .navigationTitle("Threads")
         .alert("Rename Thread", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Title", text: $renameText)
@@ -123,6 +132,7 @@ struct SidebarPane: View {
         }
         .sheet(isPresented: $showImport) { ImportSessionsSheet(core: core) }
         .sheet(isPresented: $showBrowser) { FolderBrowserSheet(core: core) }
+        .modifier(CloneRepositorySheet(core: core))
         .confirmationDialog(
             deleting.map { "Delete “\($0.title.isEmpty ? "New thread" : $0.title)”?" } ?? "",
             isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
@@ -143,6 +153,8 @@ struct SidebarPane: View {
         } message: { _ in
             Text("Its folder stays on the server. Its threads go with it.")
         }
+        .modifier(BotDeletePrompt(core: core, bot: $deletingBot))
+        .modifier(BotRenamePrompt(core: core, bot: $renamingBot))
         .alert("New Project", isPresented: $showNewProject) {
             TextField("Name", text: $newProjectName)
             Button("Create") {
@@ -161,49 +173,71 @@ struct SidebarPane: View {
         sidebar.sections.allSatisfy { $0.count == 0 } && sidebar.projects.allSatisfy { $0.threads.isEmpty && $0.earlier.isEmpty }
     }
 
-    private func buildEntries(sidebar: SidebarView, waiting: [ThreadRowView]) -> [MacSidebarEntry] {
+    private func buildEntries(sidebar: SidebarView) -> [MacSidebarEntry] {
         var out: [MacSidebarEntry] = []
-        if !sidebar.searchQuery.isEmpty, !sidebar.searchResults.isEmpty {
-            let listed = Dictionary(sidebar.listedRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            out.append(.sectionHeader(title: "Messages", kind: "messages", count: UInt32(sidebar.searchResults.count), expanded: true, isStatic: true))
-            for (idx, hit) in sidebar.searchResults.enumerated() {
-                out.append(.searchHit(index: idx, hit: hit, row: listed[hit.threadId]))
+        let appendSection: (SidebarSectionView) -> Void = { section in
+            out.append(.sectionHeader(title: section.title, kind: section.kind, count: section.count, expanded: section.expanded, isStatic: false, topGap: !out.isEmpty))
+            if section.expanded {
+                for thread in section.rows {
+                    out.append(.thread(row: thread, showsProject: true, sectionKind: section.kind, dimmed: false, tag: thread.id))
+                }
+                if section.hiddenCount > 0 {
+                    out.append(.utilityRow(
+                        id: "more-sec:\(section.kind)",
+                        title: "Show \(section.hiddenCount) more",
+                        slotWidth: ThreadListMetrics.avatar,
+                        count: nil,
+                        expanded: nil,
+                        action: .showAllInSection(section.kind)
+                    ))
+                }
             }
         }
+        // A search replaces the list with its results and message hits.
+        if sidebar.searchActive {
+            if !sidebar.searchRows.isEmpty {
+                out.append(.sectionHeader(title: "Results", kind: "results", count: UInt32(sidebar.searchRows.count) + sidebar.searchHiddenCount, expanded: true, isStatic: true, topGap: false))
+                for thread in sidebar.searchRows {
+                    out.append(.thread(row: thread, showsProject: true, sectionKind: "results", dimmed: false, tag: thread.id))
+                }
+                if sidebar.searchHiddenCount > 0 {
+                    out.append(.utilityRow(
+                        id: "more-search",
+                        title: "Show all (\(sidebar.searchHiddenCount) more)",
+                        slotWidth: ThreadListMetrics.avatar,
+                        count: nil,
+                        expanded: nil,
+                        action: .showAllSearchResults
+                    ))
+                }
+            }
+            if !sidebar.searchResults.isEmpty {
+                let listed = Dictionary(sidebar.listedRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                out.append(.sectionHeader(title: "Messages", kind: "messages", count: UInt32(sidebar.searchResults.count), expanded: true, isStatic: true, topGap: !out.isEmpty))
+                for (idx, hit) in sidebar.searchResults.enumerated() {
+                    out.append(.searchHit(index: idx, hit: hit, row: listed[hit.threadId]))
+                }
+            }
+            let notice = sidebar.searching ? "Searching messages…" : sidebar.searchNotice
+            if !notice.isEmpty {
+                out.append(.utilityRow(id: "search-notice", title: notice, slotWidth: ThreadListMetrics.avatar, count: nil, expanded: nil, action: .nothing))
+            }
+            return out
+        }
         if !sidebar.terminalAttention.isEmpty {
-            out.append(.sectionHeader(title: "Terminal activity", kind: "terminals", count: UInt32(sidebar.terminalAttention.count), expanded: true, isStatic: true))
+            out.append(.sectionHeader(title: "Terminal activity", kind: "terminals", count: UInt32(sidebar.terminalAttention.count), expanded: true, isStatic: true, topGap: !out.isEmpty))
             for terminal in sidebar.terminalAttention {
                 out.append(.terminalAttention(terminal))
             }
         }
         if sidebar.grouping == "status" {
             for section in sidebar.sections {
-                out.append(.sectionHeader(title: section.title, kind: section.kind, count: section.count, expanded: section.expanded, isStatic: false))
-                if section.expanded {
-                    for thread in section.rows {
-                        out.append(.thread(row: thread, showsProject: true, sectionKind: section.kind, dimmed: false, tag: thread.id))
-                    }
-                    if section.hiddenCount > 0 {
-                        out.append(.utilityRow(
-                            id: "more-sec:\(section.kind)",
-                            title: "Show \(section.hiddenCount) more",
-                            slotWidth: ThreadListMetrics.avatar,
-                            count: nil,
-                            expanded: nil,
-                            action: .showAllInSection(section.kind)
-                        ))
-                    }
-                }
+                appendSection(section)
             }
         } else {
-            let shownWaiting = search.isEmpty ? waiting : []
-            if !shownWaiting.isEmpty {
-                out.append(.sectionHeader(title: "Needs You", kind: "needs-you", count: UInt32(shownWaiting.count), expanded: needsYouExpanded, isStatic: true))
-                if needsYouExpanded {
-                    for thread in shownWaiting {
-                        out.append(.thread(row: thread, showsProject: true, sectionKind: nil, dimmed: false, tag: thread.id))
-                    }
-                }
+            // Active tray sections above Projects; Snoozed anchored below.
+            for section in sidebar.sections where section.kind != "snoozed" {
+                appendSection(section)
             }
             for project in sidebar.projects {
                 out.append(.projectHeader(project))
@@ -256,13 +290,8 @@ struct SidebarPane: View {
                     }
                 }
             }
-            if !sidebar.snoozed.isEmpty, search.isEmpty {
-                out.append(.sectionHeader(title: "Snoozed", kind: "snoozed", count: UInt32(sidebar.snoozed.count), expanded: snoozedExpanded, isStatic: true))
-                if snoozedExpanded {
-                    for thread in sidebar.snoozed {
-                        out.append(.thread(row: thread, showsProject: true, sectionKind: nil, dimmed: false, tag: thread.id))
-                    }
-                }
+            for section in sidebar.sections where section.kind == "snoozed" {
+                appendSection(section)
             }
         }
         return out
@@ -284,10 +313,10 @@ struct SidebarPane: View {
             toggleEarlier: { id in
                 if earlierShown.contains(id) { earlierShown.remove(id) } else { earlierShown.insert(id) }
             },
-            toggleNeedsYou: { needsYouExpanded.toggle() },
-            toggleSnoozed: { snoozedExpanded.toggle() },
             showAllInSection: { kind in core.update(.showAllInSection(section: kind)) },
             showAllThreads: { pid in core.update(.showAllThreads(projectId: pid)) },
+            showAllSearchResults: { core.update(.showAllSearchResults) },
+            newBot: { core.update(.bots(action: .openForm(id: ""))) },
             newThreadInProject: { pid in core.update(.newThread(projectId: pid)) },
             openTerminal: { terminal in core.openTerminal(terminal) },
             openConversation: { threadId in core.update(.selectThread(threadId: threadId)) },
@@ -298,6 +327,18 @@ struct SidebarPane: View {
 
     private func buildThreadMenu(_ thread: ThreadRowView) -> NSMenu {
         let menu = NSMenu()
+        if let bot = thread.bot {
+            for item in bot.botMenu {
+                if item.entry == "delete" { menu.addItem(.separator()) }
+                menu.addItem(SidebarMenuItem(item.entryLabel) {
+                    item.run(bot, thread: thread.id, core: core, openBots: { core.update(.showRoute(route: "bots")) }, openFiles: {
+                        core.update(.selectThread(threadId: thread.id))
+                        core.update(.showPanel(tab: "files"))
+                    }, rename: { renamingBot = bot }, confirm: { deletingBot = bot })
+                })
+            }
+            return menu
+        }
         menu.addItem(SidebarMenuItem("Rename…") {
             renameText = thread.title
             renaming = thread
@@ -330,6 +371,11 @@ struct SidebarPane: View {
         menu.addItem(SidebarMenuItem(thread.archived ? "Unarchive" : "Archive") { core.update(.archiveThread(threadId: thread.id, archived: !thread.archived)) })
         menu.addItem(.separator())
         menu.addItem(SidebarMenuItem("Copy Thread ID") { Platform.copy(thread.id) })
+        menu.addItem(tagsItem(
+            held: { tag in thread.tags.contains { $0.id == tag.id && !$0.inherited } },
+            set: { tag, on in core.update(.setThreadTag(threadId: thread.id, tagId: tag.id, on: on)) },
+            new: { newTag = NewTagTarget(threadId: thread.id) }
+        ))
         menu.addItem(.separator())
         let del = SidebarMenuItem("Delete…") { deleting = thread }
         menu.addItem(del)
@@ -356,9 +402,34 @@ struct SidebarPane: View {
         }
         menu.addItem(SidebarMenuItem(project.pinned ? "Unpin Project" : "Pin Project") { core.update(.setProjectPinned(projectId: project.id, pinned: !project.pinned)) })
         menu.addItem(SidebarMenuItem(project.hidden ? "Show Project" : "Hide Project") { core.update(.setProjectHidden(projectId: project.id, hidden: !project.hidden)) })
+        menu.addItem(tagsItem(
+            held: { tag in project.tags.contains { $0.id == tag.id } },
+            set: { tag, on in core.update(.setProjectTag(projectId: project.id, tagId: tag.id, on: on)) },
+            new: { newTag = NewTagTarget(projectId: project.id) }
+        ))
         menu.addItem(.separator())
         menu.addItem(SidebarMenuItem("Remove from Domovoi…") { removingProject = project })
         return menu
+    }
+
+    /// Every tag, checked where held, and a new one.
+    private func tagsItem(
+        held: (TagRefView) -> Bool,
+        set: @escaping (TagRefView, Bool) -> Void,
+        new: @escaping () -> Void
+    ) -> NSMenuItem {
+        let root = NSMenuItem(title: "Tags", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        for tag in sidebar.tags {
+            let on = held(tag)
+            let item = SidebarMenuItem(tag.name) { set(tag, !on) }
+            item.state = on ? .on : .off
+            sub.addItem(item)
+        }
+        if !sidebar.tags.isEmpty { sub.addItem(.separator()) }
+        sub.addItem(SidebarMenuItem("New Tag…", action: new))
+        root.submenu = sub
+        return root
     }
 
     private var footer: some View {
@@ -381,6 +452,9 @@ struct SidebarPane: View {
                     Button("Import from Claude Code…") { showImport = true }
                     Button("Add Existing Folder…", action: addFolder)
                     Button("New Project…") { showNewProject = true }
+                    if core.view.cloneSheet.supported {
+                        Button("Clone Repository…") { core.update(.projectClone(action: "open", value: "")) }
+                    }
                     Button("New Thread Without a Project") { core.update(.openScratch) }
                 } label: {
                     Image(systemName: "plus").iconGlyph()
@@ -457,7 +531,13 @@ struct SidebarPane: View {
 
     /// The next thread waiting for an answer, after the open one.
     private func nextNeedingYou() {
-        let waiting = sidebar.surfaceThreads.filter { $0.status == "approval" }
+        let fromSections = sidebar.sections
+            .filter { $0.kind == "inbox" || $0.kind == "needs-you" }
+            .flatMap(\.rows)
+            .filter { $0.status == "approval" }
+        let waiting = fromSections.isEmpty
+            ? sidebar.surfaceThreads.filter { $0.status == "approval" }
+            : fromSections
         guard !waiting.isEmpty else { return }
         let current = waiting.firstIndex { $0.id == sidebar.selectedThreadId }
         let next = current.map { waiting[($0 + 1) % waiting.count] } ?? waiting[0]
@@ -507,8 +587,7 @@ extension ConnectionView {
     /// The server runs on this Mac: its folders are this Mac's (Finder can
     /// show them, an open panel can pick them).
     var isOnThisMac: Bool {
-        guard !remote, let host = URL(string: serverUrl)?.host else { return false }
-        return ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host)
+        self.sameDevice
     }
 }
 

@@ -30,8 +30,9 @@ struct ScheduledTaskEditor: View {
     /// answer an unattended run's questions.
     static func new(projectId: String) -> ScheduledTaskEdit {
         ScheduledTaskEdit(id: "", name: "", prompt: "", projectId: projectId, scheduleKind: "fixed_time", intervalMinutes: 60, timeOfDay: "09:00",
-                          weekdays: [], runAt: "", threadMode: "new_thread", threadId: "", workspace: "root", baseBranch: "",
-                          modelInstance: "", model: "", runtimeMode: "full-access", interactionMode: "default", enabled: true)
+                          weekdays: [], runAt: "", cronExpression: "", timeZone: "", threadMode: "new_thread", threadId: "", workspace: "root", baseBranch: "",
+                          modelInstance: "", model: "", runtimeMode: "full-access", interactionMode: "default", enabled: true, mayUsePlan: false,
+                          botId: "", precheckCommand: "", resultsTo: "")
     }
 
     /// Said under a permissions picker set to "Ask first".
@@ -60,8 +61,11 @@ struct ScheduledTaskEditor: View {
     static func from(_ t: ScheduledTaskView) -> ScheduledTaskEdit {
         ScheduledTaskEdit(id: t.id, name: t.name, prompt: t.prompt, projectId: t.projectId, scheduleKind: t.scheduleKind.isEmpty ? "interval" : t.scheduleKind,
                           intervalMinutes: t.intervalMinutes, timeOfDay: t.timeOfDay.isEmpty ? "09:00" : t.timeOfDay, weekdays: t.weekdays, runAt: t.runAt,
+                          cronExpression: t.cronExpression, timeZone: t.timeZone,
                           threadMode: t.threadMode, threadId: t.threadId, workspace: t.workspace, baseBranch: t.baseBranch, modelInstance: t.modelInstance,
-                          model: t.model, runtimeMode: t.runtimeMode, interactionMode: t.interactionMode, enabled: t.enabled)
+                          model: t.model, runtimeMode: t.runtimeMode, interactionMode: t.interactionMode, enabled: t.enabled,
+                          mayUsePlan: t.mayUsePlan,
+                          botId: t.botId, precheckCommand: t.precheckCommand, resultsTo: t.resultsTo)
     }
 
     /// A new draft copied from an existing task (ready to save as a separate task).
@@ -72,7 +76,13 @@ struct ScheduledTaskEditor: View {
         return copy
     }
 
-    private static func time(of text: String) -> Date {
+    /// `HH:MM`.
+    static func text(of time: Date) -> String {
+        let parts = Calendar.current.dateComponents([.hour, .minute], from: time)
+        return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+    }
+
+    static func time(of text: String) -> Date {
         let parts = text.split(separator: ":").compactMap { Int($0) }
         let calendar = Calendar.current
         return calendar.date(bySettingHour: parts.first ?? 9, minute: parts.dropFirst().first ?? 0, second: 0, of: Date()) ?? Date()
@@ -112,6 +122,16 @@ struct ScheduledTaskEditor: View {
         core.view.settings.scheduledTimeZone
     }
 
+    /// The zone this draft's times are read in: its own, else the server's.
+    private var shownZone: String {
+        draft.timeZone.isEmpty ? serverTimeZone : draft.timeZone
+    }
+
+    private var zoneField: some View {
+        TextField("Time zone (such as Europe/Warsaw)", text: $draft.timeZone)
+            .autocorrectionDisabled()
+    }
+
     private var modeFooter: String {
         switch draft.threadMode {
         case "continue": return "Each run is a new message in one thread, which remembers the earlier runs."
@@ -137,9 +157,11 @@ struct ScheduledTaskEditor: View {
                 let names = Calendar.current.shortWeekdaySymbols
                 days = "on " + sorted.compactMap { Int($0) < names.count ? names[Int($0)] : nil }.joined(separator: ", ")
             }
-            let tz = serverTimeZone.isEmpty ? "" : " (\(serverTimeZone))"
+            let tz = shownZone.isEmpty ? "" : " (\(shownZone))"
             return "Runs \(days) at \(hhmm)\(tz)"
         }()
+        case "cron":
+            "Runs on the schedule \(draft.cronExpression)" + (shownZone.isEmpty ? "" : " (\(shownZone))")
         case "once":
             "Runs once on \(runAt.formatted(date: .abbreviated, time: .shortened))"
         case "interval": {
@@ -200,6 +222,7 @@ struct ScheduledTaskEditor: View {
                     Text("Schedule").tag("fixed_time")
                     Text("Once").tag("once")
                     Text("Repeat").tag("interval")
+                    Text("Cron").tag("cron")
                     Text("Webhook").tag("webhook")
                 }
                 .pickerStyle(.segmented)
@@ -207,6 +230,12 @@ struct ScheduledTaskEditor: View {
                 case "fixed_time":
                     DatePicker("Time", selection: $time, displayedComponents: .hourAndMinute)
                     WeekdayChips(selected: $draft.weekdays)
+                    zoneField
+                case "cron":
+                    TextField("minute hour day month weekday", text: $draft.cronExpression)
+                        .font(TypeRole.monoSmall)
+                        .autocorrectionDisabled()
+                    zoneField
                 case "once":
                     DatePicker("At", selection: $runAt, in: Date()...)
                 case "interval":
@@ -221,11 +250,11 @@ struct ScheduledTaskEditor: View {
             } header: {
                 Text("When")
             } footer: {
-                if draft.scheduleKind == "fixed_time" && !serverTimeZone.isEmpty {
+                if (draft.scheduleKind == "fixed_time" || draft.scheduleKind == "cron") && draft.timeZone.isEmpty && !serverTimeZone.isEmpty {
                     Text("Times use \(serverTimeZone), the server's time zone.")
                 }
             }
-            Section {
+            if draft.botId.isEmpty { Section {
                 Picker("Project", selection: $draft.projectId) {
                     ForEach(core.view.settings.projects, id: \.id) { Text($0.title).tag($0.id) }
                 }
@@ -252,7 +281,7 @@ struct ScheduledTaskEditor: View {
                 Text("Where")
             } footer: {
                 Text(modeFooter)
-            }
+            } }
             if boundToChosenThread {
                 Section {
                     LabeledContent("Model", value: chosenThread.map { $0.modelLabel.isEmpty ? "The thread's" : $0.modelLabel } ?? "The thread's")
@@ -261,6 +290,7 @@ struct ScheduledTaskEditor: View {
                         Text("Accept edits").tag("auto-accept-edits")
                         Text("Full access").tag("full-access")
                     }
+                    PlanUseToggle(on: $draft.mayUsePlan)
                     Toggle("Enabled", isOn: $draft.enabled)
                 } header: {
                     Text("Agent")
@@ -271,6 +301,26 @@ struct ScheduledTaskEditor: View {
                 }
             } else {
                 agentSection
+            }
+            Section {
+                Picker("Bot", selection: $draft.botId) {
+                    Text("No bot").tag("")
+                    ForEach(core.view.bots.rows, id: \.botId) { Text($0.botName).tag($0.botId) }
+                }
+                Picker("Results", selection: $draft.resultsTo) {
+                    Text(draft.botId.isEmpty ? "The usual place" : "The bot's chat").tag("")
+                    Text(draft.botId.isEmpty ? "Its thread" : "A thread of its own").tag("thread")
+                    if !draft.botId.isEmpty {
+                        if draft.resultsTo == "bot_chat" { Text("The bot's chat").tag("bot_chat") }
+                        Text("My inbox").tag("owner_inbox")
+                    }
+                    Text("Run history only").tag("none")
+                }
+                TextField("Run only if this shell command succeeds", text: $draft.precheckCommand)
+                    .font(TypeRole.monoSmall)
+                    .autocorrectionDisabled()
+            } header: {
+                Text("Automation")
             }
             Section {
                 Label(liveSummary, systemImage: draft.enabled ? (draft.scheduleKind == "webhook" ? "link" : "calendar.badge.clock") : "pause.circle")
@@ -284,6 +334,18 @@ struct ScheduledTaskEditor: View {
         // A thread belongs to its project.
         .onChange(of: draft.projectId) { draft.threadId = "" }
         .onChange(of: draft.threadId) { threadRuntimeMode = nil }
+        .onChange(of: draft.botId) {
+            if draft.botId.isEmpty {
+                if draft.resultsTo == "bot_chat" || draft.resultsTo == "owner_inbox" { draft.resultsTo = "" }
+                if !core.view.settings.projects.contains(where: { $0.id == draft.projectId }) {
+                    draft.projectId = core.view.settings.projects.first?.id ?? ""
+                }
+            } else {
+                // It runs in the bot's own folder.
+                draft.threadMode = "new_thread"
+                draft.workspace = "root"
+            }
+        }
         .onAppear {
             if core.view.settings.scheduledThreadChoices.isEmpty {
                 core.update(.loadSettings(section: "scheduled"))
@@ -341,6 +403,7 @@ struct ScheduledTaskEditor: View {
                 Text("Full access").tag("full-access")
             }
             Toggle("Plan first", isOn: Binding(get: { draft.interactionMode == "plan" }, set: { draft.interactionMode = $0 ? "plan" : "default" }))
+            PlanUseToggle(on: $draft.mayUsePlan)
             Toggle("Enabled", isOn: $draft.enabled)
         } header: {
             Text("Agent")
@@ -357,7 +420,8 @@ struct ScheduledTaskEditor: View {
 
     private var complete: Bool {
         !draft.name.trimmingCharacters(in: .whitespaces).isEmpty && !draft.prompt.trimmingCharacters(in: .whitespaces).isEmpty
-            && !draft.projectId.isEmpty && (draft.threadMode == "new_thread" || !draft.threadId.isEmpty || firstRunStartsThread)
+            && (draft.scheduleKind != "cron" || !draft.cronExpression.trimmingCharacters(in: .whitespaces).isEmpty)
+            && (!draft.projectId.isEmpty || !draft.botId.isEmpty) && (draft.threadMode == "new_thread" || !draft.threadId.isEmpty || firstRunStartsThread)
     }
 
     private func save() {
@@ -536,6 +600,7 @@ struct WebhookTaskDetails: View {
                     Text("No requests yet.").font(TypeRole.meta).foregroundStyle(.secondary)
                 }
                 ForEach(core.view.settings.webhookDeliveries, id: \.id) { d in
+                    let open = core.view.settings.webhookDeliveryId == d.id
                     HStack(spacing: Space.s) {
                         Text(d.outcome)
                             .foregroundStyle(d.outcome.lowercased().contains("accept") || d.outcome.lowercased().contains("run") ? Tint.success : Tint.caution)
@@ -544,6 +609,20 @@ struct WebhookTaskDetails: View {
                         Text(d.detail).font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(1)
                         Spacer()
                         Text(d.received).font(TypeRole.metaSmall).foregroundStyle(.tertiary)
+                        Button(open ? "Hide" : "Details") {
+                            core.update(.loadWebhookDelivery(id: task.id, deliveryId: open ? "" : d.id))
+                        }
+                        .buttonStyle(.borderless)
+                        .cardControlSize()
+                    }
+                    if open {
+                        ScrollView {
+                            Text(core.view.settings.webhookDeliveryText)
+                                .font(TypeRole.monoSmall)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 220)
                     }
                 }
             }
@@ -574,5 +653,19 @@ extension ScheduledTaskView {
         if threadId.isEmpty { return "Thread started on first run" }
         let title = threadTitle.isEmpty ? "a thread not on this device" : "“\(threadTitle)”"
         return threadMode == "fresh_session" ? "In \(title) (fresh)" : "In \(title)"
+    }
+}
+
+/// Lets a task's runs, which nobody attends, use the owner's Claude plan.
+private struct PlanUseToggle: View {
+    @Binding var on: Bool
+
+    var body: some View {
+        Toggle(isOn: $on) {
+            Text("May use my Claude plan")
+            Text("Only for Claude signed in with a claude.ai plan. Runs stop at the share of its week kept for you in Settings.")
+                .font(TypeRole.meta)
+                .foregroundStyle(.secondary)
+        }
     }
 }

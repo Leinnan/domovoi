@@ -13,6 +13,8 @@
     reason = "a provider instance's `config`, an open record whose credential fields are moved here"
 )]
 
+pub use domovoi_forge::tokens::{remove_tracker_token, set_tracker_token, tracker_token};
+use domovoi_sys::util::server_secrets;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -530,22 +532,6 @@ pub mod requests {
     }
 }
 
-/// Where the server's own credentials are kept:
-/// apart from `secrets/`, whose entries follow the provider instances.
-fn server_secrets(userdata: &Path) -> PathBuf {
-    userdata.join("server-secrets")
-}
-
-/// A standalone issue tracker's secret name,
-/// stable across releases so a saved key survives upgrades.
-fn tracker_secret(tracker: &str) -> String {
-    use base64::Engine;
-    format!(
-        "issue-tracker-{}-token",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tracker)
-    )
-}
-
 /// A server secret by its name, if one is stored.
 pub fn server_secret(userdata: &Path, name: &str) -> std::io::Result<Option<String>> {
     match std::fs::read_to_string(server_secrets(userdata).join(name)) {
@@ -571,34 +557,19 @@ pub fn remove_server_secret(userdata: &Path, name: &str) -> std::io::Result<()> 
     }
 }
 
-/// The credential stored for a standalone issue tracker, if one is.
-pub fn tracker_token(userdata: &Path, tracker: &str) -> std::io::Result<Option<String>> {
-    match std::fs::read_to_string(server_secrets(userdata).join(tracker_secret(tracker))) {
-        Ok(token) => Ok(Some(token.trim().to_owned()).filter(|t| !t.is_empty())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Stores a standalone issue tracker's credential, readable by the user only.
-pub fn set_tracker_token(userdata: &Path, tracker: &str, token: &str) -> std::io::Result<()> {
-    let dir = server_secrets(userdata);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(tracker_secret(tracker));
-    crate::util::write_secret(&dir, &path, token.as_bytes())
-}
-
-/// Forgets a standalone issue tracker's credential; none stored is no failure.
-pub fn remove_tracker_token(userdata: &Path, tracker: &str) -> std::io::Result<()> {
-    match std::fs::remove_file(server_secrets(userdata).join(tracker_secret(tracker))) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+/// The server secret a webhook task's signing secret is stored under:
+/// named from the task id, so deleting a task finds it without its row.
+pub fn webhook_secret_name(task_id: &str) -> String {
+    format!(
+        "webhook-{}-secret",
+        crate::util::sha256_hex(task_id.as_bytes())
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use domovoi_forge::tokens::tracker_secret;
     use serde_json::json;
 
     #[test]

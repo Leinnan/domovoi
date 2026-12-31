@@ -17,13 +17,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.crayen.domovoi.app.Event
+import com.crayen.domovoi.core.Http
 import com.crayen.domovoi.ui.theme.Mono
 import com.crayen.domovoi.ui.theme.Space
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
+import kotlin.coroutines.resume
+
+private const val MAX_DIAGRAM_BYTES = 16 * 1024 * 1024
+private const val MAX_DIAGRAM_DIM = 4096
 
 /** A completed Mermaid block, drawn by the server (the core asks for it with
  *  `LoadDiagram`); its source when it can't be drawn. */
@@ -49,18 +58,36 @@ fun DiagramPreview(source: String, onOpenArtifact: (() -> Unit)? = null) {
         core?.update(Event.LoadDiagram(key, source, dark))
     }
     val url = drawn?.url
-    LaunchedEffect(url) {
+    LaunchedEffect(url, drawn?.loadKey) {
         if (url == null) return@LaunchedEffect
         loadFailed = false
         val loaded = withContext(Dispatchers.IO) {
             runCatching {
-                val connection = URL(url).openConnection() as HttpURLConnection
-                try {
-                    if (connection.responseCode != 200) null
-                    else connection.inputStream.use { BitmapFactory.decodeStream(it) }?.asImageBitmap()
-                } finally {
-                    connection.disconnect()
-                }
+                val request = Request.Builder().url(url).build()
+                val call = Http.sharedClient.newCall(request)
+                val bytes = suspendCancellableCoroutine<ByteArray?> { cont ->
+                    cont.invokeOnCancellation { call.cancel() }
+                    call.enqueue(object : Callback {
+                        override fun onFailure(call: Call, e: IOException) {
+                            if (cont.isActive) cont.resume(null)
+                        }
+
+                        override fun onResponse(call: Call, response: Response) {
+                            response.use { res ->
+                                val data = if (res.isSuccessful && (res.body.contentLength() <= MAX_DIAGRAM_BYTES)) {
+                                    res.body.bytes().takeIf { it.size <= MAX_DIAGRAM_BYTES }
+                                } else null
+                                if (cont.isActive) cont.resume(data)
+                            }
+                        }
+                    })
+                } ?: return@runCatching null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                var sample = 1
+                while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_DIAGRAM_DIM) sample *= 2
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)?.asImageBitmap()
             }.getOrNull()
         }
         if (loaded != null) image = loaded else loadFailed = true

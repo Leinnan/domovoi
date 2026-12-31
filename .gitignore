@@ -3,7 +3,7 @@
 /.claude/worktrees/
 /dist
 .DS_Store
-/apps/domovoi-core/target
+/crates/*/target
 home=
 /.env
 *.pyc

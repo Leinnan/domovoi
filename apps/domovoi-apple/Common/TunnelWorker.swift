@@ -16,12 +16,14 @@ struct TunnelStatus: Decodable {
     let listening: Bool?
 }
 
-/// Runs the iroh bridge's blocking calls on one serial queue, so a start,
-/// a status read and a stop never overlap. Direct RPC stream reads/writes
-/// use dedicated concurrent queues so receiving never stalls sending or status.
+/// Runs the iroh bridge's blocking control calls on `queue` (so start/open/stop
+/// stay ordered), while `status()`, `networkChanged()`, and `closeRpc()` bypass
+/// it so a slow 20 s dial can never block switching, probing, or teardown.
+/// Direct RPC stream reads/writes use dedicated queues.
 final class TunnelWorker: @unchecked Sendable {
     private let ffi = TunnelFfi()
     private let queue = DispatchQueue(label: "com.crayen.domovoi.tunnel", qos: .userInitiated)
+    private let statusQueue = DispatchQueue(label: "com.crayen.domovoi.tunnel.status", qos: .utility)
     private let rpcSendQueue = DispatchQueue(label: "com.crayen.domovoi.tunnel.send", qos: .userInitiated)
     private let rpcRecvQueue = DispatchQueue(label: "com.crayen.domovoi.tunnel.recv", qos: .userInitiated)
     /// Self-hosted relays, comma separated (`DOMOVOI_RELAYS`); empty uses n0's.
@@ -53,27 +55,37 @@ final class TunnelWorker: @unchecked Sendable {
         }
     }
 
-    func sendRpc(_ text: String) {
+    func sendRpc(_ text: String, onError: @escaping @Sendable (String) -> Void) {
         rpcSendQueue.async { [ffi] in
-            try? ffi.rpcSend(text: text)
+            do {
+                try ffi.rpcSend(text: text)
+            } catch let error as FfiError {
+                onError(error.message)
+            } catch {
+                onError("\(error)")
+            }
         }
     }
 
+    /// Reads direct RPC frames with backpressure: waits for `ack()` after each
+    /// delivered frame before pulling the next one from Rust.
     func readRpcLoop(
         isActive: @escaping @Sendable () -> Bool,
-        onFrame: @escaping @Sendable (Data, UInt64) -> Void,
+        onFrame: @escaping @Sendable (Data, UInt64, @escaping @Sendable () -> Void) -> Void,
         onClosed: @escaping @Sendable (String) -> Void
     ) {
         rpcRecvQueue.async { [ffi] in
+            let gate = DispatchSemaphore(value: 0)
             while isActive() {
                 do {
                     let bytes = try ffi.rpcRecv()
                     if bytes.isEmpty {
-                        onClosed("The server closed the connection.")
+                        if isActive() { onClosed("The server closed the connection.") }
                         return
                     }
                     let receivedAt = DispatchTime.now().uptimeNanoseconds
-                    onFrame(Data(bytes), receivedAt)
+                    onFrame(Data(bytes), receivedAt) { gate.signal() }
+                    gate.wait()
                 } catch let error as FfiError {
                     if isActive() { onClosed(error.message) }
                     return
@@ -85,13 +97,14 @@ final class TunnelWorker: @unchecked Sendable {
         }
     }
 
+    /// Cancels any active RPC stream immediately without waiting behind a dial.
     func closeRpc() {
-        queue.async { [ffi] in ffi.rpcClose() }
+        statusQueue.async { [ffi] in ffi.rpcClose() }
     }
 
     func status() async -> TunnelStatus? {
         await withCheckedContinuation { continuation in
-            queue.async { [ffi] in
+            statusQueue.async { [ffi] in
                 let json = ffi.status()
                 continuation.resume(returning: try? JSONDecoder().decode(TunnelStatus.self, from: Data(json.utf8)))
             }
@@ -99,10 +112,12 @@ final class TunnelWorker: @unchecked Sendable {
     }
 
     func networkChanged() {
-        queue.async { [ffi] in ffi.networkChange() }
+        statusQueue.async { [ffi] in ffi.networkChange() }
     }
 
     func stop() {
+        // Cancel an in-flight RPC handshake/send immediately before queueing stop.
+        statusQueue.async { [ffi] in ffi.rpcClose() }
         queue.async { [ffi] in ffi.stop() }
     }
 }

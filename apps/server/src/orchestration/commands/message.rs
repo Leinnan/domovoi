@@ -10,7 +10,7 @@ use super::{
 use crate::adapters::turn::{Shared, turn_item};
 use crate::orchestration::context;
 use crate::orchestration::events::{Outline, enc};
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 use crate::time_fmt::{iso_from_millis, now_millis};
 use domovoi_model::typed::command::MessageDispatch;
 use domovoi_model::typed::{
@@ -19,11 +19,10 @@ use domovoi_model::typed::{
     ContextTransferStatus, ContextTransferType, ConversationMessage, CreationSource, DispatchMode,
     EventBody, ExecutionNode, HandoffStatus, HandoffStrategy, InputIntent, InteractionMode,
     MessageId, MessageIssue, MessageRole, NodeId, NodeKind, NodeStatus, ParentRelationship,
-    PlanArtifact, PlanStatus,
-    ProviderInstanceId, ProviderThread, ProviderThreadFork, ProviderThreadId, ProviderTurn,
-    ProviderTurnStatus, Run, RunAttempt, RunAttemptReason, RunAttemptStatus, RunId,
-    RunOrdinalRange, RunStatus, ScheduledTaskId, ServerProvider, Thread, ThreadChange, ThreadId,
-    Timestamp, TitleRegeneration, TurnItem, TurnItemStatus,
+    PlanArtifact, PlanStatus, ProviderInstanceId, ProviderThread, ProviderThreadFork,
+    ProviderThreadId, ProviderTurn, ProviderTurnStatus, Run, RunAttempt, RunAttemptReason,
+    RunAttemptStatus, RunId, RunOrdinalRange, RunStatus, ScheduledTaskId, ServerProvider, Thread,
+    ThreadChange, ThreadId, Timestamp, TitleRegeneration, TurnItem, TurnItemStatus,
 };
 use std::collections::BTreeSet;
 
@@ -269,9 +268,103 @@ pub(crate) fn rewound_fork_handoff(
         .filter(|handoff| handoff.status == HandoffStatus::Ready)
 }
 
+/// Where `run` ended in its Antigravity session, if it kept the place.
+pub(crate) fn antigravity_cursor(outline: &Outline, run: &Run) -> Option<String> {
+    let native = context::provider_turn_of(&outline.attempts, &outline.provider_turns, run)?
+        .native_turn_ref
+        .as_ref()?;
+    native
+        .native_id
+        .clone()
+        .filter(|id| crate::antigravity::protocol::read_cursor(id).is_some())
+}
+
+/// What the agent is told when `run` opens a new session in a conversation
+/// it already worked on (its own session was lost, or cannot be copied): the
+/// runs since the latest fresh start, after what a fork or merge brought
+/// along. `None` when there is nothing to tell, or the run carries it already.
+pub(crate) fn lost_session_context(store: &Store, thread_id: &str, run: &Run) -> Option<String> {
+    if run.fresh_context == Some(true) || run.context_handoff_id.is_some() {
+        return None;
+    }
+    told_before(store, thread_id, run.ordinal, 0)
+}
+
+/// The conversation of `thread_id` before run `ordinal`, as handoff text.
+fn told_before(store: &Store, thread_id: &str, ordinal: u64, depth: u8) -> Option<String> {
+    let outline = store.thread_outline(thread_id).ok()?;
+    let boundary = context_boundary(store, thread_id, &outline);
+    let whole = store.load_thread(thread_id).ok().flatten()?;
+    let earlier: Vec<_> = whole
+        .runs
+        .iter()
+        .filter(|other| {
+            other.ordinal < ordinal && other.ordinal >= boundary && context::forkable(&other.status)
+        })
+        .collect();
+    // What was handed over as text to a run that still stands.
+    let mut told: String = earlier
+        .iter()
+        .filter_map(|run| {
+            store
+                .record::<ContextHandoff>(thread_id, run.context_handoff_id.as_ref()?.as_str())
+                .ok()
+                .flatten()
+        })
+        .filter(|handoff| {
+            handoff.status == HandoffStatus::Ready
+                && handoff.transfer_id.as_ref().is_some_and(Option::is_some)
+        })
+        .map(|handoff| handoff.summary_text)
+        .collect();
+    // A fork that began as a copy of its source's session was handed no text.
+    let copied = outline.context_transfers.iter().find(|transfer| {
+        transfer.target_thread_id.as_str() == thread_id
+            && matches!(
+                transfer.resolution,
+                Some(ContextTransferResolution::NativeFork { .. })
+            )
+            && whole.runs.iter().any(|run| {
+                transfer.target_run_id.as_ref() == Some(&run.id)
+                    && (boundary..=ordinal).contains(&run.ordinal)
+            })
+    });
+    if let Some(transfer) = copied
+        && depth < 4
+        && let Some(at) = store
+            .thread_outline(transfer.source_thread_id.as_str())
+            .ok()
+            .and_then(|source| {
+                let at = transfer.source_point.run_id.as_ref()?;
+                source.runs.iter().find(|run| run.id == *at).cloned()
+            })
+        && let Some(source) = told_before(
+            store,
+            transfer.source_thread_id.as_str(),
+            at.ordinal + 1,
+            depth + 1,
+        )
+    {
+        told.push_str(&source);
+    }
+    // An agent that never got to say anything has nothing to remember.
+    let worked = whole.messages.iter().any(|message| {
+        message.role == MessageRole::Assistant
+            && earlier
+                .iter()
+                .any(|run| message.run_id.as_ref() == Some(&run.id))
+    });
+    if worked && let Some((text, _, _)) = context::transcript(&whole, boundary.max(1), ordinal - 1)
+    {
+        let why = "Your own session of this conversation could not be continued.";
+        told.push_str(&context::preamble(&text, why));
+    }
+    (!told.is_empty()).then_some(told)
+}
+
 /// Whether a message is a command for the agent (`/compact`, `/review x`),
 /// which only a turn of its own runs; a path (`/src/a.ts`) is not one.
-pub(super) fn is_slash_command(text: &str, attachments: &[ChatAttachment]) -> bool {
+pub(crate) fn is_slash_command(text: &str, attachments: &[ChatAttachment]) -> bool {
     attachments.is_empty()
         && text
             .trim()
@@ -289,7 +382,7 @@ pub(super) fn is_slash_command(text: &str, attachments: &[ChatAttachment]) -> bo
 /// `conversationProviderThread`): the thread's active one, unless a scheduled
 /// task's fresh-session run started it; then the latest one of the thread's
 /// own conversation since the boundary.
-pub(super) fn conversation_provider_thread(
+pub(crate) fn conversation_provider_thread(
     store: &Store,
     thread_id: &str,
     outline: &Outline,
@@ -303,7 +396,8 @@ pub(super) fn conversation_provider_thread(
             && pt.model_service == *service
     })?;
     // A session works in one folder: a thread moved since (into a worktree)
-    // starts a new one there, which the conversation is handed to.
+    // starts a new one there, which the conversation is handed to. When the
+    // agent adopted a folder mid-session, `session_cwd` keeps the native session.
     let folder = working_folder(store, thread);
     // A message still waiting may already have the scope of the new folder.
     let started = |run: &&std::sync::Arc<Run>| {
@@ -311,13 +405,15 @@ pub(super) fn conversation_provider_thread(
             && run.status != RunStatus::Queued
             && (run.status != RunStatus::Cancelled || run.started_at.is_some())
     };
-    let worked_in = outline
-        .runs
-        .iter()
-        .filter(started)
-        .max_by_key(|run| run.ordinal)
-        .and_then(|run| super::super::checkpoints::run_scope(store, thread_id, run))
-        .map(|scope| scope.cwd);
+    let worked_in = active.session_cwd.clone().or_else(|| {
+        outline
+            .runs
+            .iter()
+            .filter(started)
+            .max_by_key(|run| run.ordinal)
+            .and_then(|run| super::super::checkpoints::run_scope(store, thread_id, run))
+            .map(|scope| scope.cwd)
+    });
     if let (Some(now), Some(then)) = (&folder, &worked_in)
         && now != then
     {
@@ -557,6 +653,22 @@ fn completed(mut plan: PlanArtifact) -> PlanArtifact {
     plan
 }
 
+impl Orchestrator {
+    /// The events that mark the thread's waiting plans accepted: a turn
+    /// outside plan mode carries the work on, however it was asked for.
+    pub(super) fn accepted_plans(&self, thread_id: &str) -> Result<Vec<EventBody>, StoreError> {
+        Ok(self
+            .store
+            .records::<PlanArtifact>(thread_id)?
+            .iter()
+            .filter(|plan| {
+                matches!(&***plan, PlanArtifact::ProposedPlan(p) if p.status == PlanStatus::Active)
+            })
+            .map(|plan| EventBody::PlanUpdated(Box::new(completed(PlanArtifact::clone(plan)))))
+            .collect())
+    }
+}
+
 pub(super) fn remembers_model(c: &MessageDispatch) -> bool {
     c.attended == Some(true)
         && c.created_by == Actor::User
@@ -565,6 +677,10 @@ pub(super) fn remembers_model(c: &MessageDispatch) -> bool {
             CreationSource::Web | CreationSource::Mobile
         )
         && c.scheduled_task_id.is_none()
+        && !c
+            .message_id
+            .as_str()
+            .starts_with(crate::scheduled_tasks::MESSAGE_ID_PREFIX)
         && c.guest_message_id.is_none()
         && c.idle_compaction.is_none()
         && c.restart_continuation_of_run_id.is_none()
@@ -743,6 +859,17 @@ impl Orchestrator {
                 });
             }
         }
+        // Typing "go ahead" with plan mode off implements the plan too. A
+        // command (`/compact`) or what the agent does by itself says nothing.
+        if thread.interaction_mode != InteractionMode::Plan
+            && c.started_by_agent != Some(true)
+            && c.idle_compaction.is_none()
+            && !is_slash_command(&c.text, &c.attachments)
+        {
+            for accepted in self.accepted_plans(tid)? {
+                emit(accepted)?;
+            }
+        }
 
         if thread
             .last_visited_at
@@ -814,7 +941,12 @@ impl Orchestrator {
             thread.updated_at = at.clone();
             emit(thread_event(change, &thread))?;
         }
-        let instance = thread.provider_instance_id.clone();
+        // Another account may pay for this run alone.
+        let run_selection = c
+            .run_on
+            .clone()
+            .unwrap_or_else(|| thread.model_selection.clone());
+        let instance = run_selection.instance_id.clone();
         let driver = &driver_for_instance(instance.as_str());
         let ordinal = runs.iter().map(|run| run.ordinal).max().unwrap_or(0) + 1;
         let rid = run_id(tid, ordinal);
@@ -835,11 +967,7 @@ impl Orchestrator {
                 &outline,
                 &thread,
                 &instance,
-                &thread
-                    .model_selection
-                    .model_service
-                    .clone()
-                    .unwrap_or_default(),
+                &run_selection.model_service.clone().unwrap_or_default(),
             )
         };
         let reused = reusable.is_some();
@@ -853,7 +981,7 @@ impl Orchestrator {
             None => placeholder_provider_thread(
                 tid,
                 &instance,
-                &selection_service(thread.model_selection.model_service.as_ref()),
+                &selection_service(run_selection.model_service.as_ref()),
                 &rid,
                 ordinal,
                 &at,
@@ -875,20 +1003,20 @@ impl Orchestrator {
                 .provider_thread_ref
                 .clone()
                 .filter(|native| native.native_id.is_some());
-            let target_service = thread
-                .model_selection
-                .model_service
-                .clone()
-                .unwrap_or_default();
+            let target_service = run_selection.model_service.clone().unwrap_or_default();
             // A native copy stays within one service. The source's service is
             // read from the provider session, not from the thread's current
             // selection, which may have changed since that run.
+            let mut place_kept = true;
             let source_service = transfer.source_point.run_id.as_ref().and_then(|run_id| {
                 let source = self
                     .store
                     .thread_outline(transfer.source_thread_id.as_str())
                     .ok()?;
                 let run = source.runs.iter().find(|run| &run.id == run_id)?;
+                // Antigravity copies a session only up to a place a turn kept
+                // (from version 1.5.28 on).
+                place_kept = driver != "antigravity" || antigravity_cursor(&source, run).is_some();
                 let provider = run.provider_thread_id.as_ref()?;
                 source
                     .provider_threads
@@ -902,6 +1030,7 @@ impl Orchestrator {
                     && source_service.as_ref() == Some(&target_service)
                     && transfer.source_provider_instance_id.as_ref() == Some(&instance)
                     && can_native_fork(driver)
+                    && place_kept
             });
             transfer.target_run_id = Some(rid.as_str().into());
             transfer.target_provider_instance_id = Some(instance.clone());
@@ -1029,7 +1158,7 @@ impl Orchestrator {
             thread_id: thread_id.clone(),
             ordinal,
             provider_instance_id: instance.clone(),
-            model_selection: thread.model_selection.clone(),
+            model_selection: run_selection.clone(),
             provider_thread_id: (!active).then(|| provider_thread_id.clone()),
             user_message_id: c.message_id.clone(),
             root_node_id: Some(node.as_str().into()),
@@ -1057,6 +1186,7 @@ impl Orchestrator {
             workspace_preparation: None,
             fresh_context: fresh.then_some(true),
             attended: c.attended.filter(|attended| *attended),
+            plan_allowed: c.plan_allowed.filter(|allowed| *allowed),
             started_by_agent: c.started_by_agent.filter(|started| *started),
             output_schema: c.output_schema.clone(),
             output: None,

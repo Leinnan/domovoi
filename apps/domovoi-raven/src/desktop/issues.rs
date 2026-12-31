@@ -1,7 +1,9 @@
 //! The Issues page: a project's issues, or one issue.
 
+use std::collections::HashMap;
+
 use domovoi_core::Event;
-use domovoi_core::view::{IssueRowView, IssuesView, SidebarProjectView};
+use domovoi_core::view::{IssueComposeView, IssueRowView, IssuesView, SidebarProjectView};
 use raven::*;
 
 use super::pull_request::comment;
@@ -20,6 +22,112 @@ pub struct IssuesPane {
     projects: Vec<(String, String)>,
     /// The selected issue takes the page.
     showing: bool,
+    new_issue: Rid,
+    form: NewIssueForm,
+    reply: Rid,
+    comment: Rid,
+    post: Rid,
+    /// Whose comment the editor holds, and what was left under the others.
+    commenting: String,
+    comments: HashMap<String, String>,
+}
+
+/// The new issue's fields. They keep their text while the form is closed.
+struct NewIssueForm {
+    root: Rid,
+    choices: Rid,
+    title: Rid,
+    body: Rid,
+    error: Rid,
+    create: Rid,
+    template: String,
+    open: bool,
+}
+
+impl NewIssueForm {
+    fn new(parent: Rid, actions: &Actions) -> Self {
+        let root = fill(parent, panel(R_WIDGET_VBOX, 8.0));
+        name(root, "issue-form");
+        heading(root, "New issue");
+        let choices = wrap_row(root);
+        let title = add(root, input("Title", ""));
+        name(title, "issue-title");
+        let body = add(root, unsafe { Rtext_editor_create(c"".as_ptr()) });
+        name(body, "issue-body");
+        unsafe {
+            Rtext_editor_set_word_wrap(body, 1);
+            Rtext_editor_set_placeholder(body, c"Description".as_ptr());
+            Rwidget_set_accessible_name(body, c"Description".as_ptr());
+            Rwidget_set_size(body, 0.0, 200.0);
+        }
+        let error = note(root, "", "error-text");
+        let buttons = row(root, 8.0);
+        fill(buttons, unsafe { Rwidget_create(R_WIDGET_SPACER) });
+        chip(buttons, "Cancel", actions, Action::CancelIssue);
+        let create = add(
+            buttons,
+            button("Create", R_BUTTON_PRIMARY, actions, Action::CreateIssue),
+        );
+        name(create, "issue-create");
+        visible(root, false);
+        Self {
+            root,
+            choices,
+            title,
+            body,
+            error,
+            create,
+            template: String::new(),
+            open: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        set_input(self.title, "");
+        unsafe { Rtext_editor_set_text(self.body, c"".as_ptr()) };
+        self.template.clear();
+        self.open = false;
+    }
+
+    fn update(&self, view: &IssueComposeView, actions: &Actions) {
+        unsafe { Rwidget_clear_children(self.choices) };
+        if view.scopes.len() > 1 {
+            let scopes = view
+                .scopes
+                .iter()
+                .map(|scope| (scope.clone(), Action::IssueScope(scope.clone())))
+                .collect();
+            menu_chip(self.choices, &view.scope, actions, scopes);
+        }
+        if view.loading_templates {
+            note(self.choices, "Loading templates…", "muted");
+        } else if !view.templates.is_empty() {
+            let chosen = view
+                .templates
+                .iter()
+                .find(|template| template.key == self.template)
+                .map_or("Template", |template| &template.name);
+            let templates = view
+                .templates
+                .iter()
+                .map(|template| {
+                    let about = if template.about.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", template.about)
+                    };
+                    (
+                        format!("{}{about}", template.name),
+                        Action::IssueTemplate(template.key.clone()),
+                    )
+                })
+                .collect();
+            menu_chip(self.choices, chosen, actions, templates);
+        }
+        set_label(self.error, &view.error);
+        visible(self.error, !view.error.is_empty());
+        enabled(self.create, !view.sending);
+    }
 }
 
 impl IssuesPane {
@@ -33,6 +141,11 @@ impl IssuesPane {
         );
         visible(back, false);
         fill(header, unsafe { Rwidget_create(R_WIDGET_SPACER) });
+        let new_issue = name(
+            chip(header, "New issue", actions, Action::NewIssue),
+            "issue-new",
+        );
+        visible(new_issue, false);
         let integrations = add(
             header,
             menu_button("Integrations", actions, Action::IntegrationMenu),
@@ -51,6 +164,29 @@ impl IssuesPane {
         let filters = wrap_row(root);
         let scroll = fill(root, unsafe { Rwidget_create(R_WIDGET_SCROLL_BOX) });
         let list = add(scroll, panel(R_WIDGET_VBOX, 6.0));
+        let form = NewIssueForm::new(root, actions);
+        let reply = add(root, panel(R_WIDGET_VBOX, 6.0));
+        let comment = add(reply, unsafe { Rtext_editor_create(c"".as_ptr()) });
+        name(comment, "issue-comment");
+        unsafe {
+            Rtext_editor_set_word_wrap(comment, 1);
+            Rtext_editor_set_placeholder(comment, c"Leave a comment".as_ptr());
+            Rwidget_set_accessible_name(comment, c"Comment".as_ptr());
+            Rwidget_set_size(comment, 0.0, 76.0);
+        }
+        let buttons = row(reply, 8.0);
+        fill(buttons, unsafe { Rwidget_create(R_WIDGET_SPACER) });
+        let post = add(
+            buttons,
+            button(
+                "Comment",
+                R_BUTTON_PRIMARY,
+                actions,
+                Action::PostIssueComment,
+            ),
+        );
+        name(post, "issue-comment-post");
+        visible(reply, false);
         visible(root, false);
         Self {
             root,
@@ -62,7 +198,78 @@ impl IssuesPane {
             last: None,
             projects: Vec::new(),
             showing: false,
+            new_issue,
+            form,
+            reply,
+            comment,
+            post,
+            commenting: String::new(),
+            comments: HashMap::new(),
         }
+    }
+
+    /// Opens or closes the new issue's form.
+    pub fn compose(&mut self, open: bool, actions: &Actions) {
+        self.form.open = open;
+        self.draw(actions);
+    }
+
+    pub fn scope_picked(&mut self) {
+        self.form.template.clear();
+    }
+
+    /// Starts the form's text from a template.
+    pub fn use_template(&mut self, key: &str, actions: &Actions) {
+        let Some(template) = self
+            .last
+            .as_ref()
+            .and_then(|view| view.issue_compose.templates.iter().find(|t| t.key == key))
+        else {
+            return;
+        };
+        set_input(self.form.title, &template.title);
+        unsafe { Rtext_editor_set_text(self.form.body, string(&template.body).as_ptr()) };
+        self.form.template = key.to_owned();
+        self.draw(actions);
+    }
+
+    /// What the form's Create button files.
+    pub fn new_issue(&self) -> Option<Event> {
+        let view = self.last.as_ref()?;
+        Some(Event::CreateIssue {
+            title: input_text(self.form.title),
+            body: editor_text(self.form.body),
+            scope: view.issue_compose.scope.clone(),
+            template: self.form.template.clone(),
+        })
+    }
+
+    /// What the Comment button posts.
+    pub fn new_comment(&self) -> Option<Event> {
+        let body = editor_text(self.comment);
+        (!self.commenting.is_empty() && !body.trim().is_empty()).then(|| Event::CommentOnIssue {
+            issue_id: self.commenting.clone(),
+            body,
+        })
+    }
+
+    /// Puts the open issue's own unsent comment in the editor.
+    fn follow_comment(&mut self, view: &IssuesView) {
+        let id = view
+            .issue_selected
+            .as_ref()
+            .map(|issue| issue.issue_id.clone())
+            .unwrap_or_default();
+        if id == self.commenting {
+            return;
+        }
+        let left = std::mem::take(&mut self.commenting);
+        if !left.is_empty() {
+            self.comments.insert(left, editor_text(self.comment));
+        }
+        let text = self.comments.get(&id).map_or("", String::as_str);
+        unsafe { Rtext_editor_set_text(self.comment, string(text).as_ptr()) };
+        self.commenting = id;
     }
 
     pub fn update(
@@ -90,6 +297,24 @@ impl IssuesPane {
             self.showing = view.issue_selected.is_some();
             unsafe { Rscroll_box_set_offset(self.scroll, 0.0, 0.0) };
         }
+        if let Some(last) = &last {
+            if last.issue_project != view.issue_project
+                || last.issue_compose.filed != view.issue_compose.filed
+            {
+                self.form.clear();
+            }
+        }
+        self.follow_comment(view);
+        let write = &view.issue_write;
+        if last
+            .as_ref()
+            .is_some_and(|last| last.issue_write.commented != write.commented)
+        {
+            self.comments.remove(&write.commented_issue);
+            if write.commented_issue == self.commenting {
+                unsafe { Rtext_editor_set_text(self.comment, c"".as_ptr()) };
+            }
+        }
         if last.is_none_or(|last| last.issue_query != view.issue_query)
             && input_text(self.search) != view.issue_query
         {
@@ -114,11 +339,21 @@ impl IssuesPane {
             return;
         };
         let selected = view.issue_selected.as_ref().filter(|_| self.showing);
-        visible(self.back, selected.is_some());
-        visible(self.filters, selected.is_none());
+        let composing = self.form.open;
+        visible(self.new_issue, !composing && view.issue_compose.available);
+        visible(self.form.root, composing);
+        self.form.update(&view.issue_compose, actions);
+        visible(self.scroll, !composing);
+        visible(
+            self.reply,
+            !composing && selected.is_some() && view.issue_write.can_comment,
+        );
+        enabled(self.post, !view.issue_write.sending);
+        visible(self.back, !composing && selected.is_some());
+        visible(self.filters, !composing && selected.is_none());
         visible(
             self.search,
-            selected.is_none() && view.issue_project.is_some(),
+            !composing && selected.is_none() && view.issue_project.is_some(),
         );
         unsafe { Rwidget_clear_children(self.filters) };
         self.draw_filters(view, actions);
@@ -281,6 +516,28 @@ fn detail(page: Rid, view: &IssuesView, issue: &IssueRowView, actions: &Actions)
             actions,
             Action::OpenUrl(issue.issue_url.clone()),
         );
+    }
+    if !view.issue_write.states.is_empty() {
+        let states = view
+            .issue_write
+            .states
+            .iter()
+            .map(|state| {
+                (
+                    state.label.clone(),
+                    Action::core(Event::SetIssueState {
+                        issue_id: issue.issue_id.clone(),
+                        state: state.name.clone(),
+                    }),
+                )
+            })
+            .collect();
+        let change = menu_chip(buttons, "Change state", actions, states);
+        name(change, "issue-state");
+        enabled(change, !view.issue_write.sending);
+    }
+    if !view.issue_write.error.is_empty() {
+        note(page, &view.issue_write.error, "error-text");
     }
     if view.issue_detail_loading {
         note(page, "Loading issue…", "muted");

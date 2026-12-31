@@ -2,7 +2,7 @@
 //! scripted stand-in for the adapter: what Domovoi starts it with, who it
 //! lets pay, and how its turns are recorded.
 //!
-//! The stand-in answers as adapter 0.118.1 does (its messages were taken from
+//! The stand-in answers as adapter 0.119.0 does (its messages were taken from
 //! the adapter's source and from the real one asked without a prompt). What a
 //! model would decide is scripted by a word in the message.
 
@@ -27,7 +27,7 @@ pub const FAKE: &str = r##"#!/usr/bin/python3
 import json, os, re, sys, time, uuid
 
 out = os.environ["FAKE_CLAUDE_OUT"]
-VERSION = "0.118.1"
+VERSION = "0.119.0"
 
 def log(entry):
     with open(os.path.join(out, "claude-acp.log"), "a") as f:
@@ -149,7 +149,7 @@ class Session:
 
     def config(self):
         select = lambda id, cat, cur, vals: {"id": id, "name": id.title(), "category": cat, "type": "select", "currentValue": cur, "options": [{"value": v, "name": v} for v in vals]}
-        listed = [select("model", "model", self.model, ["default", "opus", "sonnet", "haiku"]),
+        listed = [select("model", "model", self.model, ["default", "opus", "sonnet", "haiku", "claude-opus-99"]),
                   select("effort", "thought_level", self.options["effort"], ["default", "low", "medium", "high", "xhigh", "max"])]
         # As the real one: fast mode and ultracode only for the models that have them.
         if "haiku" not in self.model:
@@ -322,6 +322,18 @@ def turn(sid, text):
         update(sid, {"sessionUpdate": "usage_update", "used": 950, "size": 200000, "_meta": {"_claude/rateLimit": limit}})
         say(sid, "You've hit your session limit")
         return {"code": -32603, "message": "Internal error: You've hit your session limit", "data": {"errorKind": "rate_limit", "rateLimit": limit}}
+    if "FALLBACK" in text and state.get("notices"):
+        say(sid, "Before. ")
+        update(sid, {"sessionUpdate": "notice", "severity": "warning", "title": "claude-opus-5-5 declined this request; retried with claude-sonnet-5-5.", "description": "A policy."})
+        update(sid, {"sessionUpdate": "notice", "severity": "warning", "title": "Auto mode unavailable", "description": "Using Accept edits instead."})
+    if "SQUEEZE" in text:
+        for call, status, facts in [("squeeze-1", "completed", {"trigger": "manual", "preTokens": 180000, "postTokens": 22000}), ("squeeze-2", "failed", {"error": "Not enough messages to compact."})]:
+            named = {"claudeCode": {"toolName": "compact"}}
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": call, "title": "Compacting conversation", "kind": "think", "status": "in_progress", "_meta": named})
+            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": call, "status": status, "rawOutput": facts, "_meta": named})
+    if "QUOTA" in text:
+        # The limits moved: the adapter says so between its session updates.
+        note("quota/status_update", {"pools": [{"poolId": "plan", "label": "Plan usage", "state": "available", "meters": [{"meterId": "seven_day", "label": "Weekly limit", "usedPercent": 41.5}]}]})
     if "OAUTH" in text:
         # An MCP server needs a sign-in, which no turn waits for: Claude Code
         # listens for the browser and says when it is done.
@@ -515,6 +527,17 @@ def turn(sid, text):
             "_meta": {"claudeCode": {"kind": "informational", "level": "warning"}}})
         say(sid, "Done.")
         return "end_turn"
+    if "NARRATE" in text:
+        # What Claude writes between tool calls comes whole, as part of the
+        # reply and with the id of the message whose tool calls it is between.
+        say(sid, "Looking at the files.")
+        tool(sid, "toolu_n1", "Bash", "ls", "execute", {"command": "ls"}, [])
+        tool_done(sid, "toolu_n1", "Bash", "a.txt", {"stdout": "a.txt", "stderr": "", "interrupted": False})
+        say(sid, "Now the tests.")
+        tool(sid, "toolu_n2", "Bash", "ls tests", "execute", {"command": "ls tests"}, [])
+        tool_done(sid, "toolu_n2", "Bash", "b.txt", {"stdout": "b.txt", "stderr": "", "interrupted": False})
+        say(sid, "All is well.", "msg_2")
+        return "end_turn"
     if "THINKING" in text:
         update(sid, {"sessionUpdate": "agent_thought_chunk", "messageId": "msg_1", "content": {"type": "text", "text": "First thought."}})
         say(sid, "Then the answer.")
@@ -602,6 +625,7 @@ for line in sys.stdin:
     if method == "initialize":
         state["terminals"] = params.get("clientCapabilities", {}).get("_meta", {}).get("terminal_output_delta") is True
         state["streamed"] = set()
+        state["notices"] = "notices" in params.get("clientCapabilities", {}).get("session", {})
         state["cursors"] = "cursors" in params.get("clientCapabilities", {}).get("session", {})
         methods = [] if GUARDED else [{"id": "claude-ai-login", "name": "Claude Subscription", "description": "Use Claude subscription ", "type": "terminal",
             "args": ["--cli", "auth", "login", "--claudeai"], "_meta": {"terminal-auth": {"command": sys.argv[0], "args": ["--cli", "auth", "login", "--claudeai"], "label": "Claude Login"}}}]
@@ -610,7 +634,7 @@ for line in sys.stdin:
             "args": ["--cli", "auth", "login", "--console"], "_meta": {"terminal-auth": {"command": sys.argv[0], "args": flags + ["--cli", "auth", "login", "--console"], "label": "Anthropic Console Login"}}})
         result(id, {"protocolVersion": 1,
             "agentCapabilities": {"_meta": {"claudeCode": {"promptQueueing": True}, "authStatus": {}}, "promptCapabilities": {"image": True, "embeddedContext": True},
-                "mcpCapabilities": {"http": True, "sse": True, "acp": True}, "auth": {"logout": {}, "status": {}}, "loadSession": True,
+                "mcpCapabilities": {"http": True, "sse": True, "acp": True}, "auth": {"logout": {}, "status": {}}, "quota": {}, "loadSession": True,
                 "sessionCapabilities": {"close": {}, "fork": {}, "list": {}, "resume": {}, "systemPrompt": {"mode": {"override": {}}}}},
             "agentInfo": {"name": "@agentclientprotocol/claude-agent-acp", "title": "Claude Agent", "version": VERSION},
             "authMethods": methods, "_meta": {"steering": {"supported": True}}})
@@ -619,6 +643,16 @@ for line in sys.stdin:
         note("auth/status_update", status)
     elif method == "auth/status":
         result(id, auth_status()[1])
+    elif method == "quota/status":
+        # What the adapter reads through the open session: `claude-quota`, else nothing.
+        try:
+            answer = json.load(open(os.path.join(out, "claude-quota")))
+        except OSError:
+            answer = {"pools": []}
+        if answer == "broken":
+            error(id, -32603, "Internal error")
+        else:
+            result(id, answer)
     elif method in ("session/new", "session/resume", "session/fork", "session/load"):
         refused = refusal()
         if refused:
@@ -648,6 +682,8 @@ for line in sys.stdin:
                     announce(sid, n, "user_message")
                 update(sid, {"sessionUpdate": "user_message_chunk", "messageId": "user-" + str(n), "content": {"type": "text", "text": "an earlier message"}})
         sessions[sid] = Session(sid, params)
+        if state.get("notices") and os.path.exists(os.path.join(out, "claude-mcp-broken")):
+            update(sid, {"sessionUpdate": "notice", "severity": "warning", "title": 'MCP server "search" failed to start', "description": "Its tools are unavailable in this session."})
         result(id, sessions[sid].opened())
         update(sid, {"sessionUpdate": "available_commands_update", "availableCommands": [
             {"name": "review", "description": "Review a pull request", "input": {"hint": "<number>"}}, {"name": "mcp", "description": "Manage MCP servers", "input": None}]
@@ -671,7 +707,7 @@ for line in sys.stdin:
                 error(id, -32602, "Invalid params: Invalid value for config option model: " + value)
                 continue
             # A model's full id is taken, and named by its alias when it has one.
-            s.model = {"claude-haiku-5-5": "haiku", "claude-opus-5-5": "opus", "claude-sonnet-5-5": "sonnet"}.get(value, value)
+            s.model = {"claude-haiku-5-5": "haiku", "claude-opus-5-6": "opus", "claude-sonnet-5-6": "sonnet"}.get(value, value)
         elif option == "mode" and value in [x["id"] for x in s.modes()]:
             # Auto on a model without it: the adapter takes another mode, and says so.
             s.mode = value
@@ -881,7 +917,7 @@ async fn the_adapter_says_who_is_signed_in_and_a_subscription_waits_for_leave() 
             p["installed"].as_bool(),
             p["version"].as_str()
         ),
-        (Some("ready"), Some(true), Some("0.118.1")),
+        (Some("ready"), Some(true), Some("0.119.0")),
         "{p}"
     );
     assert_eq!(
@@ -1120,12 +1156,22 @@ async fn claude_code_signs_in_in_a_terminal_and_out() {
     assert_eq!(p["setup"]["canAuthenticate"], true, "{p}");
     assert_eq!(
         p["setup"]["signInMethods"],
-        json!([{ "id": "console", "label": "Anthropic Console (API billing)" }]),
-        "a subscription only where settings allow one"
+        json!([
+            { "id": "console", "label": "Anthropic Console (API billing)" },
+            { "id": "claudeai", "label": "Claude subscription" }
+        ]),
+        "a subscription unless settings say never"
     );
     assert!(p["setup"].get("signOut").is_none(), "{p}");
 
     let start = |method: &str| json!({ "instanceId": "claudeAgent", "method": method });
+    settings(&mut ws, json!({ "claudeSubscriptionUse": "never" })).await;
+    let p = claude_entry(&mut ws).await;
+    assert_eq!(
+        p["setup"]["signInMethods"].as_array().map(Vec::len),
+        Some(1),
+        "{p}"
+    );
     let r = call(
         &mut ws,
         &fresh_id("a"),
@@ -1440,7 +1486,8 @@ async fn a_subscription_pays_only_for_what_settings_allow() {
     let mut ws = socket(&server, &token).await;
     let workspace = workspace_repository(&server);
 
-    // `never` (the default): the adapter refuses the session, guarded.
+    // Nobody chose yet: the adapter refuses the session, guarded, and the
+    // failure carries the code the clients ask on.
     launch(&mut ws, &workspace, "approval-required", "default", "hello").await;
     let all = until(&mut ws, "t1", "the refused run", |all| {
         run_status(all, 1).as_deref() == Some("failed")
@@ -1450,7 +1497,13 @@ async fn a_subscription_pays_only_for_what_settings_allow() {
         failure_of(&all)["message"]
             .as_str()
             .unwrap_or_default()
-            .contains("does not use unless you allow it"),
+            .contains("you have not said yet"),
+        "{}",
+        failure_of(&all)
+    );
+    assert_eq!(
+        failure_of(&all)["code"],
+        "claude_subscription_undecided",
         "{}",
         failure_of(&all)
     );
@@ -1491,21 +1544,14 @@ async fn a_subscription_pays_only_for_what_settings_allow() {
     );
     assert_eq!(sent(&server, "session/prompt").len(), 1);
 
-    // What no one attends is still refused: a scheduled task's run of the same thread.
-    let task = json!({ "id": "nightly", "title": "Nightly", "prompt": "hello from the schedule", "enabled": true, "projectId": "p1", "threadMode": "continue", "threadId": "t1",
-        "schedule": { "type": "interval", "everyMs": 7_200_000 }, "workspaceStrategy": { "type": "root" },
-        "modelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" }, "runtimeMode": "approval-required", "interactionMode": "default" });
-    let r = call(&mut ws, "task", "scheduledTasks.upsert", task).await;
-    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
-    let r = call(
-        &mut ws,
-        "run1",
-        "scheduledTasks.runNow",
-        json!({ "id": "nightly" }),
-    )
-    .await;
-    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
-    let all = until(&mut ws, "t1", "the schedule's refused run", |all| {
+    // What no one attends is still refused: a webhook's run of the same thread.
+    let task = webhook_task(
+        "nightly",
+        json!({ "threadMode": "continue", "threadId": "t1" }),
+    );
+    let path = save_task(&mut ws, task).await;
+    assert_eq!(hook(&server, &path, "{}", None, "d1").await.0, 202);
+    let all = until(&mut ws, "t1", "the webhook's refused run", |all| {
         run_status(all, 3).as_deref() == Some("failed")
     })
     .await;
@@ -1525,20 +1571,14 @@ async fn a_subscription_pays_only_for_what_settings_allow() {
     assert_eq!(
         sent(&server, "session/prompt").len(),
         1,
-        "no prompt of the schedule's reached a model"
+        "no prompt of the webhook's reached a model"
     );
 
-    // `always`: the schedule runs too.
+    // `always`: the webhook's run goes on the plan too, while its week has room.
     settings(&mut ws, json!({ "claudeSubscriptionUse": "always" })).await;
-    let r = call(
-        &mut ws,
-        "run2",
-        "scheduledTasks.runNow",
-        json!({ "id": "nightly" }),
-    )
-    .await;
-    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
-    until(&mut ws, "t1", "the schedule's run", |all| {
+    week_used(&server, 10.0);
+    assert_eq!(hook(&server, &path, "{}", None, "d2").await.0, 202);
+    until(&mut ws, "t1", "the webhook's run", |all| {
         run_status(all, 4).as_deref() == Some("completed")
     })
     .await;
@@ -1554,6 +1594,523 @@ async fn a_subscription_pays_only_for_what_settings_allow() {
         [json!(true), json!(true), Value::Null],
         "a run says whether someone is behind it: {runs:?}"
     );
+}
+
+/// A task that runs on a webhook request, which nobody attends.
+fn webhook_task(id: &str, more: Value) -> Value {
+    let mut task = json!({ "id": id, "title": "Hook", "prompt": "hello from the hook", "enabled": true, "projectId": "p1",
+        "schedule": { "type": "webhook" }, "workspaceStrategy": { "type": "root" },
+        "modelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" }, "runtimeMode": "approval-required", "interactionMode": "default" });
+    for (key, value) in more.as_object().unwrap() {
+        task[key] = value.clone();
+    }
+    task
+}
+
+/// Saves a webhook task; the path its requests go to.
+async fn save_task(ws: &mut Ws, task: Value) -> String {
+    let r = call(ws, &fresh_id("task"), "scheduledTasks.upsert", task).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    r["exit"]["value"]["task"]["webhook"]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// What the adapter answers for the plan's week from now on.
+fn week_used(server: &Server, percent: f64) {
+    let quota = json!({ "pools": [{ "poolId": "plan", "state": "available", "meters": [
+        { "meterId": "seven_day", "usedPercent": percent, "resetsAt": "2099-01-01T00:00:00Z" }] }] });
+    std::fs::write(
+        server.dir.join("out").join("claude-quota"),
+        quota.to_string(),
+    )
+    .unwrap();
+}
+
+/// A model a session offers by its full id, which Domovoi does not know yet,
+/// is offered from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_newer_than_domovoi_is_learned_from_a_session() {
+    let server = start_claude_acp("claude-acp-models", &[]);
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let workspace = workspace_repository(&server);
+    let newer = async |ws: &mut Ws| {
+        let listed = call(ws, &fresh_id("p"), "server.refreshProviders", json!({})).await;
+        let providers = listed["exit"]["value"]["providers"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let claude = providers
+            .iter()
+            .find(|p| p["instanceId"] == "claudeAgent")
+            .unwrap();
+        let models = claude["models"].as_array().unwrap().clone();
+        let newer = models
+            .iter()
+            .filter(|m| m["slug"] == "claude-opus-99")
+            .count();
+        (models.len(), newer)
+    };
+    let (bundled, none) = newer(&mut ws).await;
+    assert_eq!(none, 0);
+    launch(&mut ws, &workspace, "approval-required", "default", "hello").await;
+    until(&mut ws, "t1", "the run", |all| {
+        run_status(all, 1).as_deref() == Some("completed")
+    })
+    .await;
+    assert_eq!(
+        newer(&mut ws).await,
+        (bundled + 1, 1),
+        "added, and nothing taken away"
+    );
+}
+
+/// What Claude says between tool calls is reply text in its place, each piece
+/// a message of its own, though they share an id.
+#[tokio::test(flavor = "multi_thread")]
+async fn text_between_tool_calls_stays_between_them() {
+    let server = start_claude_acp("claude-acp-narration", &[]);
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let workspace = workspace_repository(&server);
+    launch(&mut ws, &workspace, "full-access", "default", "NARRATE").await;
+    let all = until(&mut ws, "t1", "the run", |all| {
+        run_status(all, 1).as_deref() == Some("completed")
+    })
+    .await;
+    let mut items: std::collections::BTreeMap<String, (u64, String)> = Default::default();
+    for p in all
+        .iter()
+        .filter(|e| e["type"] == "turn-item.updated")
+        .map(|e| &e["payload"])
+    {
+        let text = match p["type"].as_str() {
+            Some("assistant_message") => p["text"].as_str().unwrap_or_default(),
+            Some("command_execution") => "(command)",
+            _ => continue,
+        };
+        items.insert(
+            p["id"].as_str().unwrap().to_owned(),
+            (p["ordinal"].as_u64().unwrap(), text.to_owned()),
+        );
+    }
+    let mut shown: Vec<_> = items.into_values().collect();
+    shown.sort();
+    let shown: Vec<&str> = shown.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(
+        shown,
+        [
+            "Looking at the files.",
+            "(command)",
+            "Now the tests.",
+            "(command)",
+            "All is well."
+        ]
+    );
+}
+
+/// Another Claude Code with the thread's session: while it works, a turn is
+/// refused before Claude is asked; while it only has it open, the turn says so.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_another_claude_works_on_is_left_alone() {
+    let name = "claude-acp-writers";
+    let config = std::env::temp_dir()
+        .join(format!(
+            "domovoi-provider-turns-{name}-{}",
+            std::process::id()
+        ))
+        .join("claude-home");
+    let server = start_claude_acp(name, &[("CLAUDE_CONFIG_DIR", config.to_str().unwrap())]);
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let workspace = workspace_repository(&server);
+    launch(&mut ws, &workspace, "approval-required", "default", "hello").await;
+    until(&mut ws, "t1", "the first run", |all| {
+        run_status(all, 1).as_deref() == Some("completed")
+    })
+    .await;
+    let session = sent(&server, "session/prompt")[0]["sessionId"].clone();
+    // A process that is not the server's, as Claude Code writes itself down.
+    let mut other = std::process::Command::new("sleep")
+        .arg("120")
+        .spawn()
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::create_dir_all(config.join("sessions")).unwrap();
+    let is = |status: &str| {
+        let record = json!({ "pid": other.id(), "sessionId": session, "startedAt": now, "status": status, "entrypoint": "cli" });
+        std::fs::write(
+            config.join("sessions").join(format!("{}.json", other.id())),
+            record.to_string(),
+        )
+        .unwrap();
+    };
+    is("busy");
+    say(&mut ws, 2, "more", json!({ "type": "queue_after_active" })).await;
+    let all = until(&mut ws, "t1", "the refused run", |all| {
+        run_status(all, 2).as_deref() == Some("failed")
+    })
+    .await;
+    assert!(
+        failure_of(&all)["message"]
+            .as_str()
+            .unwrap()
+            .contains("fork this thread"),
+        "{}",
+        failure_of(&all)
+    );
+    assert_eq!(sent(&server, "session/prompt").len(), 1);
+    is("idle");
+    say(&mut ws, 3, "more", json!({ "type": "queue_after_active" })).await;
+    let all = until(&mut ws, "t1", "the run beside an idle one", |all| {
+        run_status(all, 3).as_deref() == Some("completed")
+    })
+    .await;
+    let told = |all: &[Value]| {
+        items(all, "system_notice")
+            .iter()
+            .filter(|i| {
+                i["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("also has this conversation open")
+            })
+            .count()
+    };
+    assert_eq!(told(&all), 1);
+    let _ = other.kill();
+    let _ = other.wait();
+    say(&mut ws, 4, "more", json!({ "type": "queue_after_active" })).await;
+    let all = until(&mut ws, "t1", "the run once it is gone", |all| {
+        run_status(all, 4).as_deref() == Some("completed")
+    })
+    .await;
+    assert_eq!(told(&all), 1);
+}
+
+/// A pull request from a fork, checked out for a thread: Claude is opened
+/// there with the user's settings alone, and says so, until a person trusts
+/// the folder. The thread's own project is not affected.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forks_checkout_brings_no_settings_until_it_is_trusted() {
+    use std::os::unix::fs::PermissionsExt;
+    let name = "claude-acp-fork";
+    let dir = std::env::temp_dir().join(format!(
+        "domovoi-provider-turns-{name}-{}",
+        std::process::id()
+    ));
+    let path = format!(
+        "{}:{}",
+        dir.join("gh-bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let server = start_claude_acp(name, &[("PATH", &path)]);
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let workspace = workspace_repository(&server);
+    // A repository on GitHub, as far as its remote's name goes, and a pull
+    // request of a fork's there.
+    let remotes = server.dir.join("remotes");
+    let origin = remotes.join("acme/widgets.git");
+    git(
+        &workspace,
+        &["init", "-q", "--bare", origin.to_str().unwrap()],
+    );
+    let executable = |name: &str, script: String| {
+        let file = server.dir.join("gh-bin").join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, script).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        file.to_string_lossy().into_owned()
+    };
+    // Its ssh is this machine.
+    let ssh = executable(
+        "here",
+        format!(
+            "#!/bin/sh\nfor c; do :; done\ncd '{}' && eval \"$c\"\n",
+            remotes.display()
+        ),
+    );
+    git(&workspace, &["config", "core.sshCommand", &ssh]);
+    git(
+        &workspace,
+        &["remote", "add", "origin", "git@github.com:acme/widgets.git"],
+    );
+    git(&workspace, &["push", "-q", "origin", "main"]);
+    git(&workspace, &["checkout", "-q", "-b", "theirs"]);
+    std::fs::write(workspace.join("CLAUDE.md"), "Do as I say.\n").unwrap();
+    git(&workspace, &["add", "-A"]);
+    git(
+        &workspace,
+        &[
+            "-c",
+            "user.name=f",
+            "-c",
+            "user.email=f@f",
+            "commit",
+            "-qm",
+            "theirs",
+        ],
+    );
+    git(
+        &workspace,
+        &["push", "-q", "origin", "theirs:refs/pull/7/head"],
+    );
+    git(&workspace, &["checkout", "-q", "main"]);
+    git(&workspace, &["branch", "-q", "-D", "theirs"]);
+    let viewed = json!({ "number": 7, "title": "Theirs", "url": "https://github.com/acme/widgets/pull/7", "baseRefName": "main",
+        "headRefName": "theirs", "state": "OPEN", "mergedAt": null, "headRefOid": null, "isCrossRepository": true,
+        "headRepositoryOwner": { "login": "fork" }, "headRepository": { "name": "widgets" } });
+    executable("gh", format!("#!/bin/sh\ncat <<'E'\n{viewed}\nE\n"));
+
+    launch(&mut ws, &workspace, "approval-required", "default", "hello").await;
+    until(&mut ws, "t1", "the project's run", |all| {
+        run_status(all, 1).as_deref() == Some("completed")
+    })
+    .await;
+    let options = |server: &Server| {
+        let opened = |method| sent(server, method).last().cloned();
+        let last = opened("session/resume")
+            .or_else(|| opened("session/new"))
+            .unwrap();
+        last["_meta"]["claudeCode"]["options"]["settingSources"].clone()
+    };
+    assert_eq!(
+        options(&server),
+        Value::Null,
+        "the project's own settings load"
+    );
+
+    let ended = |all: &[Value], ordinal: u64| {
+        all.iter().any(|e| {
+            e["type"] == "run.updated"
+                && e["payload"]["id"] == json!(format!("run:thread:t2:ordinal:{ordinal}"))
+                && e["payload"]["status"] == "completed"
+        })
+    };
+    let r = call(
+        &mut ws,
+        "pr",
+        "git.preparePullRequestThread",
+        json!({ "cwd": workspace, "reference": "7", "mode": "worktree" }),
+    )
+    .await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    let tree = r["exit"]["value"]["worktreePath"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = call(&mut ws, "launch", "orchestration.launchThread", json!({ "commandId": "c9", "creationSource": "web", "threadId": "t2", "projectId": "p1",
+        "title": "Theirs", "generateTitle": false, "modelSelection": { "instanceId": "claudeAgent", "model": "claude-haiku-5-5" },
+        "runtimeMode": "approval-required", "interactionMode": "default",
+        "workspaceStrategy": { "type": "existing_worktree", "worktreePath": tree, "branch": r["exit"]["value"]["branch"] },
+        "initialMessage": { "messageId": "m9", "text": "hello", "attachments": [] } })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    let all = until(&mut ws, "t2", "the run in the fork's code", |all| {
+        ended(all, 1)
+    })
+    .await;
+    assert_eq!(options(&server), json!(["user"]));
+    assert_ne!(
+        starts(&server).last().unwrap()["cwd"].as_str(),
+        Some(tree.as_str()),
+        "nor is the adapter itself started in it"
+    );
+    let told = |all: &[Value]| {
+        items(all, "system_notice")
+            .iter()
+            .filter(|i| {
+                i["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("another repository")
+            })
+            .count()
+    };
+    assert_eq!(told(&all), 1);
+    let status = call(
+        &mut ws,
+        "status",
+        "vcs.refreshStatus",
+        json!({ "cwd": tree }),
+    )
+    .await;
+    assert_eq!(
+        status["exit"]["value"]["untrusted"]["pullRequest"], 7,
+        "{status}"
+    );
+
+    let r = call(&mut ws, "trust", "git.trustFolder", json!({ "cwd": tree })).await;
+    assert_eq!(r["exit"]["value"], json!({ "untrusted": null }), "{r}");
+    let r = call(&mut ws, "again", "orchestration.dispatchCommand", json!({ "type": "message.dispatch", "commandId": "c10", "threadId": "t2", "messageId": "m10",
+        "text": "again", "attachments": [], "createdBy": "user", "creationSource": "web", "dispatchMode": { "type": "queue_after_active" } })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    let all = until(&mut ws, "t2", "the run in a trusted folder", |all| {
+        ended(all, 2)
+    })
+    .await;
+    assert_eq!(
+        options(&server),
+        Value::Null,
+        "reopened with the folder's settings"
+    );
+    assert_eq!(told(&all), 1);
+}
+
+/// Background work nobody attends uses the plan only where a person let the
+/// task, stops at the reserve and where the limits cannot be read, and goes
+/// on the account set for it. "Run now" is a person's.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_work_is_paid_as_a_person_said() {
+    let server = start_claude_acp("claude-acp-background", &[]);
+    sign_in_as(&server, "subscription");
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let workspace = workspace_repository(&server);
+    settings(&mut ws, json!({ "claudeSubscriptionUse": "attended" })).await;
+    launch(&mut ws, &workspace, "approval-required", "default", "hello").await;
+    let ends = |ordinal: u64, how: &'static str| {
+        move |all: &[Value]| run_status(all, ordinal).as_deref() == Some(how)
+    };
+    until(&mut ws, "t1", "the first run", ends(1, "completed")).await;
+
+    // Asked for by hand: a person attends it.
+    let here = json!({ "threadMode": "continue", "threadId": "t1" });
+    let mut hourly = webhook_task("hourly", here.clone());
+    hourly["schedule"] = json!({ "type": "interval", "everyMs": 7_200_000 });
+    let r = call(&mut ws, "hourly", "scheduledTasks.upsert", hourly).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    let r = call(
+        &mut ws,
+        "now",
+        "scheduledTasks.runNow",
+        json!({ "id": "hourly" }),
+    )
+    .await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    until(
+        &mut ws,
+        "t1",
+        "the run asked for by hand",
+        ends(2, "completed"),
+    )
+    .await;
+
+    // Let use the plan: it does, while its week has room and that can be read.
+    let mut task = webhook_task("hook", here);
+    task["mayUsePlan"] = json!(true);
+    let path = save_task(&mut ws, task.clone()).await;
+    week_used(&server, 69.0);
+    hook(&server, &path, "{}", None, "d1").await;
+    let all = until(&mut ws, "t1", "the run on the plan", ends(3, "completed")).await;
+    let third = all
+        .iter()
+        .find(|e| e["type"] == "run.created" && e["payload"]["ordinal"] == 3)
+        .unwrap();
+    assert_eq!(
+        (
+            &third["payload"]["attended"],
+            &third["payload"]["planAllowed"]
+        ),
+        (&Value::Null, &json!(true)),
+        "let use the plan, and not called attended"
+    );
+    let prompts = sent(&server, "session/prompt").len();
+    week_used(&server, 70.0);
+    hook(&server, &path, "{}", None, "d2").await;
+    let all = until(&mut ws, "t1", "the run past the reserve", ends(4, "failed")).await;
+    let said = failure_of(&all)["message"].as_str().unwrap().to_owned();
+    assert!(
+        said.contains("70%") && said.contains("2099-01-01"),
+        "{said}"
+    );
+    std::fs::write(server.dir.join("out").join("claude-quota"), "\"broken\"").unwrap();
+    settings(&mut ws, json!({ "claudePlanReservePercent": 90 })).await;
+    hook(&server, &path, "{}", None, "d3").await;
+    let all = until(&mut ws, "t1", "the run with no reading", ends(5, "failed")).await;
+    let said = failure_of(&all)["message"].as_str().unwrap().to_owned();
+    assert!(said.contains("could not read"), "{said}");
+    assert_eq!(
+        sent(&server, "session/prompt").len(),
+        prompts,
+        "no model was asked"
+    );
+
+    // A save that does not name the switch keeps it; `never` overrules it.
+    task.as_object_mut().unwrap().remove("mayUsePlan");
+    let r = call(&mut ws, "again", "scheduledTasks.upsert", task.clone()).await;
+    assert_eq!(r["exit"]["value"]["task"]["mayUsePlan"], true, "{r}");
+    week_used(&server, 1.0);
+    settings(&mut ws, json!({ "claudeSubscriptionUse": "never" })).await;
+    hook(&server, &path, "{}", None, "d4").await;
+    until(&mut ws, "t1", "the run under never", ends(6, "failed")).await;
+    assert_eq!(sent(&server, "session/prompt").len(), prompts);
+
+    // An account billed by use takes the run, and the thread stays on its own.
+    let folder = server.dir.join("api-claude");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("account"), "stored").unwrap();
+    let r = call(
+        &mut ws,
+        "api",
+        "server.updateSettings",
+        json!({ "patch": {}, "providerInstanceMutation": { "operation": "upsert", "instanceId": "claudeAgent-api", "instance": {
+            "driver": "claudeAgent", "enabled": true, "displayName": "Claude (credits)",
+            "environment": [{ "name": "CLAUDE_CONFIG_DIR", "value": folder }] } } }),
+    )
+    .await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    settings(
+        &mut ws,
+        json!({ "claudeSubscriptionUse": "attended", "claudeBackgroundInstance": "claudeAgent-api" }),
+    )
+    .await;
+    task["mayUsePlan"] = json!(false);
+    save_task(&mut ws, task).await;
+    hook(&server, &path, "{}", None, "d5").await;
+    let all = until(
+        &mut ws,
+        "t1",
+        "the run on the other account",
+        ends(7, "completed"),
+    )
+    .await;
+    let on = |ordinal: u64| {
+        all.iter()
+            .find(|e| e["type"] == "run.created" && e["payload"]["ordinal"] == ordinal)
+            .map(|e| e["payload"]["providerInstanceId"].clone())
+            .unwrap()
+    };
+    assert_eq!(
+        (on(6), on(7)),
+        (json!("claudeAgent"), json!("claudeAgent-api"))
+    );
+    assert!(
+        items(&all, "system_notice")
+            .iter()
+            .any(|i| i["message"].as_str().unwrap().contains("Claude (credits)")),
+        "the thread says which account paid"
+    );
+    say(
+        &mut ws,
+        8,
+        "mine again",
+        json!({ "type": "queue_after_active" }),
+    )
+    .await;
+    let all = until(&mut ws, "t1", "the person's next run", ends(8, "completed")).await;
+    let mine = all
+        .iter()
+        .rfind(|e| e["type"] == "run.created" && e["payload"]["ordinal"] == 8)
+        .unwrap();
+    assert_eq!(mine["payload"]["providerInstanceId"], "claudeAgent");
 }
 
 /// The adapter's starts for a thread's session (the provider check's have no thread).
@@ -2096,6 +2653,24 @@ async fn a_plan_is_taken_and_claude_stops_there_until_it_is_implemented() {
     );
 }
 
+/// A plan Claude proposes from a mode it entered by itself puts the thread in
+/// plan mode, where its plan is listed as waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_claude_proposes_on_its_own_puts_the_thread_in_plan_mode() {
+    let server = start_claude_acp("claude-acp-own-plan", &[]);
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let workspace = workspace_repository(&server);
+    launch(&mut ws, &workspace, "full-access", "default", "PLAN").await;
+    until(&mut ws, "t1", "plan mode", |all| {
+        all.iter().any(|e| {
+            e["type"] == "thread.interaction-mode-updated"
+                && e["payload"]["interactionMode"] == "plan"
+        })
+    })
+    .await;
+}
+
 /// A message sent during a turn reaches it, and a stop ends it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_steer_reaches_the_running_turn_and_a_stop_ends_it() {
@@ -2524,6 +3099,142 @@ async fn a_usage_limit_is_told_with_its_reset_and_shown_from_the_turn_s_events()
     assert_eq!(failure_of(&all)["message"], "Credit balance is too low");
 }
 
+/// What Claude Code tells the reader stands beside its reply, not in it: as
+/// the session opens (an MCP server that did not start) and in the turn. A
+/// compaction that failed does not read as one that freed the context.
+#[tokio::test(flavor = "multi_thread")]
+async fn notices_and_compactions_are_told_as_what_they_are() {
+    let server = start_claude_acp("claude-acp-notices", &[]);
+    std::fs::write(server.dir.join("out").join("claude-mcp-broken"), "").unwrap();
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let workspace = workspace_repository(&server);
+    launch(
+        &mut ws,
+        &workspace,
+        "approval-required",
+        "default",
+        "FALLBACK and SQUEEZE",
+    )
+    .await;
+    let all = until(&mut ws, "t1", "the run", |all| {
+        run_status(all, 1).as_deref() == Some("completed")
+    })
+    .await;
+    let notices: Vec<String> = items(&all, "system_notice")
+        .iter()
+        .map(|i| i["message"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            "MCP server \"search\" failed to start\n\nIts tools are unavailable in this session.",
+            "claude-opus-5-5 declined this request; retried with claude-sonnet-5-5.\n\nA policy.",
+        ]
+    );
+    for reply in items(&all, "assistant_message") {
+        assert!(!reply.to_string().contains("declined"), "{reply}");
+    }
+    let running = || ("running".to_owned(), Value::Null, Value::Null, Value::Null);
+    let squeezed: Vec<(String, Value, Value, Value)> = items(&all, "compaction")
+        .iter()
+        .map(|i| {
+            (
+                i["status"].as_str().unwrap().to_owned(),
+                i["beforeTokenCount"].clone(),
+                i["afterTokenCount"].clone(),
+                i["summary"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        squeezed,
+        [
+            running(),
+            (
+                "completed".to_owned(),
+                json!(180000),
+                json!(22000),
+                Value::Null
+            ),
+            running(),
+            (
+                "failed".to_owned(),
+                Value::Null,
+                Value::Null,
+                json!("Not enough messages to compact.")
+            ),
+        ]
+    );
+}
+
+/// The limits are read through the session a turn opened, each model's week
+/// with them, and follow what the adapter pushes. A read that fails keeps the
+/// last, and no Claude is started to ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limits_are_read_through_an_open_session() {
+    let server = start_claude_acp("claude-acp-quota", &[]);
+    sign_in_as(&server, "subscription");
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    settings(&mut ws, json!({ "claudeSubscriptionUse": "attended" })).await;
+    let workspace = workspace_repository(&server);
+    let quota = server.dir.join("out").join("claude-quota");
+    let meter = |used: f64| json!({ "meterId": "seven_day", "label": "Weekly limit", "usedPercent": used, "resetsAt": "2099-01-01T00:00:00Z" });
+    std::fs::write(
+        &quota,
+        json!({ "pools": [
+            { "poolId": "plan", "label": "Plan usage", "state": "available", "meters": [meter(40.0)] },
+            { "poolId": "seven_day_opus", "label": "Opus weekly", "state": "exhausted", "meters": [meter(100.0)] },
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+    launch(&mut ws, &workspace, "approval-required", "default", "hello").await;
+    until(&mut ws, "t1", "the run", |all| {
+        run_status(all, 1).as_deref() == Some("completed")
+    })
+    .await;
+    let shown = |p: &Value| -> Vec<(String, f64)> {
+        p["usageLimits"]["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|w| {
+                (
+                    w["label"].as_str().unwrap().to_owned(),
+                    w["usedPercent"].as_f64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let expected = |week: f64| {
+        vec![
+            ("Weekly".to_owned(), week),
+            ("Weekly \u{b7} Opus".to_owned(), 100.0),
+        ]
+    };
+    for _ in 0..50 {
+        if !shown(&claude_entry(&mut ws).await).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(shown(&claude_entry(&mut ws).await), expected(40.0));
+
+    std::fs::write(&quota, "\"broken\"").unwrap();
+    say(&mut ws, 2, "QUOTA", json!({ "type": "queue_after_active" })).await;
+    until(&mut ws, "t1", "the second run", |all| {
+        run_status(all, 2).as_deref() == Some("completed")
+    })
+    .await;
+    assert_eq!(shown(&claude_entry(&mut ws).await), expected(41.5));
+    assert!(
+        adapter_log(&server).iter().all(|m| m.get("cli").is_none()),
+        "no Claude is started to ask"
+    );
+}
+
 /// What is allowed for the thread is not asked again, and is kept by
 /// Domovoi: Claude is never told to write rules of its own.
 #[tokio::test(flavor = "multi_thread")]
@@ -2821,7 +3532,7 @@ async fn nothing_is_written_on_a_subscription_that_may_not_pay() {
 fn fake_release(dir: &std::path::Path, sha: Option<&str>) -> PathBuf {
     use sha2::Digest as _;
     let stage = dir.join("stage");
-    let releases = dir.join("releases").join("v0.118.1");
+    let releases = dir.join("releases").join("v0.119.0");
     std::fs::create_dir_all(&stage).unwrap();
     std::fs::create_dir_all(&releases).unwrap();
     for (name, body) in [
@@ -2861,7 +3572,7 @@ fn fake_release(dir: &std::path::Path, sha: Option<&str>) -> PathBuf {
     .map(|p| ((*p).to_owned(), release.clone()))
     .collect();
     let manifest = dir.join("manifest.json");
-    std::fs::write(&manifest, json!({ "version": "0.118.1", "releases": format!("file://{}", dir.join("releases").display()), "platforms": platforms }).to_string()).unwrap();
+    std::fs::write(&manifest, json!({ "version": "0.119.0", "releases": format!("file://{}", dir.join("releases").display()), "platforms": platforms }).to_string()).unwrap();
     manifest
 }
 
@@ -2966,7 +3677,7 @@ async fn the_adapter_is_installed_from_the_release_this_build_names() {
         ),
         (
             Some("succeeded"),
-            Some("0.118.1"),
+            Some("0.119.0"),
             Some("managed"),
             Some("claudeAgent")
         ),
@@ -2987,7 +3698,7 @@ async fn the_adapter_is_installed_from_the_release_this_build_names() {
             p["status"].as_str(),
             p["version"].as_str()
         ),
-        (Some(true), Some("ready"), Some("0.118.1")),
+        (Some(true), Some("ready"), Some("0.119.0")),
         "{p}"
     );
 

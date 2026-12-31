@@ -21,6 +21,7 @@ object AppPreferences {
     private const val PREFS = "domovoi.prefs"
     private const val KEY_APPEARANCE = "appearance"
     private const val KEY_DYNAMIC_COLOR = "dynamic_color"
+    private const val KEY_KEEP_WORK_OPEN = "keep_work_open"
     private const val KEY_NOTIFICATIONS_ASKED = "notifications_asked"
     private const val KEY_TERMINAL_TEXT_SCALE = "terminal_text_scale"
 
@@ -33,6 +34,10 @@ object AppPreferences {
     private val _dynamicColor = MutableStateFlow(true)
     val dynamicColor: StateFlow<Boolean> = _dynamicColor.asStateFlow()
 
+    /** A finished turn's work stays open instead of folding under "Worked for…". */
+    private val _keepWorkOpen = MutableStateFlow(false)
+    val keepWorkOpen: StateFlow<Boolean> = _keepWorkOpen.asStateFlow()
+
     private val _terminalTextScale = MutableStateFlow(1f)
     val terminalTextScale: StateFlow<Float> = _terminalTextScale.asStateFlow()
 
@@ -44,6 +49,7 @@ object AppPreferences {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         _appearance.value = AppAppearance.fromKey(prefs.getString(KEY_APPEARANCE, null))
         _dynamicColor.value = prefs.getBoolean(KEY_DYNAMIC_COLOR, true)
+        _keepWorkOpen.value = prefs.getBoolean(KEY_KEEP_WORK_OPEN, false)
         // A size outside the range (or not a number) would draw nothing readable.
         _terminalTextScale.value = prefs.getFloat(KEY_TERMINAL_TEXT_SCALE, 1f).takeIf { it in TERMINAL_TEXT_SCALES } ?: 1f
     }
@@ -67,6 +73,12 @@ object AppPreferences {
         _dynamicColor.value = enabled
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_DYNAMIC_COLOR, enabled).apply()
+    }
+
+    fun setKeepWorkOpen(context: Context, enabled: Boolean) {
+        _keepWorkOpen.value = enabled
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_KEEP_WORK_OPEN, enabled).apply()
     }
 
     /** The terminal's own text size (pinch, Larger / Smaller text), kept across launches. */

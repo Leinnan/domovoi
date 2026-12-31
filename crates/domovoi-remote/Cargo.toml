@@ -25,8 +25,8 @@ tokio-util.workspace = true
 tracing.workspace = true
 # iOS: libc 0.2.190 limits `in6_ifreq` to macOS, but netdev (used by iroh's
 # netwatch) needs it on every Apple target. Stay below until netdev adapts.
-libc = "=0.2.189"
+libc.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
-tokio-tungstenite = "0.29.0"
+tokio-tungstenite = { workspace = true, features = ["default"] }

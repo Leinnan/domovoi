@@ -61,6 +61,10 @@ pub struct Run {
     /// itself (a scheduled task, a wake-up, a retry), which no one attends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attended: Option<bool>,
+    /// Nobody attends it, but a person let the task or bot behind it use
+    /// their claude.ai plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_allowed: Option<bool>,
     /// The agent began this turn by itself (a command it left in the
     /// background reported, a wake-up it had set): no prompt was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]

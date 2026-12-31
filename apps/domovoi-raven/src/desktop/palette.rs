@@ -48,7 +48,13 @@ impl Palette {
         dismissed
     }
 
-    pub fn update(&mut self, window: Rid, view: Option<&PaletteView>, actions: &Actions) {
+    pub fn update(
+        &mut self,
+        window: Rid,
+        view: Option<&PaletteView>,
+        dark: bool,
+        actions: &Actions,
+    ) {
         let Some(view) = view else {
             self.closing = false;
             if let Some(sheet) = self.sheet.take()
@@ -64,7 +70,7 @@ impl Palette {
         let sheet = self
             .sheet
             .get_or_insert_with(|| Sheet::open(window, actions));
-        sheet.show(view, actions);
+        sheet.show(view, dark, actions);
     }
 }
 
@@ -113,7 +119,7 @@ impl Sheet {
         }
     }
 
-    fn show(&mut self, view: &PaletteView, actions: &Actions) {
+    fn show(&mut self, view: &PaletteView, dark: bool, actions: &Actions) {
         if self.last == *view {
             return;
         }
@@ -137,7 +143,7 @@ impl Sheet {
             self.rows = view
                 .items
                 .iter()
-                .map(|item| item_row(self.list, item, actions))
+                .map(|item| item_row(self.list, item, dark, actions))
                 .collect();
             if view.items.is_empty() {
                 let text = if view.searching {
@@ -183,7 +189,7 @@ impl Sheet {
     }
 }
 
-fn item_row(list: Rid, item: &PaletteItemView, actions: &Actions) -> Rid {
+fn item_row(list: Rid, item: &PaletteItemView, dark: bool, actions: &Actions) -> Rid {
     let id = item.id.clone();
     let hit = add(
         list,
@@ -195,8 +201,12 @@ fn item_row(list: Rid, item: &PaletteItemView, actions: &Actions) -> Rid {
     name(hit, &format!("palette:{}", item.id));
     unsafe { Rwidget_set_accessible_name(hit, string(&item.title).as_ptr()) };
     let line = add(hit, panel(R_WIDGET_HBOX, 8.0));
-    let glyph = icon(line, glyph(item), 14.0);
-    unsafe { Rslot_set_valign(glyph, R_VALIGN_CENTER) };
+    if let Some(look) = &item.item_look {
+        super::project_icons::IconTile::sized(line, 18.0).show_bot(look, false, dark);
+    } else {
+        let glyph = icon(line, glyph(item), 14.0);
+        unsafe { Rslot_set_valign(glyph, R_VALIGN_CENTER) };
+    }
     // A match shows its line of text, which is the long part.
     let (title, rest) = if item.kind == "match" {
         (word(line, &item.subtitle, 12.0, "muted"), &item.title)
@@ -234,6 +244,7 @@ fn glyph(item: &PaletteItemView) -> &'static str {
             "settle" => "circle-check",
             "issues" => "hash",
             "pull-requests" => "git-pull-request",
+            "limits" => "clock",
             "usage" => "bar-chart",
             "scheduled-tasks" => "calendar-clock",
             "toggle-panel" => "panel-left",

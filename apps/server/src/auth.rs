@@ -22,7 +22,8 @@ use base64::Engine;
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// A session in use is extended once less than this remains, so a device
@@ -30,6 +31,9 @@ const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const SESSION_RENEW_BELOW_MS: i64 = 20 * 24 * 60 * 60 * 1000;
 /// A WebSocket ticket is redeemed right after it is minted.
 const WS_TICKET_TTL_MS: i64 = 60 * 1000;
+/// Short-lived cache for hot session lookups (invalidated immediately on revoke/purge).
+const AUTH_CACHE_TTL: Duration = Duration::from_secs(15);
+const AUTH_CACHE_MAX: usize = 512;
 
 /// How every session is presented. (A home from before holds sessions of
 /// the web client, `browser-session-cookie`, until they expire: no request
@@ -81,6 +85,11 @@ pub struct Auth {
     db: Db,
     /// WebSocket tickets: hash -> (session token hash, expiry ms). Single use.
     tickets: Mutex<HashMap<String, (String, i64)>>,
+    /// Short-lived cache of active sessions keyed by token hash.
+    /// Every revoke/purge immediately removes invalidated entries.
+    cache: Mutex<HashMap<String, (Session, i64, Instant)>>,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
     /// Pairing attempts over plain TCP, by address.
     tcp_pairing: Mutex<TcpPairing>,
 }
@@ -222,15 +231,33 @@ impl Auth {
         Auth {
             db,
             tickets: Mutex::new(HashMap::new()),
+            cache: Mutex::new(HashMap::new()),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
             tcp_pairing: Mutex::default(),
         }
+    }
+
+    pub fn cache_stats(&self) -> (u64, u64) {
+        (
+            self.cache_hits.load(Ordering::Relaxed),
+            self.cache_misses.load(Ordering::Relaxed),
+        )
+    }
+
+    fn invalidate_cache_hash(&self, hash: &str) {
+        crate::util::locked(&self.cache).remove(hash);
+    }
+
+    fn invalidate_cache_all(&self) {
+        crate::util::locked(&self.cache).clear();
     }
 
     /// Whether `code` is a pairing code that would still be accepted.
     pub fn code_is_live(&self, code: &str) -> Result<bool, AuthError> {
         let key = sha256_hex(code.trim().as_bytes());
         let now = now_millis();
-        let found = self.db.with(|c| {
+        let found = self.db.read(|c| {
             c.query_row("SELECT 1 FROM pairing_grants WHERE code_hash = ?1 AND consumed_at IS NULL AND expires_at_ms > ?2", params![key, now], |_| Ok(())).optional()
         })?;
         Ok(found.is_some())
@@ -419,42 +446,105 @@ impl Auth {
         self.session_for_hash(&sha256_hex(token.as_bytes()))
     }
 
-    /// The live session with this token hash. Using a session renews it once
-    /// it is past a third of its life.
+    /// The live session with this token hash without renewing expiry (for
+    /// background checks such as idle preview tunnels).
+    pub fn session_exists_no_renew(&self, hash: &str) -> Result<bool, AuthError> {
+        let now = now_millis();
+        if let Some((_, expires_ms, cached_at)) = crate::util::locked(&self.cache).get(hash)
+            && *expires_ms > now
+            && cached_at.elapsed() < AUTH_CACHE_TTL
+        {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(true);
+        }
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        Ok(self
+            .db
+            .read(|c| {
+                c.query_row(
+                    "SELECT 1 FROM auth_sessions WHERE token_hash = ?1 AND expires_at_ms > ?2",
+                    params![hash, now],
+                    |_| Ok(()),
+                )
+                .optional()
+            })?
+            .is_some())
+    }
+
+    /// The live session with this token hash. Reads through a short-lived
+    /// cache and `db.read`, acquiring the writer lock only when renewing a
+    /// session past a third of its life.
     pub fn session_for_hash(&self, hash: &str) -> Result<Option<Session>, AuthError> {
         let now = now_millis();
-        Ok(self.db.with(|c| {
-            let found = c
-                .query_row(
-                    "SELECT subject, scopes, permissions, expires_at, method, bound_endpoint, expires_at_ms FROM auth_sessions
-                     WHERE token_hash = ?1 AND expires_at_ms > ?2",
-                    params![hash, now],
-                    |r| {
-                        Ok((
-                            Session {
-                                subject: r.get(0)?,
-                                scopes: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
-                                permissions: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
-                                expires_at: r.get(3)?,
-                                token_hash: hash.to_owned(),
-                                method: r.get(4)?,
-                                bound_endpoint: r.get(5)?,
-                            },
-                            r.get::<_, i64>(6)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let Some((mut session, expires_ms)) = found else { return Ok(None) };
-            if expires_ms - now < SESSION_RENEW_BELOW_MS {
-                session.expires_at = iso_from_millis(now + SESSION_TTL_MS);
-                c.execute(
-                    "UPDATE auth_sessions SET expires_at = ?2, expires_at_ms = ?3 WHERE token_hash = ?1",
-                    params![hash, session.expires_at, now + SESSION_TTL_MS],
-                )?;
+        {
+            let cache = crate::util::locked(&self.cache);
+            if let Some((session, expires_ms, cached_at)) = cache.get(hash)
+                && *expires_ms > now
+                && cached_at.elapsed() < AUTH_CACHE_TTL
+                && expires_ms - now >= SESSION_RENEW_BELOW_MS
+            {
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(session.clone()));
             }
-            Ok(Some(session))
-        })?)
+        }
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        let found = self.db.read(|c| {
+            c.query_row(
+                "SELECT subject, scopes, permissions, expires_at, method, bound_endpoint, expires_at_ms FROM auth_sessions
+                 WHERE token_hash = ?1 AND expires_at_ms > ?2",
+                params![hash, now],
+                |r| {
+                    Ok((
+                        Session {
+                            subject: r.get(0)?,
+                            scopes: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
+                            permissions: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                            expires_at: r.get(3)?,
+                            token_hash: hash.to_owned(),
+                            method: r.get(4)?,
+                            bound_endpoint: r.get(5)?,
+                        },
+                        r.get::<_, i64>(6)?,
+                    ))
+                },
+            )
+            .optional()
+        })?;
+        let Some((mut session, mut expires_ms)) = found else {
+            self.invalidate_cache_hash(hash);
+            return Ok(None);
+        };
+        if expires_ms - now < SESSION_RENEW_BELOW_MS {
+            let next_expires_ms = now + SESSION_TTL_MS;
+            let next_expires_at = iso_from_millis(next_expires_ms);
+            let renewed = self.db.with(|c| {
+                c.execute(
+                    "UPDATE auth_sessions SET expires_at = ?2, expires_at_ms = ?3 WHERE token_hash = ?1 AND expires_at_ms > ?4",
+                    params![hash, next_expires_at, next_expires_ms, now],
+                )
+            })?;
+            if renewed == 0 {
+                self.invalidate_cache_hash(hash);
+                return Ok(None);
+            }
+            session.expires_at = next_expires_at;
+            expires_ms = next_expires_ms;
+        }
+        let mut cache = crate::util::locked(&self.cache);
+        if cache.len() >= AUTH_CACHE_MAX {
+            let at = Instant::now();
+            cache.retain(|_, (_, exp, cached_at)| {
+                *exp > now && at.duration_since(*cached_at) < AUTH_CACHE_TTL
+            });
+            if cache.len() >= AUTH_CACHE_MAX {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            hash.to_owned(),
+            (session.clone(), expires_ms, Instant::now()),
+        );
+        Ok(Some(session))
     }
 
     /// Deletes expired sessions; returns their token hashes (to close their
@@ -463,7 +553,7 @@ impl Auth {
     pub fn purge_expired(&self) -> Result<Vec<String>, AuthError> {
         let now = now_millis();
         crate::util::locked(&self.tickets).retain(|_, (_, exp)| *exp > now);
-        Ok(self.db.with(|c| {
+        let gone: Vec<String> = self.db.with(|c| {
             let gone: Vec<String> = {
                 let mut st =
                     c.prepare("SELECT token_hash FROM auth_sessions WHERE expires_at_ms <= ?1")?;
@@ -479,7 +569,14 @@ impl Auth {
                 params![now],
             )?;
             Ok(gone)
-        })?)
+        })?;
+        if !gone.is_empty() {
+            let mut cache = crate::util::locked(&self.cache);
+            for hash in &gone {
+                cache.remove(hash);
+            }
+        }
+        Ok(gone)
     }
 
     /// Token hashes of every live session.
@@ -537,10 +634,29 @@ impl Auth {
         }
     }
 
+    /// Authenticates a raw bearer token on a connection from `peer` (`None` for plain TCP).
+    pub fn authenticate_bearer(
+        &self,
+        token: &str,
+        peer: Option<&str>,
+    ) -> Result<Option<Session>, AuthError> {
+        Ok(self.session_for_token(token)?.filter(|s| bound_to(s, peer)))
+    }
+
     /// Whether an iroh peer holds a live session (unknown peers may only pair).
     pub fn known_peer(&self, endpoint: &str) -> Result<bool, AuthError> {
         let now = now_millis();
-        Ok(self.db.with(|c| {
+        if crate::util::locked(&self.cache)
+            .values()
+            .any(|(session, exp, at)| {
+                *exp > now
+                    && at.elapsed() < AUTH_CACHE_TTL
+                    && session.bound_endpoint.as_deref() == Some(endpoint)
+            })
+        {
+            return Ok(true);
+        }
+        Ok(self.db.read(|c| {
             c.query_row(
                 "SELECT 1 FROM auth_sessions WHERE bound_endpoint = ?1 AND expires_at_ms > ?2 LIMIT 1",
                 params![endpoint, now],
@@ -554,7 +670,7 @@ impl Auth {
     /// Live sessions: public id, token hash, and whether bound to an iroh peer.
     fn session_hashes(&self) -> Result<Vec<(String, String, bool)>, AuthError> {
         let now = now_millis();
-        let rows: Vec<(String, Option<String>)> = self.db.with(|c| {
+        let rows: Vec<(String, Option<String>)> = self.db.read(|c| {
             let mut st = c.prepare(
                 "SELECT token_hash, bound_endpoint FROM auth_sessions WHERE expires_at_ms > ?1",
             )?;
@@ -587,25 +703,30 @@ impl Auth {
                 params![hash],
             )
         })?;
+        self.invalidate_cache_hash(&hash);
         Ok(Revoke::Done(hash))
     }
 
     /// Ends every session bound to an iroh device (the managed policy allows
     /// no remote clients); returns how many.
     pub fn revoke_remote(&self) -> Result<usize, AuthError> {
-        Ok(self.db.with(|c| {
+        let count = self.db.with(|c| {
             c.execute(
                 "DELETE FROM auth_sessions WHERE bound_endpoint IS NOT NULL",
                 [],
             )
-        })?)
+        })?;
+        if count > 0 {
+            self.invalidate_cache_all();
+        }
+        Ok(count)
     }
 
     /// Ends every session except `keep` (a token hash), sparing local ones
     /// with `remote_only`. Returns the revoked hashes.
     pub fn revoke_others(&self, keep: &str, remote_only: bool) -> Result<Vec<String>, AuthError> {
         // One statement: a session made while this runs is either ended here or made after it.
-        Ok(self.db.with(|c| {
+        let revoked: Vec<String> = self.db.with(|c| {
             let mut st = c.prepare(
                 "DELETE FROM auth_sessions
                  WHERE token_hash <> ?1 AND (bound_endpoint IS NOT NULL OR NOT ?2)
@@ -614,7 +735,14 @@ impl Auth {
             )?;
             let ended = st.query_map(params![keep, remote_only, now_millis()], |r| r.get(0))?;
             ended.collect()
-        })?)
+        })?;
+        if !revoked.is_empty() {
+            let mut cache = crate::util::locked(&self.cache);
+            for hash in &revoked {
+                cache.remove(hash);
+            }
+        }
+        Ok(revoked)
     }
 
     pub fn session_state(&self, session: Option<&Session>) -> AuthSessionState {
@@ -881,6 +1009,7 @@ mod tests {
             )
         })
         .unwrap();
+        a.invalidate_cache_hash(hash);
     }
 
     fn expiry(a: &Auth, hash: &str) -> i64 {
@@ -1078,5 +1207,33 @@ mod tests {
                 .is_none(),
             "a local session's ticket is useless over iroh"
         );
+    }
+
+    #[test]
+    fn auth_cache_invalidates_immediately_on_revoke() {
+        let a = auth();
+        let code = a.issue_pairing_code(Duration::from_secs(60)).unwrap();
+        let (token, session) = a.create_local_session(&code).unwrap();
+        assert!(a.authenticate_bearer(&token, None).unwrap().is_some());
+        assert!(
+            a.session_exists_no_renew(&session.token_hash).unwrap(),
+            "cached session exists"
+        );
+        let session_id = a
+            .session_hashes()
+            .unwrap()
+            .into_iter()
+            .find(|(_, hash, _)| hash == &session.token_hash)
+            .map(|(id, _, _)| id)
+            .unwrap();
+        assert!(matches!(
+            a.revoke(&session_id, false).unwrap(),
+            Revoke::Done(_)
+        ));
+        assert!(
+            a.authenticate_bearer(&token, None).unwrap().is_none(),
+            "revoked token must be rejected immediately even within cache TTL"
+        );
+        assert!(!a.session_exists_no_renew(&session.token_hash).unwrap());
     }
 }

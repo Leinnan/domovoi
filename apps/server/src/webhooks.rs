@@ -404,6 +404,9 @@ fn matches_scalar(filter: &WebhookFilter, text: &str) -> bool {
         WebhookFilter::StartsWith(f) => text.starts_with(&f.value),
         WebhookFilter::In(f) => f.value.iter().any(|v| v == text),
         WebhookFilter::Exists(_) => true,
+        WebhookFilter::Contains(f) => text.contains(&f.value),
+        // Decided by there being no value at all.
+        WebhookFilter::NotExists(_) => false,
         // A comparison this build does not know never matches: the task stays safe.
         WebhookFilter::Other(_) => false,
     }
@@ -411,11 +414,12 @@ fn matches_scalar(filter: &WebhookFilter, text: &str) -> bool {
 
 fn filter_path(filter: &WebhookFilter) -> &str {
     match filter {
-        WebhookFilter::Equals(f) | WebhookFilter::NotEquals(f) | WebhookFilter::StartsWith(f) => {
-            &f.path
-        }
+        WebhookFilter::Equals(f)
+        | WebhookFilter::NotEquals(f)
+        | WebhookFilter::StartsWith(f)
+        | WebhookFilter::Contains(f) => &f.path,
         WebhookFilter::In(f) => &f.path,
-        WebhookFilter::Exists(f) => &f.path,
+        WebhookFilter::Exists(f) | WebhookFilter::NotExists(f) => &f.path,
         WebhookFilter::Other(_) => "",
     }
 }
@@ -430,6 +434,14 @@ fn has_array_wildcard(path: &str) -> bool {
 /// t3code `matchesWebhookFilter`: null is missing; a `[]` path matches when
 /// any element does (`notEquals` when none equals, `exists` when there is one).
 fn matches_filter(filter: &WebhookFilter, value: Option<&Value>) -> bool {
+    if matches!(filter, WebhookFilter::NotExists(_)) {
+        return match value {
+            Some(Value::Array(items)) if has_array_wildcard(filter_path(filter)) => {
+                items.iter().all(Value::is_null)
+            }
+            other => other.is_none_or(Value::is_null),
+        };
+    }
     let exists = matches!(filter, WebhookFilter::Exists(_));
     if let (Some(Value::Array(items)), true) = (value, has_array_wildcard(filter_path(filter))) {
         if exists {
@@ -1351,6 +1363,18 @@ mod tests {
             render("{{ {{body.a}} }}", &form, "", true).prompt,
             "{{ 1 }}"
         );
+    }
+
+    #[test]
+    fn filters_can_look_inside_text_and_for_absence() {
+        let filter = |v: Value| -> WebhookFilter { serde_json::from_value(v).unwrap() };
+        let title = json!("fix: the flaky build");
+        let has = filter(json!({ "path": "body.title", "op": "contains", "value": "flaky" }));
+        assert!(matches_filter(&has, Some(&title)));
+        assert!(!matches_filter(&has, None));
+        let absent = filter(json!({ "path": "body.assignee", "op": "notExists" }));
+        assert!(matches_filter(&absent, None) && matches_filter(&absent, Some(&Value::Null)));
+        assert!(!matches_filter(&absent, Some(&title)));
     }
 
     #[test]

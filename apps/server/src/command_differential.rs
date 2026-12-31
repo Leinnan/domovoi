@@ -336,6 +336,7 @@ impl Harness {
 
 fn project(id: &str, root: &Path) -> crate::wire::shell::ProjectShell {
     crate::wire::shell::ProjectShell {
+        tag_ids: None,
         id: id.into(),
         title: id.into(),
         has_custom_title: false,
@@ -349,6 +350,7 @@ fn project(id: &str, root: &Path) -> crate::wire::shell::ProjectShell {
         scripts: vec![],
         pinned_at: None,
         archived_at: None,
+        bot_id: None,
         created_at: "2030-01-01T00:00:00.000Z".into(),
         updated_at: "2030-01-01T00:00:00.000Z".into(),
     }

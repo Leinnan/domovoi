@@ -361,6 +361,12 @@ struct SearchThreadsInput {
     project_ids: Option<Vec<String>>,
     #[serde(default)]
     titles_only: bool,
+    /// Hits only for these thread ids when present (the locally matching ones).
+    #[serde(default)]
+    thread_ids: Option<Vec<String>>,
+    /// Include archived threads (they are excluded by default).
+    #[serde(default)]
+    include_archived: bool,
 }
 
 const SNIPPET_LENGTH: usize = 240;
@@ -422,26 +428,50 @@ struct ThreadsFound {
 }
 
 /// The threads of one project whose messages match `query`, for the agent tools.
-pub(crate) fn search_in_project(
+pub(crate) fn search_in_projects(
     state: &AppState,
     query: &str,
-    project_id: &str,
+    projects: Vec<String>,
     limit: usize,
 ) -> Result<Vec<ThreadMatch>, String> {
     let input = SearchThreadsInput {
         query: query.to_owned(),
         limit: Some(limit),
         older_settled_before: None,
-        project_ids: Some(vec![project_id.to_owned()]),
+        project_ids: Some(projects),
         titles_only: false,
+        thread_ids: None,
+        include_archived: false,
     };
     search_threads(state, &input)
         .map(|found| found.matches)
         .map_err(|e| e.to_string())
 }
 
+/// Whether a content search considers this thread: live (not deleted, not a
+/// side chat), in the requested projects, in `thread_ids` when given, and
+/// archived only when `include_archived` asks for it.
+fn counted_in_content_search(
+    t: &AppThread,
+    input: &SearchThreadsInput,
+    allow: Option<&std::collections::HashSet<&str>>,
+) -> bool {
+    t.deleted_at.is_none()
+        && t.lineage.side_chat != Some(true)
+        && input
+            .project_ids
+            .as_ref()
+            .is_none_or(|ps| ps.iter().any(|p| t.project_id.as_str() == p))
+        && allow.is_none_or(|ids| ids.contains(t.id.as_str()))
+        && (t.archived_at.is_none() || input.include_archived)
+}
+
 fn search_threads(state: &AppState, input: &SearchThreadsInput) -> Result<ThreadsFound, Failure> {
     let err = |message: String| Failure::SearchThreads { message };
+    let allow: Option<std::collections::HashSet<&str>> = input
+        .thread_ids
+        .as_ref()
+        .map(|ids| ids.iter().map(String::as_str).collect());
     let in_scope = |t: &AppThread| {
         t.deleted_at.is_none()
             && t.lineage.side_chat != Some(true)
@@ -453,7 +483,7 @@ fn search_threads(state: &AppState, input: &SearchThreadsInput) -> Result<Thread
     let mut matches = vec![];
     if !input.titles_only && !input.query.trim().is_empty() {
         for record in state.store.app_threads().map_err(|e| err(e.to_string()))? {
-            if !in_scope(&record) || record.archived_at.is_some() {
+            if !counted_in_content_search(&record, input, allow.as_ref()) {
                 continue;
             }
             let Some(thread) = projection::thread(&state.store, record.id.as_str())
@@ -1123,5 +1153,46 @@ mod tests {
             threads: None,
         };
         assert_eq!(json!(found), json!({ "matches": [] }));
+    }
+
+    #[test]
+    fn content_search_scope_honours_thread_ids_and_archived() {
+        use std::collections::HashSet;
+        let allow: HashSet<&str> = ["t1"].into_iter().collect();
+        let input = |thread_ids: Option<Vec<String>>, include_archived: bool| SearchThreadsInput {
+            query: "needle".into(),
+            limit: None,
+            older_settled_before: None,
+            project_ids: None,
+            titles_only: false,
+            thread_ids,
+            include_archived,
+        };
+        let live = |id: &str| -> AppThread {
+            serde_json::from_value(crate::test_records::thread(id, "p")).unwrap()
+        };
+        let archived = |id: &str| -> AppThread {
+            let mut t = live(id);
+            t.archived_at = Some("2026-11-16T00:00:00.000Z".into());
+            t
+        };
+        let t1 = live("t1");
+        let t2 = live("t2");
+        let a1 = archived("t1");
+        let scoped = input(Some(vec!["t1".into()]), false);
+        assert!(counted_in_content_search(&t1, &scoped, Some(&allow)));
+        assert!(!counted_in_content_search(&t2, &scoped, Some(&allow)));
+        // Archived threads stay out unless asked for.
+        assert!(!counted_in_content_search(&a1, &scoped, Some(&allow)));
+        let with_archived = input(Some(vec!["t1".into()]), true);
+        assert!(counted_in_content_search(&a1, &with_archived, Some(&allow)));
+        // Without a whitelist every live thread counts, archived still gated.
+        let all = input(None, false);
+        assert!(counted_in_content_search(&t1, &all, None));
+        assert!(!counted_in_content_search(&a1, &all, None));
+        // Without include_archived the default input excludes archived threads.
+        let mut archived_input = input(None, true);
+        archived_input.include_archived = false;
+        assert!(!counted_in_content_search(&a1, &archived_input, None));
     }
 }

@@ -46,6 +46,7 @@ mod macros;
 mod wire;
 
 mod attachment;
+mod bots;
 mod checkpoint;
 pub mod command;
 mod common;
@@ -60,6 +61,7 @@ mod message;
 mod model_service;
 mod notify;
 mod plan;
+mod project_clone;
 mod prompt_suggestion;
 mod provider;
 mod provider_setup;
@@ -88,6 +90,7 @@ mod workspace;
 
 pub use agent_tools::*;
 pub use attachment::*;
+pub use bots::*;
 pub use checkpoint::*;
 pub use command::{
     Command, DispatchCommandError, DispatchCommandResult, DispatchMode, ForkSourcePoint,
@@ -107,6 +110,7 @@ pub use message::*;
 pub use model_service::*;
 pub use notify::*;
 pub use plan::*;
+pub use project_clone::*;
 pub use prompt_suggestion::*;
 pub use provider::*;
 pub use provider_setup::*;

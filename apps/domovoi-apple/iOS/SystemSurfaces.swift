@@ -551,9 +551,9 @@ final class SystemSurfaces {
         let projects = core.view.sidebar.projects.filter { !$0.isScratch }.map {
             WidgetStore.ProjectItem(id: $0.id, title: $0.title)
         }
-        let rawLimits: [ProviderLimitsView] = if !core.view.usage.limits.isEmpty {
-            core.view.usage.limits
-        } else if let tl = core.view.thread?.usage?.limits {
+        let rawLimits: [ProviderLimitsView] = if !core.view.limits.providers.isEmpty {
+            core.view.limits.providers
+        } else if let tl = core.view.page?.usage?.limits {
             [tl]
         } else {
             []
@@ -632,7 +632,7 @@ struct SystemSurfacesSync: ViewModifier {
     private var signature: [String] {
         [
             core.view.connection.environmentLabel,
-            core.view.usage.limits.map { "\($0.instanceId):\($0.windows.map { "\($0.percent)" }.joined(separator: "/"))" }.joined(separator: ";"),
+            core.view.limits.providers.map { "\($0.instanceId)\($0.serviceId):\($0.windows.map { "\($0.percent)" }.joined(separator: "/"))" }.joined(separator: ";"),
         ] + core.view.sidebar.pickableRows.map { "\($0.id)|\($0.status)|\($0.question)|\($0.secretPending)|\($0.planReady)|\($0.unread)|\($0.title)" }
     }
 

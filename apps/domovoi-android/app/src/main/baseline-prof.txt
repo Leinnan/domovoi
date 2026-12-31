@@ -1,0 +1,22 @@
+# What Android compiles when the app is installed, instead of interpreting it
+# until it has run often enough: the first scroll and the first reply of a new
+# version are then as smooth as later ones. Compose and the other libraries
+# bring profiles of their own; these are the app's own code on the way from
+# the core to the screen. Rules, not a recording: nothing to record again when
+# a method is renamed.
+HSPLcom/crayen/domovoi/*;->**(**)**
+HSPLcom/crayen/domovoi/core/**->**(**)**
+HSPLcom/crayen/domovoi/ffi/**->**(**)**
+HSPLcom/crayen/domovoi/app/**->**(**)**
+HSPLcom/novi/**->**(**)**
+HSPLcom/crayen/domovoi/ui/*;->**(**)**
+HSPLcom/crayen/domovoi/ui/common/**->**(**)**
+HSPLcom/crayen/domovoi/ui/nav/**->**(**)**
+HSPLcom/crayen/domovoi/ui/theme/**->**(**)**
+HSPLcom/crayen/domovoi/ui/thread/**->**(**)**
+HSPLcom/crayen/domovoi/ui/threads/**->**(**)**
+Lcom/crayen/domovoi/core/**;
+Lcom/crayen/domovoi/ffi/**;
+Lcom/crayen/domovoi/app/**;
+Lcom/novi/**;
+Lcom/crayen/domovoi/ui/**;

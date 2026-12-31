@@ -255,7 +255,7 @@ async fn resolve(c: &Call<'_>, args: &Value) -> Result<Target, String> {
         Some(host) => host.to_lowercase(),
         None => crate::rpc::source_control::pull_requests::project_repository(
             c.state,
-            &c.caller.project_id,
+            c.caller.work_project(),
         )
         .await
         .map(|(host, _)| host)
@@ -537,7 +537,7 @@ async fn watch(c: &Call<'_>, watching: bool) -> Result<Value, String> {
     if watching && !was_watching {
         if let Ok((summary, _)) = crate::rpc::source_control::pull_requests::read_for_agent(
             c.state,
-            &c.caller.project_id,
+            c.caller.work_project(),
             &target.host,
             &target.repository,
             target.number,
@@ -593,7 +593,7 @@ async fn read(c: &Call<'_>) -> Result<Value, String> {
     let thread = &c.caller.thread;
     let project = crate::rpc::source_control::pull_requests::project_repository(
         c.state,
-        &c.caller.project_id,
+        c.caller.work_project(),
     )
     .await;
     let links = links_of(thread);
@@ -649,7 +649,7 @@ async fn read(c: &Call<'_>) -> Result<Value, String> {
     }
     let (summary, checks) = crate::rpc::source_control::pull_requests::read_for_agent(
         c.state,
-        &c.caller.project_id,
+        c.caller.work_project(),
         &host,
         &repository,
         number,
@@ -668,7 +668,7 @@ async fn read(c: &Call<'_>) -> Result<Value, String> {
     if sections.iter().any(|s| s == "reviews") {
         let threads = crate::rpc::source_control::pull_requests::read_reviews_for_agent(
             c.state,
-            &c.caller.project_id,
+            c.caller.work_project(),
             &host,
             &repository,
             number,
@@ -727,7 +727,7 @@ async fn run_review(c: &Call<'_>) -> Result<Value, String> {
     let target = resolve(c, c.args).await?;
     let force_full = c.args["full"].as_bool().unwrap_or(false);
     let pr_ref = crate::rpc::source_control::pull_requests::PrRef {
-        project_id: c.caller.project_id.clone(),
+        project_id: c.caller.work_project().to_owned(),
         host: Some(target.host.clone()),
         expected_account_id: None,
         repository: target.repository.clone(),
@@ -788,7 +788,7 @@ async fn publish_review(c: &Call<'_>) -> Result<Value, String> {
         .str("runId")
         .ok_or_else(|| "invalid_request: `runId` is required.".to_owned())?;
     let pr_ref = crate::rpc::source_control::pull_requests::PrRef {
-        project_id: c.caller.project_id.clone(),
+        project_id: c.caller.work_project().to_owned(),
         host: Some(target.host.clone()),
         expected_account_id: None,
         repository: target.repository.clone(),
@@ -814,7 +814,7 @@ async fn context_graph(c: &Call<'_>) -> Result<Value, String> {
     }
     let max_related = c.args["maxRelated"].as_u64().unwrap_or(24).clamp(1, 100) as usize;
     let db = c.state.store.db().clone();
-    let project_id = c.caller.project_id.clone();
+    let project_id = c.caller.work_project().to_owned();
     // Ensure index exists for this project on first query.
     if crate::indexer::status(&db, &project_id).status == "idle"
         && let Ok(Some(proj)) = c.state.store.get_project(&project_id)

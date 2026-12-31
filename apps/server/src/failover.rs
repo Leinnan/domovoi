@@ -93,7 +93,7 @@ impl FailoverCoordinator {
         self.mark_limited_for_model(instance_id, None, reset_at_iso, detail);
     }
 
-    /// Marks `instance_id` (or just the matching model pool for Antigravity)
+    /// Marks `instance_id` (or just the model's own quota, where that is what is full)
     /// rate-limited until `reset_at_iso` (or `now + 60m` if absent/past).
     pub fn mark_limited_for_model(
         &self,
@@ -107,15 +107,14 @@ impl FailoverCoordinator {
             .and_then(crate::time_fmt::millis_from_iso)
             .filter(|ms| *ms > now)
             .unwrap_or(now + DEFAULT_LIMIT_BACKOFF_MS);
+        // Read before the states are held: a limit report takes the two the other way.
+        let scope = model.and_then(|model| crate::usage_limits::limited_scope(instance_id, model));
         let mut map = self.states.write().unwrap_or_else(|e| e.into_inner());
         let st = map.entry(instance_id.to_owned()).or_default();
-        if let Some(pool) = model.and_then(crate::usage_limits::antigravity_model_pool) {
-            let entry = st.pool_limits.entry(pool.to_owned()).or_insert(until);
+        if let Some(pool) = scope {
+            let entry = st.pool_limits.entry(pool.clone()).or_insert(until);
             *entry = (*entry).max(until);
-            let rt = st
-                .pool_runtime_limits
-                .entry(pool.to_owned())
-                .or_insert(until);
+            let rt = st.pool_runtime_limits.entry(pool).or_insert(until);
             *rt = (*rt).max(until);
         } else {
             st.limited_until_ms = Some(st.limited_until_ms.map_or(until, |prev| prev.max(until)));
@@ -180,7 +179,12 @@ impl FailoverCoordinator {
                 } else {
                     // Fresh non-exhausted reading clears proactive cooldown;
                     // keep explicit runtime cooldown until it expires.
-                    match st.pool_runtime_limits.get(pool).copied().filter(|ms| *ms > now) {
+                    match st
+                        .pool_runtime_limits
+                        .get(pool)
+                        .copied()
+                        .filter(|ms| *ms > now)
+                    {
                         Some(rt_until) => {
                             st.pool_limits.insert(pool.to_owned(), rt_until);
                         }
@@ -200,19 +204,38 @@ impl FailoverCoordinator {
             return;
         }
 
+        let full_until = |w: &ServerProviderUsageWindow| {
+            w.used_percent
+                .as_f64()
+                .filter(|p| *p >= crate::usage_limits::EXHAUSTED_PERCENT)?;
+            w.resets_at
+                .as_ref()
+                .and_then(|t| crate::time_fmt::millis_from_iso(t.as_str()))
+                .filter(|ms| *ms > now)
+        };
+        // A Claude model's own week holds back that model alone. A reading
+        // that is not full opens it again, whatever a run was told before.
+        for w in windows {
+            let Some(model) = crate::usage_limits::claude_window_model(&w.id) else {
+                continue;
+            };
+            match full_until(w) {
+                Some(until) => {
+                    st.pool_limits.insert(model, until);
+                }
+                None => {
+                    st.pool_limits.remove(&model);
+                    st.pool_runtime_limits.remove(&model);
+                }
+            }
+        }
         let exhausted_until = windows
             .iter()
             .filter(|w| {
-                w.used_percent
-                    .as_f64()
-                    .is_some_and(|p| p >= crate::usage_limits::EXHAUSTED_PERCENT)
+                crate::usage_limits::claude_window_model(&w.id).is_none()
+                    && crate::usage_limits::holds_back(&w.id)
             })
-            .filter_map(|w| {
-                w.resets_at
-                    .as_ref()
-                    .and_then(|t| crate::time_fmt::millis_from_iso(t.as_str()))
-            })
-            .filter(|ms| *ms > now)
+            .filter_map(full_until)
             .max();
         if let Some(until) = exhausted_until {
             st.limited_until_ms = Some(st.limited_until_ms.map_or(until, |prev| prev.max(until)));
@@ -262,10 +285,15 @@ impl FailoverCoordinator {
         if st.limited_until_ms.is_some_and(|ms| ms > now) {
             return true;
         }
-        if let Some(pool) = crate::usage_limits::antigravity_model_pool(model) {
-            return st.pool_limits.get(pool).is_some_and(|ms| *ms > now);
-        }
-        false
+        let lower = model.to_ascii_lowercase();
+        let antigravity = crate::usage_limits::antigravity_model_pool(model);
+        st.pool_limits
+            .iter()
+            .filter(|(_, until)| **until > now)
+            .any(|(pool, _)| match pool.as_str() {
+                "gemini" | "3p" => antigravity == Some(pool.as_str()),
+                claude_model => lower.contains(claude_model),
+            })
     }
 
     /// Orders healthy failover candidates for `(primary_instance, primary_model)`.
@@ -501,8 +529,9 @@ pub fn classify_usage_limit_error(detail: &str) -> Option<Option<String>> {
                         _ => 3_600_000.0,
                     };
             }
-            (total > 0.0)
-                .then(|| crate::time_fmt::iso_from_millis(crate::time_fmt::now_millis() + total as i64))
+            (total > 0.0).then(|| {
+                crate::time_fmt::iso_from_millis(crate::time_fmt::now_millis() + total as i64)
+            })
         });
     Some(reset)
 }
@@ -598,13 +627,13 @@ mod tests {
             classify_usage_limit_error("HTTP 429 Too Many Requests"),
             Some(None)
         );
-        assert!(classify_usage_limit_error("RESOURCE_EXHAUSTED: Individual quota reached.").is_some());
         assert!(
-            matches!(
-                classify_usage_limit_error("QUOTA_EXHAUSTED: Resets in 4m42s."),
-                Some(Some(_))
-            )
+            classify_usage_limit_error("RESOURCE_EXHAUSTED: Individual quota reached.").is_some()
         );
+        assert!(matches!(
+            classify_usage_limit_error("QUOTA_EXHAUSTED: Resets in 4m42s."),
+            Some(Some(_))
+        ));
     }
 
     #[test]

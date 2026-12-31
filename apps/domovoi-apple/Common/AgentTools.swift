@@ -118,15 +118,72 @@ private struct ToolServerRow: View {
                     Button("Edit…") { act("edit", row.name, "") }
                     Button("Remove…", role: .destructive) { confirmRemove = true }
                 }
+                if !row.authLabel.isEmpty {
+                    Text(row.authLabel)
+                        .foregroundStyle(row.auth == "signedIn" ? AnyShapeStyle(.secondary) : AnyShapeStyle(Tint.caution))
+                }
+                // While one is under way its own block has the buttons.
+                if row.signIn.map({ !$0.waiting && !$0.error.isEmpty }) ?? true {
+                    if row.auth == "required" || row.auth == "expired" {
+                        Button("Sign In") { act("signIn", row.name, "") }
+                    } else if row.auth == "signedIn" {
+                        Button("Sign Out") { act("signOut", row.name, "") }
+                    }
+                }
             }
             .buttonStyle(.borderless)
             .font(TypeRole.meta)
+            if let signIn = row.signIn {
+                ToolSignIn(name: row.name, signIn: signIn, act: act)
+            }
         }
         .confirmationDialog("Remove \(row.name)?", isPresented: $confirmRemove) {
             Button("Remove", role: .destructive) { act("remove", row.name, "") }
         } message: {
             Text("Its saved values are deleted from the server.")
         }
+    }
+}
+
+/// A sign-in under way or just failed.
+private struct ToolSignIn: View {
+    let name: String
+    let signIn: ToolSignInView
+    let act: (String, String, String) -> Void
+    @State private var address = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            if !signIn.error.isEmpty {
+                Text(signIn.error).font(TypeRole.meta).foregroundStyle(Tint.danger)
+            }
+            if signIn.waiting {
+                if let url = URL(string: signIn.url) {
+                    Link(destination: url) { Label("Open Sign-In Page", systemImage: "safari") }
+                }
+                Text("The sign-in returns to the server's machine. From another device the browser ends on a page it cannot open: copy its address and paste it here.")
+                    .font(TypeRole.meta).foregroundStyle(.secondary)
+                TextField("Address", text: $address, prompt: Text("Address the browser ended on"))
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                    #endif
+            } else if signIn.error.isEmpty {
+                ProgressView().controlSize(.small)
+            }
+            HStack(spacing: Space.m) {
+                if signIn.waiting {
+                    Button("Complete Sign-In") { act("completeSignIn", name, address) }
+                        .disabled(address.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                Button(signIn.waiting || signIn.error.isEmpty ? "Cancel" : "Dismiss") { act("cancelSignIn", name, "") }
+            }
+            .font(TypeRole.meta)
+        }
+        // The link too: a plain one in a form row hands its tap to the row.
+        .buttonStyle(.borderless)
+        .onChange(of: signIn.url) { address = "" }
     }
 }
 
@@ -223,6 +280,7 @@ private struct ToolEditor: View {
     @State private var command: String
     @State private var args: String
     @State private var url: String
+    @State private var clientID: String
     @State private var rows: [Row]
 
     init(editor: ToolEditorView, connected: Bool, update: @escaping (Event) -> Void) {
@@ -234,6 +292,7 @@ private struct ToolEditor: View {
         _command = State(initialValue: editor.command)
         _args = State(initialValue: editor.args)
         _url = State(initialValue: editor.url)
+        _clientID = State(initialValue: editor.oauthClientId)
         _rows = State(initialValue: editor.variables.map {
             Row(name: $0.name, value: $0.value, sensitive: $0.sensitive, saved: $0.saved)
         })
@@ -254,8 +313,13 @@ private struct ToolEditor: View {
                 }
                 if kind == "http" {
                     plain("Address", $url, prompt: "https://example.com/mcp")
+                    plain("OAuth Client ID", $clientID, prompt: "Optional")
                 } else {
                     plain("Command", $command, prompt: "npx")
+                }
+            } footer: {
+                if kind == "http" {
+                    Text("A client ID is only for a server that asks for a sign-in and registers no apps by itself.")
                 }
             }
             if kind != "http" {
@@ -325,6 +389,7 @@ private struct ToolEditor: View {
     private func save() {
         update(.saveToolServer(draft: ToolServerDraft(
             name: name, kind: kind, command: command, args: args, url: url,
+            oauthClientId: clientID,
             variables: rows.map {
                 ToolVariableDraft(name: $0.name, value: $0.value, sensitive: $0.sensitive, saved: $0.saved)
             })))

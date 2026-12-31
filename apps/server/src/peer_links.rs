@@ -50,12 +50,18 @@
 use crate::rpc::admin_failure::{Failure, PeerLinkReason};
 use crate::state::AppState;
 use crate::time_fmt::{iso_from_millis, now_millis};
-use domovoi_remote::{Bridge, EndpointTicket, SecretKey};
+use domovoi_remote::{Bridge, ClientEndpoint, EndpointTicket, SecretKey, Ticket as _};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Cached origin descriptor lifetime so sequential `fetch()` calls skip
+/// redundant `/.well-known/domovoi/environment` probes.
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Idle peer bridge eviction threshold.
+const BRIDGE_IDLE_TTL: Duration = Duration::from_secs(300);
 
 pub const LINKED_ENVIRONMENTS_OFF: &str =
     "Linked environments is off on this machine. Turn it on in the server’s Threads settings.";
@@ -222,6 +228,13 @@ fn address(url: &str) -> Result<Address, Failure> {
     })
 }
 
+struct CachedBridge {
+    ticket: String,
+    relays: Vec<String>,
+    bridge: Arc<Bridge>,
+    last_used: Instant,
+}
+
 /// The links of this server, and the iroh connections to their peers.
 pub struct PeerLinks {
     userdata: PathBuf,
@@ -229,13 +242,18 @@ pub struct PeerLinks {
     key: SecretKey,
     /// Serializes read-modify-write of the file.
     write: Mutex<()>,
+    /// Shared iroh endpoint keyed by relay configuration.
+    endpoint: tokio::sync::Mutex<Option<(Vec<String>, Arc<ClientEndpoint>)>>,
     /// An open connection to each peer, by its endpoint id.
-    bridges: tokio::sync::Mutex<HashMap<String, Arc<Bridge>>>,
+    bridges: tokio::sync::Mutex<HashMap<String, CachedBridge>>,
+    /// Short-lived cache of probed descriptors keyed by peer key.
+    descriptors: Mutex<HashMap<String, (String, Descriptor, Instant)>>,
 }
+
+static LINKS: OnceLock<PeerLinks> = OnceLock::new();
 
 /// The server's links, opened on first use.
 pub fn links(state: &AppState) -> Result<&'static PeerLinks, Failure> {
-    static LINKS: OnceLock<PeerLinks> = OnceLock::new();
     if let Some(links) = LINKS.get() {
         return Ok(links);
     }
@@ -246,8 +264,30 @@ pub fn links(state: &AppState) -> Result<&'static PeerLinks, Failure> {
         file: state.paths.userdata.join("peer-links.json"),
         key,
         write: Mutex::new(()),
+        endpoint: Default::default(),
         bridges: Default::default(),
+        descriptors: Default::default(),
     }))
+}
+
+/// Stops all cached peer-link bridges on server shutdown.
+pub async fn shutdown_all() {
+    let Some(links) = LINKS.get() else {
+        return;
+    };
+    let drained: Vec<CachedBridge> = links
+        .bridges
+        .lock()
+        .await
+        .drain()
+        .map(|(_, entry)| entry)
+        .collect();
+    for entry in drained {
+        if let Ok(bridge) = Arc::try_unwrap(entry.bridge) {
+            bridge.stop().await;
+        }
+    }
+    links.endpoint.lock().await.take();
 }
 
 /// Whether the Linked environments beta (Settings → Labs) is on here.
@@ -295,7 +335,9 @@ impl PeerLinks {
     }
 
     fn write_all(&self, rows: &[Stored]) -> Result<(), Failure> {
-        let tmp = self.file.with_extension("json.tmp");
+        let tmp = self
+            .file
+            .with_extension(format!("json.{}.tmp", crate::util::new_uuid()));
         crate::remote::write_private(&tmp, &serde_json::to_vec_pretty(rows).map_err(storage)?)
             .map_err(storage)?;
         std::fs::rename(&tmp, &self.file).map_err(storage)
@@ -321,29 +363,55 @@ impl PeerLinks {
             .find(|r| r.link.environment_id == environment_id))
     }
 
-    /// The loopback origin of an open connection to `address`'s peer, dialled
-    /// within `timeout` when there is none. The map is not held while dialling,
-    /// so one silent peer never holds up the others.
+    async fn shared_endpoint(&self, relays: &[String]) -> Result<Arc<ClientEndpoint>, Failure> {
+        let mut guard = self.endpoint.lock().await;
+        if let Some((saved_relays, endpoint)) = guard.as_ref()
+            && saved_relays == relays
+        {
+            return Ok(endpoint.clone());
+        }
+        let network =
+            crate::remote::network(relays).map_err(|e| error(PeerLinkReason::Unreachable, e))?;
+        let endpoint = Arc::new(
+            ClientEndpoint::bind(self.key.clone(), network)
+                .await
+                .map_err(|e| error(PeerLinkReason::Unreachable, e.to_string()))?,
+        );
+        *guard = Some((relays.to_vec(), endpoint.clone()));
+        Ok(endpoint)
+    }
+
+    /// The loopback origin of an open connection to `address`'s peer, sharing
+    /// one `ClientEndpoint` across all peers and refreshing when the ticket or
+    /// relay configuration changes.
     async fn origin(
         &self,
         state: &AppState,
         address: &Address,
         timeout: Duration,
     ) -> Result<String, Failure> {
-        if let Some(bridge) = self
-            .bridges
-            .lock()
-            .await
-            .get(&address.key)
-            .filter(|b| b.status().listening)
+        let relays = state.remote.settings().relays;
+        let ticket_str = address.ticket.encode_string();
         {
-            return Ok(format!("http://127.0.0.1:{}", bridge.port()));
+            let mut bridges = self.bridges.lock().await;
+            let now = Instant::now();
+            bridges.retain(|_, entry| {
+                entry.bridge.status().listening
+                    && now.duration_since(entry.last_used) < BRIDGE_IDLE_TTL
+            });
+            if let Some(entry) = bridges.get_mut(&address.key)
+                && entry.ticket == ticket_str
+                && entry.relays == relays
+                && entry.bridge.status().listening
+            {
+                entry.last_used = now;
+                return Ok(format!("http://127.0.0.1:{}", entry.bridge.port()));
+            }
         }
-        let network = crate::remote::network(&state.remote.settings().relays)
-            .map_err(|e| error(PeerLinkReason::Unreachable, e))?;
+        let endpoint = self.shared_endpoint(&relays).await?;
         let started = tokio::time::timeout(
             timeout,
-            Bridge::start(self.key.clone(), network, address.ticket.clone(), 0),
+            Bridge::start_on(&endpoint, address.ticket.clone(), 0),
         )
         .await;
         let bridge = match started {
@@ -365,27 +433,41 @@ impl PeerLinks {
                 ));
             }
         };
-        // A dial that raced this one may have won: its connection is kept, this one dropped.
         let mut bridges = self.bridges.lock().await;
-        let kept = match bridges.get(&address.key).filter(|b| b.status().listening) {
-            Some(other) => other.clone(),
+        let kept = match bridges.get(&address.key).filter(|entry| {
+            entry.ticket == ticket_str && entry.relays == relays && entry.bridge.status().listening
+        }) {
+            Some(other) => other.bridge.clone(),
             None => {
-                bridges.insert(address.key.clone(), bridge.clone());
+                bridges.insert(
+                    address.key.clone(),
+                    CachedBridge {
+                        ticket: ticket_str,
+                        relays,
+                        bridge: bridge.clone(),
+                        last_used: Instant::now(),
+                    },
+                );
                 bridge
             }
         };
         Ok(format!("http://127.0.0.1:{}", kept.port()))
     }
 
-    /// The environment answering at `address` (`probe`).
+    /// The environment answering at `address` (`probe`). The dial and descriptor
+    /// read share a single `timeout` budget.
     async fn probe(
         &self,
         state: &AppState,
         address: &Address,
         timeout: Duration,
     ) -> Result<(String, Descriptor), Failure> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let origin = self.origin(state, address, timeout).await?;
-        let answer = tokio::time::timeout(timeout, async {
+        let remaining = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(Duration::from_millis(500));
+        let answer = tokio::time::timeout(remaining, async {
             crate::wire::environment::asked(&http(), &origin)
                 .await?
                 .error_for_status()?
@@ -394,7 +476,13 @@ impl PeerLinks {
         })
         .await;
         match answer {
-            Ok(Ok(descriptor)) => Ok((origin, descriptor)),
+            Ok(Ok(descriptor)) => {
+                crate::util::locked(&self.descriptors).insert(
+                    address.key.clone(),
+                    (origin.clone(), descriptor.clone(), Instant::now()),
+                );
+                Ok((origin, descriptor))
+            }
             Ok(Err(e)) if e.is_decode() || e.is_status() => Err(error(
                 PeerLinkReason::NotAT3Environment,
                 format!(
@@ -721,7 +809,7 @@ impl PeerLinks {
             .await;
             let now = iso_from_millis(now_millis());
             let (label, environment_id) = (peer.label.clone(), link.environment_id.clone());
-            return match session {
+            match session {
                 Ok(Ok(s)) if s.authenticated => {
                     link.label = label.clone();
                     link.last_reached_at = Some(now.clone());
@@ -731,10 +819,10 @@ impl PeerLinks {
                         l.last_reached_at = Some(now);
                         l.last_error = None;
                     });
-                    Summary {
+                    return Summary {
                         link,
                         status: Status::Reachable,
-                    }
+                    };
                 }
                 // The peer signed the link out: only a new code brings it back.
                 Ok(Ok(_)) => {
@@ -749,16 +837,14 @@ impl PeerLinks {
                         l.last_error = Some(message);
                         l.expires_at = now;
                     });
-                    Summary {
+                    return Summary {
                         link,
                         status: Status::Expired,
-                    }
+                    };
                 }
-                _ => Summary {
-                    link,
-                    status: Status::Unreachable,
-                },
-            };
+                // Try any remaining alternate URL before giving up.
+                _ => continue,
+            }
         }
         Summary {
             link,
@@ -818,6 +904,27 @@ impl PeerLinks {
             ));
         };
         for a in link.urls.iter().filter_map(|u| address(u).ok()) {
+            // Fast path: reuse a recently probed origin descriptor if its bridge is still live.
+            let cached = {
+                let live_origin = self
+                    .bridges
+                    .lock()
+                    .await
+                    .get(&a.key)
+                    .filter(|entry| entry.bridge.status().listening)
+                    .map(|entry| format!("http://127.0.0.1:{}", entry.bridge.port()));
+                live_origin.and_then(|origin| {
+                    let descs = crate::util::locked(&self.descriptors);
+                    let (cached_origin, desc, at) = descs.get(&a.key)?;
+                    (cached_origin == &origin
+                        && at.elapsed() < PROBE_CACHE_TTL
+                        && desc.environment_id == link.environment_id)
+                        .then_some(origin)
+                })
+            };
+            if let Some(origin) = cached {
+                return Ok((link, origin, token));
+            }
             if let Ok((origin, peer)) = self.probe(state, &a, PROBE_TIMEOUT).await
                 && peer.environment_id == link.environment_id
             {

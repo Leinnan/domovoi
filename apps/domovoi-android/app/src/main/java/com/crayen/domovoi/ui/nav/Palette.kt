@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FindInPage
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
+import com.crayen.domovoi.ui.common.BotPicture
 import com.crayen.domovoi.ui.theme.Mono
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.Icon
@@ -252,7 +253,9 @@ private fun PaletteItemRow(item: PaletteItemView, highlighted: Boolean, onClick:
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Space.m),
     ) {
-        Icon(kindIcon(item.kind), null, tint = if (highlighted) content else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+        val look = item.itemLook
+        if (look != null) BotPicture(look, false, 22.dp)
+        else Icon(kindIcon(item.kind), null, tint = if (highlighted) content else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
         Column(Modifier.weight(1f)) {
             Text(item.title, style = if (item.kind == "match") MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge, fontFamily = if (item.kind == "match") Mono else null, color = content, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (item.subtitle.isNotEmpty()) {

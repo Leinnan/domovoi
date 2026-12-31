@@ -86,6 +86,7 @@ import androidx.compose.material.icons.outlined.MergeType
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.UnfoldLess
 import androidx.compose.material.icons.outlined.UnfoldMore
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material.icons.filled.Check
@@ -185,37 +186,130 @@ private fun DiffBody(core: Core, nav: Navigator?, listState: LazyListState, bott
     val panel by core.view.panel.watch()
     val threadId by core.view.threadId.watch()
     val diff = panel.diff
+    var filter by rememberSaveable { mutableStateOf(diff.filter) }
+    var wraps by rememberSaveable { mutableStateOf(false) }
+    // The core dropped the filter (another thread or folder): so does the field.
+    LaunchedEffect(diff.filter) { if (diff.filter.isEmpty()) filter = "" }
+    // Full context is read from the files themselves, which a turn's diff is not.
+    val canExpandContext = diff.selectedSource == "working" || diff.selectedSource == "branch"
     LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = bottom + Space.xl)) {
         if (diff.sources.size > 1) item("sources") {
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = Space.l, vertical = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
                 diff.sources.forEach { s -> FilterChip(selected = s.value == diff.selectedSource, onClick = { core.update(Event.SelectDiffSource(s.value)) }, label = { Text(s.label) }) }
             }
         }
+        // Kept with nothing listed while a filter or hidden whitespace may be why.
+        if (diff.totalFiles > 0u || diff.filter.isNotEmpty() || diff.ignoreWhitespace) item("controls") {
+            Column(Modifier.padding(horizontal = Space.l), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
+                OutlinedTextField(
+                    value = filter, onValueChange = { filter = it; core.update(Event.SetDiffFilter(it)) },
+                    placeholder = { Text("Filter files") }, leadingIcon = { Icon(Icons.Outlined.Search, null) }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    Text(
+                        "${diff.totalFiles} ${if (diff.totalFiles == 1u) "file" else "files"} · +${diff.totalAdditions} −${diff.totalDeletions}",
+                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (diff.refreshing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    FilterChip(
+                        selected = wraps,
+                        onClick = { wraps = !wraps },
+                        label = { Text("Wrap") },
+                    )
+                    FilterChip(
+                        selected = diff.ignoreWhitespace,
+                        onClick = { core.update(Event.ToggleDiffIgnoreWhitespace) },
+                        label = { Text("Hide whitespace") },
+                    )
+                    if (diff.files.isNotEmpty()) {
+                        val anyCollapsed = diff.files.any { !it.expanded }
+                        IconButton(onClick = { core.update(Event.SetAllDiffFilesExpanded(anyCollapsed)) }) {
+                            Icon(
+                                if (anyCollapsed) Icons.Outlined.UnfoldMore else Icons.Outlined.UnfoldLess,
+                                if (anyCollapsed) "Expand all files" else "Collapse all files",
+                            )
+                        }
+                    }
+                }
+            }
+        }
         when {
             diff.loading && diff.files.isEmpty() -> item("loading") { Box(Modifier.fillMaxWidth().padding(Space.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
             diff.error != null -> item("error") { EmptyState(Icons.Outlined.Warning, "Couldn't load the changes", diff.error) }
+            diff.files.isEmpty() && diff.filter.isNotEmpty() -> item("none") { EmptyState(Icons.Outlined.Search, "No results", "No changed file matches “${diff.filter}”.") }
             diff.files.isEmpty() -> item("none") { EmptyState(Icons.Outlined.CheckCircle, "No changes") }
         }
-        items(diff.files, key = { it.path }) { file ->
-            var open by rememberSaveable(file.path) { mutableStateOf(diff.files.size <= 3) }
+        items(diff.files, key = { it.path }) { entry ->
+            val open = entry.expanded
             Column(Modifier.padding(horizontal = Space.m, vertical = Space.xs)) {
                 Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium) {
                     Column {
                         Row(
-                            Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = if (open) "Hide the changes" else "Show the changes") { open = !open }.padding(horizontal = Space.m, vertical = Space.m),
+                            Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = if (open) "Hide the changes" else "Show the changes") {
+                                core.update(Event.SetDiffFileExpanded(entry.path, !open))
+                            }.padding(horizontal = Space.m, vertical = Space.m),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s),
                         ) {
                             Icon(Icons.Outlined.ChevronRight, null, modifier = Modifier.size(18.dp).rotate(if (open) 90f else 0f))
-                            // The counts in words ("3 added, 1 removed", not "+3 −1").
-                            DiffFileHeader(file, Modifier.weight(1f).clearAndSetSemantics { contentDescription = diffFileSpoken(file) })
+                            val shown = entry.file
+                            if (shown != null) {
+                                DiffFileHeader(shown, Modifier.weight(1f).clearAndSetSemantics { contentDescription = diffFileSpoken(shown) })
+                            } else {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        entry.oldPath?.let { "$it → ${entry.path}" } ?: entry.path,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        "+${entry.additions} −${entry.deletions}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            if (entry.loading) {
+                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            }
                         }
                         AnimatedVisibility(open) {
                             Box(Modifier.padding(start = Space.s, end = Space.s, bottom = Space.s)) {
-                                DiffFileBody(file, onLine = if (threadId == null) null else { text ->
-                                    // Quoted into the thread's message, which opens again.
-                                    core.update(Event.AppendToDraft(text))
-                                    nav?.back()
-                                })
+                                val shown = entry.file
+                                when {
+                                    entry.error != null -> Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(Space.s),
+                                    ) {
+                                        Text(entry.error!!, color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
+                                        TextButton(onClick = { core.update(Event.ReloadDiffFile(entry.path)) }) { Text("Retry") }
+                                    }
+                                    shown == null -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                                    else -> Column {
+                                        DiffFileBody(
+                                            shown,
+                                            onLine = if (threadId == null) null else { text ->
+                                                // Quoted into the thread's message, which opens again.
+                                                core.update(Event.AppendToDraft(text))
+                                                nav?.back()
+                                            },
+                                            wraps = wraps,
+                                            onFetchLfs = { core.update(Event.FetchLfsObject(entry.path)) },
+                                            onOpenInFiles = {
+                                                core.update(Event.SelectFilesMode(FilesMode.ALLFILES))
+                                                core.update(Event.OpenFile(entry.path))
+                                            },
+                                        )
+                                        if (entry.truncated) Text("This file's diff was truncated.", style = MaterialTheme.typography.bodySmall, color = LocalTints.current.caution)
+                                        if (canExpandContext && !entry.expandedContext) {
+                                            TextButton(onClick = { core.update(Event.ExpandDiffFileContext(entry.path)) }, enabled = !entry.expandingContext) {
+                                                Text(if (entry.expandingContext) "Expanding context…" else "Show full context")
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -235,6 +329,9 @@ private fun FilesToolScreen(core: Core, nav: Navigator?, onBack: (() -> Unit)?, 
     val mode = panel.filesMode
     val files = panel.files
     var query by rememberSaveable { mutableStateOf(files.query) }
+    // Another folder starts with no search.
+    LaunchedEffect(files.root) { query = files.query }
+    var menu by remember { mutableStateOf(false) }
     var previewing by remember { mutableStateOf<String?>(null) }
     val diffList = rememberLazyListState()
     val filesList = rememberLazyListState()
@@ -254,9 +351,22 @@ private fun FilesToolScreen(core: Core, nav: Navigator?, onBack: (() -> Unit)?, 
     }
     ToolScaffold("Files", onBack, actions = {
         IconButton(onClick = {
-            if (mode == FilesMode.CHANGES) core.update(Event.SelectDiffSource(panel.diff.selectedSource))
-            else core.update(Event.ShowPanel("files"))
+            core.update(if (mode == FilesMode.CHANGES) Event.RefreshDiff else Event.RefreshFiles)
         }) { Icon(Icons.Outlined.Refresh, "Refresh") }
+        if (mode == FilesMode.ALLFILES) Box {
+            IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "File tree actions") }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(
+                    text = { Text("Collapse all folders") }, leadingIcon = { Icon(Icons.Outlined.UnfoldLess, null) },
+                    onClick = { menu = false; core.update(Event.CollapseAllDirectories) },
+                )
+                DropdownMenuItem(
+                    text = { Text("Show ignored files") },
+                    trailingIcon = { if (files.showIgnored) Icon(Icons.Filled.Check, "On") },
+                    onClick = { menu = false; core.update(Event.SetShowIgnoredFiles(!files.showIgnored)) },
+                )
+            }
+        }
     }) { padding ->
         Column(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding())) {
             Row(Modifier.padding(horizontal = Space.l, vertical = Space.s), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
@@ -280,7 +390,8 @@ private fun FilesToolScreen(core: Core, nav: Navigator?, onBack: (() -> Unit)?, 
     files.preview?.takeIf { it.path == previewing }?.let { preview ->
         FilePreviewSheet(
             preview,
-            save = { text -> core.update(Event.SaveFile(preview.path, text)) },
+            save = { text, base -> core.update(Event.SaveFile(preview.path, text, base)) },
+            reload = { core.update(Event.OpenFile(preview.path)) },
             fetchLfs = { core.update(Event.FetchLfsObject(preview.path)) },
             ask = mention?.let { add -> { add(preview.path); previewing = null } },
         ) { previewing = null }
@@ -307,14 +418,15 @@ private fun FilesBody(
             modifier = Modifier.fillMaxWidth().padding(horizontal = Space.l, vertical = Space.s),
         )
         val list = if (query.isNotEmpty()) files.results else files.entries
-        if (files.loading && list.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (files.loading && list.isEmpty() || files.refreshing) LinearProgressIndicator(Modifier.fillMaxWidth())
         // Nothing to list: say whether the folder is empty, the search found nothing, or the server is away.
         if (list.isEmpty() && !files.loading) {
             if (query.isEmpty()) EmptyState(Icons.Outlined.Folder, "No files", if (connection.state == "connected") "This folder is empty." else "Not connected to the server.")
             else EmptyState(Icons.Outlined.Search, "No results", "Nothing matches “$query”.")
         }
+        val modified = remember(files.modifiedPaths) { files.modifiedPaths.toHashSet() }
         LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = bottom + Space.xl)) {
-            items(list, key = { it.path }) { entry -> FileRow(entry, flat = query.isNotEmpty(), mention = mention) {
+            items(list, key = { it.path }) { entry -> FileRow(entry, flat = query.isNotEmpty(), modified = entry.path in modified, mention = mention) {
                 if (entry.directory) core.update(Event.ToggleDirectory(entry.path)) else { onPreview(entry.path); core.update(Event.OpenFile(entry.path)) }
             } }
             // More coming into a tree already shown (a folder opening).
@@ -341,7 +453,7 @@ fun FilesScreen(core: Core, nav: Navigator? = null, onBack: (() -> Unit)?) {
  * editor with Save and Cancel. Leaving with unsaved changes asks first.
  */
 @Composable
-private fun FilePreviewSheet(preview: FilePreviewView, save: (String) -> Unit, fetchLfs: () -> Unit, ask: (() -> Unit)?, onDismiss: () -> Unit) {
+private fun FilePreviewSheet(preview: FilePreviewView, save: (String, String?) -> Unit, reload: () -> Unit, fetchLfs: () -> Unit, ask: (() -> Unit)?, onDismiss: () -> Unit) {
     val imageUrl = preview.imageUrl
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
@@ -350,10 +462,17 @@ private fun FilePreviewSheet(preview: FilePreviewView, save: (String) -> Unit, f
     var wraps by remember { mutableStateOf(prefs.getBoolean("file_preview_wraps", false)) }
     var viewing by remember(preview.path) { mutableStateOf(false) }
     var editing by remember(preview.path) { mutableStateOf<TextFieldValue?>(null) }
+    // What the edit began from, and the text sent to be saved until the preview shows it.
+    var editBase by remember(preview.path) { mutableStateOf("") }
+    var saving by remember(preview.path) { mutableStateOf<String?>(null) }
     var askDiscard by remember { mutableStateOf(false) }
     // The sheet was being closed when it asked: discarding closes it too.
     var closeAfterDiscard by remember { mutableStateOf(false) }
-    val dirty = editing?.let { it.text != preview.text } == true
+    val dirty = editing?.let { it.text != editBase } == true
+    // Saved: the preview comes back with the new text.
+    LaunchedEffect(preview.text) {
+        if (saving != null && preview.text == saving) { editing = null; saving = null }
+    }
     val currentDirty by rememberUpdatedState(dirty)
     val scope = rememberCoroutineScope()
     val sheet = rememberModalBottomSheetState(confirmValueChange = { value ->
@@ -367,9 +486,11 @@ private fun FilePreviewSheet(preview: FilePreviewView, save: (String) -> Unit, f
                 val edit = editing
                 if (edit != null) {
                     TextButton(onClick = { if (dirty) { closeAfterDiscard = false; askDiscard = true } else editing = null }) { Text("Cancel") }
-                    Button(onClick = { save(edit.text); editing = null }, enabled = dirty) { Text("Save") }
+                    Button(onClick = { saving = edit.text; save(edit.text, editBase) }, enabled = dirty) { Text("Save") }
                 } else if (preview.editable && !preview.loading && preview.error == null) {
                     FilledTonalButton(onClick = {
+                        editBase = preview.text
+                        saving = null
                         editing = TextFieldValue(preview.text)
                         scope.launch { sheet.expand() }
                     }) {
@@ -408,6 +529,14 @@ private fun FilePreviewSheet(preview: FilePreviewView, save: (String) -> Unit, f
                 Spacer(Modifier.height(Space.s))
             }
             val edit = editing
+            // Only after a save from this edit; an older refusal says nothing about it.
+            if (edit != null && preview.saveConflict && saving != null) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    Text("Changed on disk. Not saved.", style = MaterialTheme.typography.bodySmall, color = LocalTints.current.caution, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { editing = null; saving = null; reload() }) { Text("Reload") }
+                    TextButton(onClick = { saving = edit.text; save(edit.text, null) }) { Text("Overwrite", color = MaterialTheme.colorScheme.error) }
+                }
+            }
             when {
                 edit != null -> OutlinedTextField(
                     value = edit, onValueChange = { editing = it },
@@ -501,7 +630,7 @@ private fun LfsCard(lfs: LfsView, fetch: () -> Unit) {
 }
 
 @Composable
-private fun FileRow(entry: FileEntryView, flat: Boolean, mention: ((String) -> Unit)?, onClick: () -> Unit) {
+private fun FileRow(entry: FileEntryView, flat: Boolean, modified: Boolean, mention: ((String) -> Unit)?, onClick: () -> Unit) {
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
     Box {
@@ -529,11 +658,15 @@ private fun FileRow(entry: FileEntryView, flat: Boolean, mention: ((String) -> U
         Text(
             shown, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.StartEllipsis,
             color = if (entry.ignored) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface,
-            // The name with its kind, which the icon and the grey show: "src, folder", "notes.txt, file, ignored by git".
-            modifier = Modifier.clearAndSetSemantics {
-                contentDescription = listOfNotNull(shown, if (entry.directory) "folder" else "file", if (entry.ignored) "ignored by git" else null).joinToString(", ")
+            // The name with its kind, which the icon, the grey and the dot show: "src, folder", "notes.txt, file, ignored by git".
+            modifier = Modifier.weight(1f, fill = false).clearAndSetSemantics {
+                contentDescription = listOfNotNull(
+                    shown, if (entry.directory) "folder" else "file",
+                    if (entry.ignored) "ignored by git" else null, if (modified) "modified" else null,
+                ).joinToString(", ")
             },
         )
+        if (modified) Box(Modifier.size(6.dp).background(LocalTints.current.caution, CircleShape))
     }
     }
 }
@@ -674,16 +807,36 @@ fun GitScreen(
                                 },
                             )
                         }
+                        var gitWraps by rememberSaveable { mutableStateOf(false) }
                         SectionHeader(
                             if (hasChanges) "${git.changedFiles.size} changed · +${git.insertions} −${git.deletions}" else "Changes",
                             Modifier.clearAndSetSemantics {
                                 contentDescription = if (hasChanges) "${git.changedFiles.size} changed, ${git.insertions} added, ${git.deletions} removed" else "Changes"
                                 heading()
                             },
+                            trailing = if (!hasChanges) null else {
+                                {
+                                    FilterChip(
+                                        selected = gitWraps,
+                                        onClick = { gitWraps = !gitWraps },
+                                        label = { Text("Wrap") },
+                                    )
+                                }
+                            },
                         )
                         if (!hasChanges) Text("Working tree clean", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Space.l, vertical = Space.s))
+                        val diffsByPath = remember(git.fileDiffs) { git.fileDiffs.associateBy { it.path } }
                         git.changedFiles.forEach { file ->
-                            GitChangedFile(file, git.fileDiffs.firstOrNull { it.path == file.path }, core::update)
+                            GitChangedFile(
+                                file,
+                                diffsByPath[file.path],
+                                core::update,
+                                wraps = gitWraps,
+                                onOpenInFiles = {
+                                    core.update(Event.SelectFilesMode(FilesMode.ALLFILES))
+                                    core.update(Event.OpenFile(file.path))
+                                },
+                            )
                         }
                         // Also with a clean tree while there is something to say about the last commit.
                         if (hasChanges || commit.commitGenerating != null || commit.commitError != null) {
@@ -730,7 +883,24 @@ fun GitScreen(
                             }
                         })
                         if (git.worktrees.isEmpty()) Text("No other worktrees", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Space.l, vertical = Space.s))
-                        git.worktrees.forEach { wt -> WorktreeRow(wt, enabled = !git.busy) { force -> removing = wt to force } }
+                        git.worktrees.forEach { wt ->
+                            WorktreeRow(
+                                wt = wt,
+                                enabled = !git.busy,
+                                newThread = {
+                                    val pid = core.view.threadChrome.value?.projectId ?: core.view.sidebar.value.selectedProjectId
+                                    if (pid != null) {
+                                        core.update(Event.NewThreadInWorktree(pid, wt.path, wt.branch.takeIf { it.isNotEmpty() && !wt.detached }))
+                                    }
+                                },
+                                moveHere = {
+                                    core.view.threadChrome.value?.id?.let { tid ->
+                                        core.update(Event.MoveThreadToWorktree(tid, wt.path))
+                                    }
+                                },
+                                remove = { force -> removing = wt to force },
+                            )
+                        }
                         if (git.busy || git.progress.isNotEmpty() || git.error != null) {
                             Column(Modifier.padding(Space.l), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
                                 if (git.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -811,7 +981,13 @@ fun GitScreen(
  * (`GitChangedFileRow`).
  */
 @Composable
-internal fun GitChangedFile(file: ChangedFileView, diff: GitFileDiffView?, send: (Event) -> Unit) {
+internal fun GitChangedFile(
+    file: ChangedFileView,
+    diff: GitFileDiffView?,
+    send: (Event) -> Unit,
+    wraps: Boolean = false,
+    onOpenInFiles: (() -> Unit)? = null,
+) {
     val tints = LocalTints.current
     val open = diff?.expanded == true
     Column {
@@ -836,13 +1012,25 @@ internal fun GitChangedFile(file: ChangedFileView, diff: GitFileDiffView?, send:
             }
         }
         if (open) Column(Modifier.padding(start = Space.l, end = Space.l, bottom = Space.s), verticalArrangement = Arrangement.spacedBy(Space.xs)) {
-            GitFileChange(diff) { send(Event.ReloadGitFileDiff(file.path)) }
+            GitFileChange(
+                diff,
+                wraps = wraps,
+                onFetchLfs = { send(Event.FetchLfsObject(file.path)) },
+                onOpenInFiles = onOpenInFiles,
+                retry = { send(Event.ReloadGitFileDiff(file.path)) },
+            )
         }
     }
 }
 
 @Composable
-private fun GitFileChange(diff: GitFileDiffView, retry: () -> Unit) {
+private fun GitFileChange(
+    diff: GitFileDiffView,
+    wraps: Boolean = false,
+    onFetchLfs: (() -> Unit)? = null,
+    onOpenInFiles: (() -> Unit)? = null,
+    retry: () -> Unit,
+) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
     val shown = diff.file
@@ -856,7 +1044,12 @@ private fun GitFileChange(diff: GitFileDiffView, retry: () -> Unit) {
             Text(error, style = small, color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
             TextButton(onClick = retry) { Text("Retry") }
         }
-        shown != null && shown.hunks.isNotEmpty() -> DiffFileBody(shown)
+        shown != null && (shown.hunks.isNotEmpty() || shown.images != null) -> DiffFileBody(
+            shown,
+            wraps = wraps,
+            onFetchLfs = onFetchLfs,
+            onOpenInFiles = onOpenInFiles,
+        )
         shown != null && !diff.truncated -> Text(
             when (shown.change) {
                 DiffChangeKind.BINARY -> "Binary file: its contents have no text diff."
@@ -885,17 +1078,28 @@ private fun scriptIcon(icon: String) = when (icon) {
     else -> Icons.Outlined.PlayCircle
 }
 
-/** A worktree: its branch, folder and threads; the menu removes it (or forces it). */
+/** A worktree: its branch, folder and threads; the menu opens/moves threads or removes it. */
 @Composable
-private fun WorktreeRow(wt: WorktreeView, enabled: Boolean, remove: (force: Boolean) -> Unit) {
+private fun WorktreeRow(
+    wt: WorktreeView,
+    enabled: Boolean,
+    newThread: () -> Unit,
+    moveHere: () -> Unit,
+    remove: (force: Boolean) -> Unit,
+) {
     var menu by remember { mutableStateOf(false) }
     ListItem(
         headlineContent = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                Text(wt.branch.ifEmpty { "detached" }, fontFamily = Mono, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                Text(if (wt.branch.isEmpty() || wt.detached) "detached" else wt.branch, fontFamily = Mono, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 if (wt.current) {
                     Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.small) {
                         Text("This thread", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer, modifier = Modifier.padding(horizontal = Space.xs))
+                    }
+                }
+                if (wt.missing) {
+                    Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.small) {
+                        Text("Missing", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(horizontal = Space.xs))
                     }
                 }
             }
@@ -912,8 +1116,14 @@ private fun WorktreeRow(wt: WorktreeView, enabled: Boolean, remove: (force: Bool
         modifier = Modifier.semantics(mergeDescendants = true) {},
         trailingContent = {
             Box {
-                IconButton(onClick = { menu = true }, enabled = enabled) { Icon(Icons.Outlined.MoreVert, "Actions for worktree ${wt.branch.ifEmpty { "detached" }}") }
+                IconButton(onClick = { menu = true }, enabled = enabled) { Icon(Icons.Outlined.MoreVert, "Actions for worktree ${if (wt.branch.isEmpty() || wt.detached) "detached" else wt.branch}") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    if (!wt.missing) {
+                        DropdownMenuItem(text = { Text("New thread here") }, leadingIcon = { Icon(Icons.Outlined.Add, null) }, onClick = { menu = false; newThread() })
+                        if (!wt.current) {
+                            DropdownMenuItem(text = { Text("Move thread here") }, leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) }, onClick = { menu = false; moveHere() })
+                        }
+                    }
                     DropdownMenuItem(text = { Text("Remove") }, leadingIcon = { Icon(Icons.Outlined.Delete, null) }, enabled = !wt.current, onClick = { menu = false; remove(false) })
                     DropdownMenuItem(
                         text = { Text("Force remove", color = MaterialTheme.colorScheme.error) },
@@ -1730,7 +1940,7 @@ private fun PullRequestDetail(core: Core, pr: com.crayen.domovoi.app.PullRequest
                                 }
                                 if (expanded) {
                                     HorizontalDivider()
-                                    if (file.hunks.isEmpty()) Text("No text diff available", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(Space.m))
+                                    if (file.hunks.isEmpty() && file.images == null) Text("No text diff available", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(Space.m))
                                     else com.crayen.domovoi.ui.thread.DiffFileBody(file)
                                 }
                             }
@@ -2156,10 +2366,77 @@ fun IssuesScreen(
         val project = prs.projectId?.takeIf { it.isNotEmpty() } ?: page.issueProject ?: sidebar.selectedProjectId
         if (project != null && project != page.issueProject) core.update(Event.LoadIssues(project))
     }
+    // What is typed stays here until the server has taken it.
+    var composing by rememberSaveable { mutableStateOf(false) }
+    var title by rememberSaveable(page.issueProject) { mutableStateOf("") }
+    var body by rememberSaveable(page.issueProject) { mutableStateOf("") }
+    var template by rememberSaveable(page.issueProject) { mutableStateOf("") }
+    var comments by rememberSaveable { mutableStateOf(HashMap<String, String>()) }
+    var filed by rememberSaveable { mutableStateOf(page.issueCompose.filed.toLong()) }
+    var commented by rememberSaveable { mutableStateOf(page.issueWrite.commented.toLong()) }
+    LaunchedEffect(page.issueCompose.filed) {
+        if (filed != page.issueCompose.filed.toLong()) {
+            filed = page.issueCompose.filed.toLong()
+            composing = false
+            title = ""
+            body = ""
+            template = ""
+        }
+    }
+    LaunchedEffect(page.issueWrite.commented) {
+        if (commented != page.issueWrite.commented.toLong()) {
+            commented = page.issueWrite.commented.toLong()
+            comments = HashMap(comments).apply { remove(page.issueWrite.commentedIssue) }
+        }
+    }
+    if (composing) {
+        val form = page.issueCompose
+        AlertDialog(
+            onDismissRequest = { composing = false },
+            title = { Text("New Issue") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                    if (form.scopes.size > 1) {
+                        WorkChoice("Repository", form.scope, form.scopes.map { it to it }) {
+                            template = ""
+                            core.update(Event.NewIssue(it))
+                        }
+                    }
+                    if (form.loadingTemplates) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (form.templates.isNotEmpty()) {
+                        WorkChoice("Template", template, form.templates.map { it.key to it.name }) { key ->
+                            template = key
+                            form.templates.firstOrNull { it.key == key }?.let {
+                                title = it.title
+                                body = it.body
+                            }
+                        }
+                        form.templates.firstOrNull { it.key == template }?.about?.takeIf { it.isNotEmpty() }?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    OutlinedTextField(title, { title = it }, label = { Text("Title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(body, { body = it }, label = { Text("Description") }, minLines = 5, maxLines = 12, modifier = Modifier.fillMaxWidth())
+                    if (form.error.isNotEmpty()) Text(form.error, color = MaterialTheme.colorScheme.error)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { core.update(Event.CreateIssue(title, body, form.scope, template)) }, enabled = !form.sending && title.isNotBlank()) {
+                    Text(if (form.sending) "Creating…" else "Create")
+                }
+            },
+            dismissButton = { TextButton(onClick = { composing = false }) { Text("Cancel") } },
+        )
+    }
     ToolScaffold("Issues", onBack = if (selected != null) ({ showing = false }) else onBack, actions = {
         TextButton(onClick = openIntegrations) { Text("Integrations") }
         IconButton(onClick = { page.issueProject?.let { core.update(Event.LoadIssues(it)) } }, enabled = page.issueProject != null && !page.issuesLoading) {
             Icon(Icons.Outlined.Refresh, "Refresh")
+        }
+        if (page.issueCompose.available) {
+            IconButton(onClick = { core.update(Event.NewIssue(page.issueCompose.scope)); composing = true }) {
+                Icon(Icons.Outlined.Add, "New issue")
+            }
         }
     }) { padding ->
         WorkPanes(Modifier.padding(padding), selected != null, { showing = false }, list = {
@@ -2204,6 +2481,13 @@ fun IssuesScreen(
                     else { core.update(Event.SelectThread(thread)); nav.open(Screen.Thread(thread)) }
                 }) { Text(if (thread == null) "Start Thread" else "Open Thread") }
                 if (selected.issueUrl.isNotEmpty()) TextButton(onClick = { uri.openUri(selected.issueUrl) }) { Text(providerLink("", selected.issueUrl)) }
+                val write = page.issueWrite
+                if (write.states.isNotEmpty()) {
+                    WorkChoice("Change State", "", write.states.map { it.name to it.label }) {
+                        if (!write.sending) core.update(Event.SetIssueState(selected.issueId, it))
+                    }
+                }
+                if (write.error.isNotEmpty()) Text(write.error, color = MaterialTheme.colorScheme.error)
                 if (page.issueDetailLoading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 page.issueDetailError?.let {
                     Text(it)
@@ -2220,6 +2504,17 @@ fun IssuesScreen(
                     detail.commentsError?.let { Text(it) }
                     if (detail.comments.isEmpty()) Text("No comments")
                     WorkComments(detail.comments)
+                    if (page.issueWrite.canComment) {
+                        val draft = comments[selected.issueId].orEmpty()
+                        OutlinedTextField(
+                            draft, { comments = HashMap(comments).apply { put(selected.issueId, it) } },
+                            label = { Text("Comment") }, minLines = 3, modifier = Modifier.fillMaxWidth(),
+                        )
+                        Button(
+                            onClick = { core.update(Event.CommentOnIssue(selected.issueId, draft)) },
+                            enabled = !page.issueWrite.sending && draft.isNotBlank(),
+                        ) { Text("Comment") }
+                    }
                 }
             }
         })

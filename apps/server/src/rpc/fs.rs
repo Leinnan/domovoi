@@ -34,6 +34,18 @@ fn browse_error(input: &BrowseInput, message: &str, missing: bool) -> Failure {
 /// Lists directories under the parent of `partialPath` (or `partialPath` itself
 /// when it ends in `/`), filtered by the typed prefix, hidden entries excluded.
 async fn browse(_ctx: Arc<ConnCtx>, input: BrowseInput) -> Result<FilesystemBrowseResult, Failure> {
+    tokio::task::spawn_blocking(move || browse_blocking(input))
+        .await
+        .map_err(|e| Failure::Browse {
+            partial_path: String::new(),
+            message: e.to_string(),
+            cwd: None,
+            path_missing: None,
+            failure: Some(BrowseFailure::ReadDirectoryFailed),
+        })?
+}
+
+fn browse_blocking(input: BrowseInput) -> Result<FilesystemBrowseResult, Failure> {
     // A `\\?\C:\…` path takes no `/`, which the client may add.
     let expanded = crate::util::plain_path(Path::new(&crate::util::expand_home(
         &input.partial_path.replacen('~', "/HOME", 1),
@@ -129,60 +141,217 @@ async fn read_file(
         failure,
         message,
     };
-    let root = std::fs::canonicalize(&input.cwd)
-        .map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?;
-    let target = root.join(&input.relative_path);
-    let resolved = match std::fs::canonicalize(&target) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && input.allow_missing => {
-            return Ok(ProjectReadFileResult {
-                relative_path: input.relative_path,
-                contents: String::new(),
-                byte_length: 0,
-                truncated: false,
-                image_url: None,
-                exists: Some(false),
-                lfs: None,
-            });
+    let cwd = input.cwd.clone();
+    let rel = input.relative_path.clone();
+    let allow_missing = input.allow_missing;
+    let preview_images = input.preview_images;
+
+    // Single blocking open: resolve paths, read metadata + up to 1 KiB head once,
+    // and for ordinary non-image/non-LFS text files continue reading the SAME handle
+    // bounded to MAX_READ_BYTES + 1.
+    enum Opened {
+        Missing,
+        Ready {
+            byte_length: u64,
+            /// `None`: the file is binary.
+            contents: Option<String>,
+            truncated: bool,
+        },
+        NeedsPreview {
+            root: PathBuf,
+            resolved: PathBuf,
+            head: Vec<u8>,
+            pointer: Option<crate::lfs::Pointer>,
+            may_be_image: bool,
+            may_be_lfs_tracked: bool,
+        },
+    }
+
+    let opened = tokio::task::spawn_blocking(move || -> Result<Opened, (FileFailure, String)> {
+        use std::io::Read;
+        let root = std::fs::canonicalize(&cwd)
+            .map_err(|e| (FileFailure::OperationFailed, e.to_string()))?;
+        let target = root.join(&rel);
+        let resolved = match std::fs::canonicalize(&target) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing => {
+                return Ok(Opened::Missing);
+            }
+            Err(e) => return Err((FileFailure::OperationFailed, e.to_string())),
+        };
+        if !resolved.starts_with(&root) {
+            return Err((
+                FileFailure::ResolvedPathOutsideRoot,
+                "Path resolves outside the project.".into(),
+            ));
         }
-        Err(e) => return Err(err(FileFailure::OperationFailed, e.to_string())),
-    };
-    if !resolved.starts_with(&root) {
-        return Err(err(
-            FileFailure::ResolvedPathOutsideRoot,
-            "Path resolves outside the project.".into(),
-        ));
-    }
-    if !resolved.is_file() {
-        return Err(err(FileFailure::PathNotFile, "Not a file.".into()));
-    }
-    if input.preview_images
-        && let Some(preview) = read_preview(
-            &ctx.state.paths.userdata,
-            &root,
-            &resolved,
-            &input.relative_path,
-        )
-        .await
-        .map_err(|message| err(FileFailure::OperationFailed, message))?
-    {
-        return Ok(preview);
-    }
-    let bytes =
-        std::fs::read(&resolved).map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?;
-    let truncated = bytes.len() > MAX_READ_BYTES;
-    let slice = &bytes[..bytes.len().min(MAX_READ_BYTES)];
-    let contents = String::from_utf8(slice.to_vec())
-        .map_err(|_| err(FileFailure::BinaryFile, "Binary file.".into()))?;
-    Ok(ProjectReadFileResult {
-        relative_path: input.relative_path,
-        contents,
-        byte_length: bytes.len() as u64,
-        truncated,
-        image_url: None,
-        exists: Some(true),
-        lfs: None,
+        let meta = std::fs::metadata(&resolved)
+            .map_err(|e| (FileFailure::OperationFailed, e.to_string()))?;
+        if !meta.is_file() {
+            return Err((FileFailure::PathNotFile, "Not a file.".into()));
+        }
+        let mut file = std::fs::File::open(&resolved)
+            .map_err(|e| (FileFailure::OperationFailed, e.to_string()))?;
+        let mut head = Vec::with_capacity(crate::lfs::POINTER_LIMIT.min(meta.len() as usize));
+        (&mut file)
+            .take(crate::lfs::POINTER_LIMIT as u64)
+            .read_to_end(&mut head)
+            .map_err(|e| (FileFailure::OperationFailed, e.to_string()))?;
+
+        if preview_images {
+            let pointer = crate::lfs::parse_pointer(&head);
+            let may_be_image = crate::file_images::image_extension(Path::new(&rel)).is_some()
+                || domovoi_media::mime::sniff_mime(&head).is_some_and(|m| m.starts_with("image/"));
+            let directory = resolved.parent().unwrap_or(&root);
+            let may_be_lfs_tracked =
+                pointer.is_none() && crate::lfs::repo_may_use_lfs(&root, directory);
+            if pointer.is_some() || may_be_image || may_be_lfs_tracked {
+                return Ok(Opened::NeedsPreview {
+                    root,
+                    resolved,
+                    head,
+                    pointer,
+                    may_be_image,
+                    may_be_lfs_tracked,
+                });
+            }
+        }
+
+        let mut buf = head;
+        let remaining = (MAX_READ_BYTES as u64 + 1).saturating_sub(buf.len() as u64);
+        if remaining > 0 {
+            (&mut file)
+                .take(remaining)
+                .read_to_end(&mut buf)
+                .map_err(|e| (FileFailure::OperationFailed, e.to_string()))?;
+        }
+        let truncated = buf.len() > MAX_READ_BYTES;
+        let slice = &buf[..buf.len().min(MAX_READ_BYTES)];
+        match std::str::from_utf8(slice) {
+            Ok(text) => Ok(Opened::Ready {
+                byte_length: meta.len(),
+                contents: Some(text.to_owned()),
+                truncated,
+            }),
+            Err(_) => {
+                // If truncated mid-UTF-8 codepoint, trim up to 3 trailing bytes.
+                if truncated {
+                    let valid_up_to = std::str::from_utf8(slice)
+                        .err()
+                        .map(|e| e.valid_up_to())
+                        .unwrap_or(0);
+                    if slice.len() - valid_up_to <= 3
+                        && let Ok(text) = std::str::from_utf8(&slice[..valid_up_to])
+                    {
+                        return Ok(Opened::Ready {
+                            byte_length: meta.len(),
+                            contents: Some(text.to_owned()),
+                            truncated: true,
+                        });
+                    }
+                }
+                Ok(Opened::Ready {
+                    byte_length: meta.len(),
+                    contents: None,
+                    truncated,
+                })
+            }
+        }
     })
+    .await
+    .map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?
+    .map_err(|(f, m)| err(f, m))?;
+
+    match opened {
+        Opened::Missing => Ok(ProjectReadFileResult {
+            relative_path: input.relative_path,
+            contents: String::new(),
+            byte_length: 0,
+            truncated: false,
+            image_url: None,
+            exists: Some(false),
+            lfs: None,
+        }),
+        Opened::Ready {
+            byte_length,
+            contents,
+            truncated,
+        } => {
+            let Some(contents) = contents else {
+                return Err(err(FileFailure::BinaryFile, "Binary file.".into()));
+            };
+            Ok(ProjectReadFileResult {
+                relative_path: input.relative_path,
+                contents,
+                byte_length,
+                truncated,
+                image_url: None,
+                exists: Some(true),
+                lfs: None,
+            })
+        }
+        Opened::NeedsPreview {
+            root,
+            resolved,
+            head,
+            pointer,
+            may_be_image,
+            may_be_lfs_tracked,
+        } => {
+            if let Some(preview) = read_preview(
+                &ctx.state.paths.userdata,
+                &root,
+                &resolved,
+                &input.relative_path,
+                head,
+                pointer,
+                may_be_image,
+                may_be_lfs_tracked,
+            )
+            .await
+            .map_err(|message| err(FileFailure::OperationFailed, message))?
+            {
+                return Ok(preview);
+            }
+            // Image/LFS probe declined: bounded read on blocking pool.
+            let (contents, byte_length, truncated) =
+                tokio::task::spawn_blocking(move || read_text_bounded(&resolved))
+                    .await
+                    .map_err(|e| err(FileFailure::OperationFailed, e.to_string()))?
+                    .map_err(|(f, m)| err(f, m))?;
+            Ok(ProjectReadFileResult {
+                relative_path: input.relative_path,
+                contents,
+                byte_length,
+                truncated,
+                image_url: None,
+                exists: Some(true),
+                lfs: None,
+            })
+        }
+    }
+}
+
+fn read_text_bounded(resolved: &Path) -> Result<(String, u64, bool), (FileFailure, String)> {
+    use std::io::Read;
+    let meta =
+        std::fs::metadata(resolved).map_err(|e| (FileFailure::OperationFailed, e.to_string()))?;
+    let mut buf = Vec::with_capacity((MAX_READ_BYTES + 1).min(meta.len() as usize));
+    std::fs::File::open(resolved)
+        .map_err(|e| (FileFailure::OperationFailed, e.to_string()))?
+        .take(MAX_READ_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| (FileFailure::OperationFailed, e.to_string()))?;
+    let truncated = buf.len() > MAX_READ_BYTES;
+    let slice = &buf[..buf.len().min(MAX_READ_BYTES)];
+    let contents = match std::str::from_utf8(slice) {
+        Ok(text) => text.to_owned(),
+        Err(e) if truncated && slice.len() - e.valid_up_to() <= 3 => {
+            String::from_utf8_lossy(&slice[..e.valid_up_to()]).into_owned()
+        }
+        Err(_) => return Err((FileFailure::BinaryFile, "Binary file.".into())),
+    };
+    Ok((contents, meta.len(), truncated))
 }
 
 /// Text as `projects.readFile` gives it (at most 1 MiB); empty for a binary file.
@@ -197,21 +366,22 @@ fn text_of(bytes: &[u8]) -> (String, bool) {
 /// A `previewImages` read (Domovoi's clients): an image's link, and for a
 /// file kept in Git LFS its object (from the repository's cache) and state.
 /// `None`: an ordinary file, read as t3code reads it.
+#[expect(clippy::too_many_arguments)]
 async fn read_preview(
     userdata: &Path,
     root: &Path,
     resolved: &Path,
     relative_path: &str,
+    head: Vec<u8>,
+    pointer: Option<crate::lfs::Pointer>,
+    may_be_image: bool,
+    may_be_lfs_tracked: bool,
 ) -> Result<Option<ProjectReadFileResult>, String> {
     let directory = resolved.parent().unwrap_or(root);
     let name = resolved
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(relative_path);
-    let head = crate::lfs::head(resolved)
-        .await
-        .map_err(|e| e.to_string())?;
-    let pointer = crate::lfs::parse_pointer(&head);
     let reply = |contents: String,
                  byte_length: u64,
                  truncated: bool,
@@ -240,31 +410,35 @@ async fn read_preview(
             Some(lfs),
         )
     };
-    match crate::file_images::issue(userdata, root, resolved, relative_path).await {
-        Ok(Some(image)) => {
-            let lfs = if pointer.is_some() || crate::lfs::tracked(directory, name).await {
-                Some(ProjectFileLfs {
-                    oid: image.digest,
-                    size: image.byte_length,
-                    state: LfsObjectState::Cached,
-                })
-            } else {
-                None
-            };
-            return Ok(Some(reply(
-                String::new(),
-                image.byte_length,
-                false,
-                Some(image.url),
-                lfs,
-            )));
+    if may_be_image {
+        match crate::file_images::issue(userdata, root, resolved, relative_path).await {
+            Ok(Some(image)) => {
+                let lfs = if pointer.is_some()
+                    || (may_be_lfs_tracked && crate::lfs::tracked(directory, name).await)
+                {
+                    Some(ProjectFileLfs {
+                        oid: image.digest,
+                        size: image.byte_length,
+                        state: LfsObjectState::Cached,
+                    })
+                } else {
+                    None
+                };
+                return Ok(Some(reply(
+                    String::new(),
+                    image.byte_length,
+                    false,
+                    Some(image.url),
+                    lfs,
+                )));
+            }
+            Ok(None) => {}
+            Err(crate::file_images::ImageError::Lfs(state)) => {
+                let pointer = pointer.ok_or("The Git LFS pointer changed while it was read.")?;
+                return Ok(Some(unresolved(&pointer, state)));
+            }
+            Err(crate::file_images::ImageError::Message(message)) => return Err(message),
         }
-        Ok(None) => {}
-        Err(crate::file_images::ImageError::Lfs(state)) => {
-            let pointer = pointer.ok_or("The Git LFS pointer changed while it was read.")?;
-            return Ok(Some(unresolved(&pointer, state)));
-        }
-        Err(crate::file_images::ImageError::Message(message)) => return Err(message),
     }
     if let Some(pointer) = pointer {
         return Ok(Some(
@@ -284,7 +458,7 @@ async fn read_preview(
         ));
     }
     // Kept in LFS and checked out: the file is the object.
-    if crate::lfs::tracked(directory, name).await {
+    if may_be_lfs_tracked && crate::lfs::tracked(directory, name).await {
         let bytes = tokio::fs::read(resolved).await.map_err(|e| e.to_string())?;
         let (contents, truncated) = text_of(&bytes);
         let lfs = ProjectFileLfs {
@@ -534,13 +708,13 @@ async fn resolve_icons(
     ctx: Arc<ConnCtx>,
     input: ResolveIconsInput,
 ) -> Result<ResolveIconsResult, crate::attachments::Failure> {
-    let projects = ctx
-        .state
-        .store
-        .list_projects()
-        .map_err(|e| crate::attachments::Failure::AssetUrl {
-            message: format!("failed to list projects: {e}"),
-        })?;
+    let projects =
+        ctx.state
+            .store
+            .list_projects()
+            .map_err(|e| crate::attachments::Failure::AssetUrl {
+                message: format!("failed to list projects: {e}"),
+            })?;
     let filter: std::collections::HashSet<&str> =
         input.project_ids.iter().map(String::as_str).collect();
     let targets: Vec<_> = projects

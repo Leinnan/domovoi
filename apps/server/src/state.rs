@@ -50,6 +50,7 @@ impl Paths {
             home.join("remote.json"),
             home.join("remote").join("ticket"),
             userdata.join("attachment-signing-key"),
+            userdata.join("bots"),
         ]);
         paths
     }
@@ -182,6 +183,10 @@ pub struct AppState {
     pub pulse: Arc<tokio::sync::Notify>,
     /// The current status, for the status bar icon and status readers.
     pub status: tokio::sync::watch::Sender<crate::control::ServerStatus>,
+    /// Local-only in-memory connection diagnostics (zero external telemetry).
+    pub diagnostics: Arc<crate::diagnostics::Diagnostics>,
+    /// Shared native filesystem watcher and VCS status cache per workspace root.
+    pub watcher: Arc<crate::watcher::WorkspaceWatcher>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -217,6 +222,7 @@ impl AppState {
             thread_handoffs: Some(true),
             thread_moves: Some(true),
             agent_tools: Some(true),
+            mcp_sign_in: Some(true),
             observability: ServerObservability {
                 logs_directory_path: self.paths.logs.to_string_lossy().into_owned(),
                 local_tracing_enabled: crate::trace_writer::enabled(),

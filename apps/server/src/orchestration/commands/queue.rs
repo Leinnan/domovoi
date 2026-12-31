@@ -7,16 +7,16 @@ use super::{
     DispatchResult, Effect, Orchestrator, Refusal, driver_for_instance, is_active, now,
     provider_session_id, root_node_id,
 };
-use crate::orchestration::events::{Origin, Outline, enc};
+use crate::orchestration::events::{Origin, Outline};
 use crate::store::StoreError;
 use domovoi_model::typed::command::{
     QueueResume, QueuedMessagePromoteToSteer, QueuedRunCancel, QueuedRunEdit, QueuedRunReorder,
     QueuedRunStart,
 };
 use domovoi_model::typed::{
-    CommandId, ConversationMessage, EventBody, ExecutionNode, InputIntent, NodeStatus,
-    ProviderInstanceId, ProviderThread, ProviderThreadStatus, Run, RunId, RunStatus, ThreadId,
-    Timestamp,
+    CommandId, ConversationMessage, EventBody, ExecutionNode, InputIntent, InteractionMode,
+    NodeStatus, ProviderInstanceId, ProviderThread, ProviderThreadStatus, Run, RunId, RunStatus,
+    ThreadId, Timestamp,
 };
 
 /// The provider thread a run is given before the provider has one of its own
@@ -32,8 +32,8 @@ pub(super) fn placeholder_provider_thread(
     let driver = &driver_for_instance(instance.as_str());
     ProviderThread {
         id: format!(
-            "provider-thread:provider:{driver}:native-thread:{}",
-            enc(&format!("pending:{run_id}"))
+            "provider-thread:{}",
+            super::compact_digest(&format!("pending:{driver}:{run_id}"))
         )
         .into(),
         driver: driver.as_str().into(),
@@ -53,6 +53,7 @@ pub(super) fn placeholder_provider_thread(
         context_usage: None,
         native_metadata: None,
         goal: None,
+        session_cwd: None,
         created_at: at.clone(),
         updated_at: at.clone(),
     }
@@ -461,6 +462,16 @@ impl Orchestrator {
         );
         self.store
             .append_event(thread_id, EventBody::TurnItemUpdated(item), &origin)?;
+        // A plan may have arrived while this message waited.
+        if thread.interaction_mode != InteractionMode::Plan
+            && next.started_by_agent != Some(true)
+            && message.idle_compaction.is_none()
+            && !super::message::is_slash_command(&message.text, &message.attachments)
+        {
+            for accepted in self.accepted_plans(thread_id)? {
+                self.store.append_event(thread_id, accepted, &origin)?;
+            }
+        }
         self.send_effect(Effect::StartTurn {
             thread_id: thread_id.to_owned(),
             run_id: run_id.to_owned(),

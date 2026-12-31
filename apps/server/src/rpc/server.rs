@@ -230,10 +230,7 @@ async fn refresh_providers(
     let all = ctx
         .state
         .providers
-        .refresh_with_options(
-            input.instance_id.as_deref(),
-            input.fresh.unwrap_or(true),
-        )
+        .refresh_with_options(input.instance_id.as_deref(), input.fresh.unwrap_or(true))
         .await;
     let _ = ctx.state.provider_updates.send(all.clone());
     let providers: Vec<ServerProvider> = match &input.instance_id {

@@ -4,6 +4,7 @@ import com.crayen.domovoi.app.Effect
 import com.crayen.domovoi.app.Event
 import com.crayen.domovoi.app.Request
 import com.crayen.domovoi.app.Requests
+import com.crayen.domovoi.app.SocketEvent
 import com.crayen.domovoi.app.ThreadChange
 import com.crayen.domovoi.app.ViewDelta
 import kotlinx.coroutines.CoroutineScope
@@ -18,6 +19,10 @@ interface CoreBridge {
     fun update(event: ByteArray): ByteArray
     fun resolve(id: UInt, output: ByteArray): ByteArray
     fun view(): ByteArray
+
+    /** [resolve] with a socket's message, its text as it came: not wrapped, copied and unwrapped again. */
+    fun resolveSocketMessage(id: UInt, utf8: ByteArray): ByteArray =
+        resolve(id, SocketEvent.Message(utf8.decodeToString()).bincodeSerialize())
 
     /** Whether the core was replaced (after a panic it caught) since the
      *  last call: `CoreFfi::take_reset`. */
@@ -88,11 +93,16 @@ class CoreLoop(
     }
 
     /** An effect's answer, on the core's thread. */
-    fun resolve(id: UInt, output: ByteArray) {
+    fun resolve(id: UInt, output: ByteArray) = answer { bridge.resolve(id, output) }
+
+    /** A socket's message, on the core's thread. */
+    fun resolveSocketMessage(id: UInt, utf8: ByteArray) = answer { bridge.resolveSocketMessage(id, utf8) }
+
+    private inline fun answer(resolve: () -> ByteArray) {
         onThread()
         // What a thread being opened waits for (its snapshot off the socket) shows at once too.
         if (switchUntil != 0L && System.nanoTime() < switchUntil) immediate = true
-        process(checked(bridge.resolve(id, output)))
+        process(checked(resolve()))
     }
 
     private fun process(effects: ByteArray) {

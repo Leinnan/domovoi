@@ -1,4 +1,5 @@
 import App
+import GameController
 import SwiftUI
 import UIKit
 
@@ -16,11 +17,7 @@ struct TerminalScreenIOS: View {
     @AppStorage("terminalTextScale") private var textScale: Double = 1
     private var fontSize: CGFloat { baseSize * textScale }
 
-    private var terminal: TerminalPanelView { core.view.panel.terminal }
-    /// Where the split's divider is while it is dragged, before the core has it.
-    @State private var dividerDrag: Double?
-    /// The divider's touch target: wide enough for a finger.
-    private let dividerHit: CGFloat = 16
+    private var terminal: TerminalPanelView { core.view.panelTerminal }
     /// The name being typed for the active terminal, while renaming it.
     @State private var renaming: String?
 
@@ -34,35 +31,16 @@ struct TerminalScreenIOS: View {
     /// rows and columns that fit all count from it.
     private let inset = Space.tight
 
-    private var font: UIFont { UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular) }
-    private var cell: CGSize {
-        let size = ("M" as NSString).size(withAttributes: [.font: font])
-        return CGSize(width: ceil(size.width * 100) / 100, height: ceil(font.lineHeight))
-    }
+    private var cell: CGSize { MevTerminalFont.cellSize(for: MevTerminalFont.font(size: fontSize)) }
 
     var body: some View {
         VStack(spacing: 0) {
             if terminal.tabs.count > 1 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: Space.s) {
-                        ForEach(terminal.tabs, id: \.id) { tab in
-                            Button { core.update(.selectTerminal(terminalId: tab.id)) } label: {
-                                HStack(spacing: Space.xs) {
-                                    Circle().fill(tab.running ? Tint.success : Color.secondary).frame(width: Size.dot, height: Size.dot)
-                                    Text(tab.label)
-                                }
-                                .font(TypeRole.meta)
-                                .padding(.horizontal, Space.m)
-                                .frame(minHeight: Size.chip)
-                                .glassChip(selected: tab.active)
-                                .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(tab.active ? .isSelected : [])
-                        }
-                    }
-                    .padding(Space.s)
-                }
+                MevTerminalTabBar(
+                    tabs: terminal.tabs.map { MevTerminalTab(id: $0.id, label: $0.label, running: $0.running, active: $0.active) },
+                    onSelect: { core.update(.selectTerminal(terminalId: $0)) }
+                )
+                .padding(Space.s)
                 Divider()
             }
             if let split = terminal.split {
@@ -137,22 +115,12 @@ struct TerminalScreenIOS: View {
     private func screenView(_ screen: TerminalScreenView, pane: Bool = false, selected: Bool = true) -> some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                Color(uiColor: .systemBackground)
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(screen.lines.enumerated()), id: \.offset) { _, line in
-                        Text(attributed(line))
-                            .font(Font(font))
-                            .frame(height: cell.height, alignment: .leading)
-                            .fixedSize()
-                    }
+                MevTerminalGridView(model: MevTerminalGridModel(screen), fontSize: MevTerminalFont.clamp(fontSize), focused: typing && selected, inset: inset) { rows, cols in
+                    resize(rows, cols, screen, pane: pane)
                 }
-                .padding(inset)
-                if screen.cursorVisible {
-                    Rectangle()
-                        .fill(Color.accentColor.opacity(typing && selected ? 0.7 : 0.35))
-                        .frame(width: cell.width, height: cell.height)
-                        .offset(x: inset + CGFloat(screen.cursorCol) * cell.width, y: inset + CGFloat(screen.cursorRow) * cell.height)
-                }
+                // The grid measures when it appears: again for another
+                // terminal, or one taken over from watching.
+                .id("\(screen.id) \(screen.watching)")
                 TerminalKeyInput(active: typingBinding(screen, pane: pane, selected: selected), cellHeight: cell.height, readOnly: screen.watching || screen.exited) { key, text, ctrl, alt in
                     core.update(.terminalKey(key: key, text: text, ctrl: ctrl, alt: alt))
                 } paste: { text in
@@ -193,11 +161,6 @@ struct TerminalScreenIOS: View {
                 }
             }
             .clipped()
-            .onAppear { resize(geo.size, screen, pane: pane) }
-            .onChange(of: geo.size) { _, size in resize(size, screen, pane: pane) }
-            .onChange(of: screen.id) { _, _ in resize(geo.size, screen, pane: pane) }
-            .onChange(of: screen.watching) { _, _ in resize(geo.size, screen, pane: pane) }
-            .onChange(of: fontSize) { _, _ in resize(geo.size, screen, pane: pane) }
         }
     }
 
@@ -211,57 +174,27 @@ struct TerminalScreenIOS: View {
 
     /// Two terminals at once, side by side or stacked, with a divider that drags.
     private func splitPanes(_ split: TerminalSplitView) -> some View {
-        GeometryReader { geo in
-            let total = split.stacked ? geo.size.height : geo.size.width
-            let first = max(0, total * (dividerDrag ?? Double(split.percent)) / 100 - dividerHit / 2)
-            let layout = split.stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
-            layout {
-                screenView(split.left, pane: true, selected: split.left.id == terminal.active?.id)
-                    .frame(width: split.stacked ? nil : first, height: split.stacked ? first : nil)
-                ZStack {
-                    Color.clear
-                    Rectangle().fill(Color(uiColor: .separator))
-                        .frame(width: split.stacked ? nil : 1, height: split.stacked ? 1 : nil)
-                    Capsule().fill(.secondary)
-                        .frame(width: split.stacked ? 36 : 4, height: split.stacked ? 4 : 36)
-                }
-                .frame(width: split.stacked ? nil : dividerHit, height: split.stacked ? dividerHit : nil)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 1, coordinateSpace: .named("terminal-split"))
-                        .onChanged { drag in
-                            guard total > 0 else { return }
-                            let at = split.stacked ? drag.location.y : drag.location.x
-                            dividerDrag = min(85, max(15, at / total * 100))
-                        }
-                        .onEnded { _ in
-                            if let percent = dividerDrag { core.update(.resizeTerminalSplit(percent: UInt32(percent.rounded()))) }
-                            dividerDrag = nil
-                        }
-                )
-                .accessibilityLabel("Terminal divider")
-                screenView(split.right, pane: true, selected: split.right.id == terminal.active?.id)
-            }
-            .coordinateSpace(name: "terminal-split")
+        MevSplitPane(
+            stacked: split.stacked,
+            // The pane holds the position while it drags; the core gets the end.
+            percent: Binding(get: { Double(split.percent) }, set: { _ in }),
+            onCommit: { core.update(.resizeTerminalSplit(percent: UInt32($0.rounded()))) }
+        ) {
+            screenView(split.left, pane: true, selected: split.left.id == terminal.active?.id)
+        } second: {
+            screenView(split.right, pane: true, selected: split.right.id == terminal.active?.id)
         }
     }
 
-    private func resize(_ size: CGSize, _ screen: TerminalScreenView, pane: Bool = false) {
-        // A size mid-layout can be infinite or NaN, which a UInt32 can't hold.
-        guard size.width.isFinite, size.height.isFinite else { return }
-        let cols = UInt32(min(max(20, (size.width - 2 * inset) / cell.width), 1000))
-        let rows = UInt32(min(max(4, (size.height - 2 * inset) / cell.height), 500))
+    private func resize(_ rows: Int, _ cols: Int, _ screen: TerminalScreenView, pane: Bool) {
+        // A phone's smallest: what the shell can still be read in.
+        let cols = UInt32(max(20, cols)), rows = UInt32(max(4, rows))
         guard cols != screen.cols || rows != screen.rows else { return }
         if pane {
             core.update(.terminalPaneResize(terminalId: screen.id, rows: rows, cols: cols))
         } else {
             core.update(.terminalResize(rows: rows, cols: cols))
         }
-    }
-
-    /// The line as styled text; shared with the host's workspace screen.
-    func attributed(_ line: TerminalLineView) -> AttributedString {
-        terminalAttributed(line, fontSize: fontSize)
     }
 }
 
@@ -308,8 +241,11 @@ struct TerminalKeyInput: UIViewRepresentable {
         var readOnly = false
         /// The drag's rows already sent.
         private var scrolledRows = 0
-        private var ctrl = false
-        private var ctrlButton: UIButton?
+        /// Auto-focus with a hardware keyboard, unless the user dismissed it.
+        private let focus = MevTerminalFocusController()
+        private var ctrl: Bool { keyBar.ctrlActive }
+        private var alt: Bool { keyBar.altActive }
+        private var keyboardObservers: [NSObjectProtocol] = []
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -318,6 +254,33 @@ struct TerminalKeyInput: UIViewRepresentable {
             let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
             pan.allowedScrollTypesMask = .continuous
             addGestureRecognizer(pan)
+            let center = NotificationCenter.default
+            for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect] {
+                keyboardObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.applyHardwareFocus() }
+                })
+            }
+        }
+
+        isolated deinit {
+            for observer in keyboardObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            applyHardwareFocus()
+        }
+
+        private func applyHardwareFocus() {
+            guard window != nil, !readOnly else { return }
+            let wantsFocus = focus.shouldFocus(isActive: true, readOnly: readOnly)
+            if wantsFocus && !isFirstResponder {
+                _ = becomeFirstResponder()
+            } else if !wantsFocus && isFirstResponder && !focus.softKeyboardRequested {
+                _ = resignFirstResponder()
+            }
         }
 
         /// Dragging down looks back through the history, as scrolling does.
@@ -337,7 +300,13 @@ struct TerminalKeyInput: UIViewRepresentable {
         required init?(coder: NSCoder) { fatalError() }
 
         @objc private func tapped() {
-            if isFirstResponder { _ = resignFirstResponder() } else { _ = becomeFirstResponder() }
+            if isFirstResponder {
+                focus.dismissKeyboard()
+                _ = resignFirstResponder()
+            } else {
+                focus.requestKeyboard()
+                _ = becomeFirstResponder()
+            }
         }
 
         override var canBecomeFirstResponder: Bool { !readOnly }
@@ -377,17 +346,19 @@ struct TerminalKeyInput: UIViewRepresentable {
 
         func insertText(_ text: String) {
             if text == "\n" {
-                onKey("enter", "", false, false)
-            } else if ctrl {
-                onKey("char", text.lowercased(), true, false)
-                setCtrl(false)
+                onKey("enter", "", ctrl, alt)
+                resetModifiers()
+            } else if ctrl || alt {
+                onKey("char", ctrl ? text.lowercased() : text, ctrl, alt)
+                resetModifiers()
             } else {
                 onKey("char", text, false, false)
             }
         }
 
         func deleteBackward() {
-            onKey("backspace", "", false, false)
+            onKey("backspace", "", ctrl, alt)
+            resetModifiers()
         }
 
         // A hardware keyboard: keys the software keyboard has no way to type.
@@ -395,8 +366,8 @@ struct TerminalKeyInput: UIViewRepresentable {
             var handled = false
             for press in presses {
                 guard let key = press.key else { continue }
-                let control = key.modifierFlags.contains(.control)
-                let option = key.modifierFlags.contains(.alternate)
+                let control = key.modifierFlags.contains(.control) || ctrl
+                let option = key.modifierFlags.contains(.alternate) || alt
                 let named: String? = switch key.keyCode {
                 case .keyboardUpArrow: "up"
                 case .keyboardDownArrow: "down"
@@ -413,9 +384,11 @@ struct TerminalKeyInput: UIViewRepresentable {
                 }
                 if let named {
                     onKey(named, "", control, option)
+                    resetModifiers()
                     handled = true
                 } else if control || option, !key.charactersIgnoringModifiers.isEmpty {
                     onKey("char", key.charactersIgnoringModifiers.lowercased(), control, option)
+                    resetModifiers()
                     handled = true
                 }
             }
@@ -425,100 +398,47 @@ struct TerminalKeyInput: UIViewRepresentable {
 
         /// Built once: a new bar on every read left the Control key's
         /// highlight on a bar no longer shown.
-        override var inputAccessoryView: UIView? { accessoryBar }
+        override var inputAccessoryView: UIView? { keyBar }
 
-        /// (title, what it sends, what VoiceOver says). `char:` keys type
-        /// their character; the rest are named keys.
-        private static let keys: [(String, String, String)] = [
-            ("esc", "escape", "Escape"), ("ctrl", "ctrl", "Control"), ("tab", "tab", "Tab"), ("^C", "interrupt", "Control C"),
-            ("←", "left", "Left arrow"), ("↓", "down", "Down arrow"), ("↑", "up", "Up arrow"), ("→", "right", "Right arrow"),
-            ("|", "char:|", "Pipe"), ("~", "char:~", "Tilde"), ("/", "char:/", "Slash"), ("-", "char:-", "Hyphen"),
-            ("⎘", "paste", "Paste"),
-        ]
-
-        /// Scrolls sideways when the keys don't all fit; keys a tap target
-        /// tall, with text that follows the user's size.
-        private lazy var accessoryBar: UIView = {
-            let margin = Space.xs
-            let container = UIInputView(frame: CGRect(x: 0, y: 0, width: 320, height: Size.tap + 2 * margin), inputViewStyle: .keyboard)
-            let scroll = UIScrollView()
-            scroll.showsHorizontalScrollIndicator = false
-            scroll.translatesAutoresizingMaskIntoConstraints = false
-            let bar = UIStackView()
-            bar.axis = .horizontal
-            bar.spacing = Space.tight
-            bar.translatesAutoresizingMaskIntoConstraints = false
-            for (title, name, spoken) in Self.keys {
-                let button = keyButton(title, spoken: spoken)
-                button.addAction(UIAction { [weak self] _ in self?.press(name) }, for: .touchUpInside)
-                button.widthAnchor.constraint(greaterThanOrEqualToConstant: Size.tap).isActive = true
-                if name == "ctrl" { ctrlButton = button }
-                bar.addArrangedSubview(button)
+        private lazy var keyBar: MevTerminalKeyBar = {
+            let bar = MevTerminalKeyBar()
+            bar.onKey = { [weak self] key, ctrl, alt in self?.press(key, ctrl: ctrl, alt: alt) }
+            bar.onHideKeyboard = { [weak self] in
+                guard let self else { return }
+                self.focus.dismissKeyboard()
+                _ = self.resignFirstResponder()
             }
-            container.addSubview(scroll)
-            scroll.addSubview(bar)
-            NSLayoutConstraint.activate([
-                scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                scroll.topAnchor.constraint(equalTo: container.topAnchor),
-                scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-                bar.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: Space.tight),
-                bar.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -Space.tight),
-                bar.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: margin),
-                bar.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -margin),
-                bar.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor, constant: -2 * margin),
-                bar.heightAnchor.constraint(greaterThanOrEqualToConstant: Size.tap),
-            ])
-            return container
+            return bar
         }()
 
-        private func keyButton(_ title: String, spoken: String) -> UIButton {
-            var configuration = UIButton.Configuration.plain()
-            configuration.title = title
-            configuration.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: Space.m, bottom: 0, trailing: Space.m)
-            configuration.background.backgroundColor = .tertiarySystemBackground
-            configuration.background.cornerRadius = Radius.chip
-            let button = UIButton(configuration: configuration)
-            button.accessibilityLabel = spoken
-            button.configurationUpdateHandler = { button in
-                var configuration = button.configuration ?? .plain()
-                let font = UIFontMetrics(forTextStyle: .body)
-                    .scaledFont(for: .monospacedSystemFont(ofSize: 15, weight: .medium), maximumPointSize: 22, compatibleWith: button.traitCollection)
-                configuration.title = title
-                configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-                    var attributes = attributes
-                    attributes.font = font
-                    return attributes
-                }
-                configuration.background.backgroundColor = button.isSelected
-                    ? .tintColor.withAlphaComponent(0.35)
-                    : .tertiarySystemBackground
-                button.configuration = configuration
-            }
-            button.setNeedsUpdateConfiguration()
-            return button
-        }
-
-        private func press(_ name: String) {
-            switch name {
-            case "ctrl": setCtrl(!ctrl)
-            case "paste":
+        /// A key of the bar. Control and Option carry over to arrows, Tab and
+        /// navigation keys too; the bar lets go of them afterwards.
+        private func press(_ key: MevTerminalKeyBar.Key, ctrl: Bool, alt: Bool) {
+            let named: String
+            switch key {
+            case .esc: named = "escape"
+            case .tab: named = "tab"
+            case .up: named = "up"
+            case .down: named = "down"
+            case .left: named = "left"
+            case .right: named = "right"
+            case .home: named = "home"
+            case .end: named = "end"
+            case .pageUp: named = "pageup"
+            case .pageDown: named = "pagedown"
+            case .interrupt: return onKey("char", "c", true, false)
+            case .text(let typed): return insertText(typed)
+            case .paste:
                 if let text = UIPasteboard.general.string { onPaste(text) }
-            case "interrupt": onKey("char", "c", true, false)
-            case let typed where typed.hasPrefix("char:"):
-                insertText(String(typed.dropFirst(5)))
-            default:
-                // Control carries over to arrows and Tab too (⌃← and the like).
-                onKey(name, "", ctrl, false)
-                setCtrl(false)
+                return
+            // The bar's own toggles.
+            case .ctrl, .alt: return
             }
+            onKey(named, "", ctrl, alt)
         }
 
-        private func setCtrl(_ on: Bool) {
-            ctrl = on
-            ctrlButton?.isSelected = on
-            ctrlButton?.accessibilityTraits = on ? [.button, .selected] : .button
-            ctrlButton?.accessibilityValue = on ? "On" : "Off"
+        private func resetModifiers() {
+            keyBar.clearModifiers()
         }
     }
 }

@@ -7,10 +7,11 @@ use raven::*;
 
 use super::{ui::Action, widgets::*};
 
-const KINDS: [(&str, &str); 4] = [
+const KINDS: [(&str, &str); 5] = [
     ("interval", "Repeat at an interval"),
     ("fixed_time", "On chosen days"),
     ("once", "Once"),
+    ("cron", "Cron expression"),
     ("webhook", "On webhook requests"),
 ];
 
@@ -88,6 +89,14 @@ const PERMISSIONS: [(&str, &str); 3] = [
 const ASKS: &str =
     "Each run stops at the first tool that needs your approval, and waits until you answer.";
 
+const RESULTS: [(&str, &str); 5] = [
+    ("", "Results: the usual place"),
+    ("thread", "Results: its thread"),
+    ("bot_chat", "Results: the bot's chat"),
+    ("owner_inbox", "Results: my inbox"),
+    ("none", "Results: run history only"),
+];
+
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 /// Where a task's runs go, for its row.
@@ -157,6 +166,8 @@ pub fn from_task(task: &ScheduledTaskView) -> ScheduledTaskEdit {
         time_of_day: task.time_of_day.clone(),
         weekdays: task.weekdays.clone(),
         run_at: task.run_at.clone(),
+        cron_expression: task.cron_expression.clone(),
+        time_zone: task.time_zone.clone(),
         thread_mode: task.thread_mode.clone(),
         thread_id: task.thread_id.clone(),
         workspace: task.workspace.clone(),
@@ -166,6 +177,10 @@ pub fn from_task(task: &ScheduledTaskView) -> ScheduledTaskEdit {
         runtime_mode: task.runtime_mode.clone(),
         interaction_mode: task.interaction_mode.clone(),
         enabled: task.enabled,
+        may_use_plan: task.may_use_plan,
+        bot_id: task.bot_id.clone(),
+        precheck_command: task.precheck_command.clone(),
+        results_to: task.results_to.clone(),
     }
 }
 
@@ -180,13 +195,13 @@ pub fn duplicate(task: &ScheduledTaskView) -> ScheduledTaskEdit {
 }
 
 /// A menu of values with their labels.
-struct Pick {
-    widget: Rid,
+pub struct Pick {
+    pub widget: Rid,
     options: Vec<(String, String)>,
 }
 
 impl Pick {
-    fn new(parent: Rid, title: &str, actions: &Actions) -> Self {
+    pub fn new(parent: Rid, title: &str, actions: &Actions) -> Self {
         let widget = add(parent, unsafe { Rwidget_create(R_WIDGET_COMBO_BOX) });
         unsafe { Rwidget_set_accessible_name(widget, string(title).as_ptr()) };
         on_combo(widget, actions, |_| Action::RefreshForm);
@@ -216,7 +231,7 @@ impl Pick {
 
     /// Offers `options` with `value` chosen; a value not among them, or the
     /// first option when there is none.
-    fn set(&mut self, options: Vec<(String, String)>, value: &str) {
+    pub fn set(&mut self, options: Vec<(String, String)>, value: &str) {
         if self.options == options && self.value() == value {
             return;
         }
@@ -232,7 +247,7 @@ impl Pick {
         self.options = options;
     }
 
-    fn value(&self) -> &str {
+    pub fn value(&self) -> &str {
         usize::try_from(unsafe { Rcombo_box_get_selected(self.widget) })
             .ok()
             .and_then(|index| self.options.get(index))
@@ -264,8 +279,11 @@ pub struct Schedule {
     time: Rid,
     days: [Rid; 7],
     zone: Rid,
+    cron: Rid,
+    time_zone: Rid,
     date: Rid,
     webhook_note: Rid,
+    place: Rid,
     project: Pick,
     mode: Pick,
     thread: Pick,
@@ -278,6 +296,10 @@ pub struct Schedule {
     asks: Rid,
     plan: Rid,
     enabled: Rid,
+    plan_use: Rid,
+    bot: Pick,
+    precheck: Rid,
+    results: Pick,
     summary: Rid,
     error: Rid,
 }
@@ -351,7 +373,25 @@ impl Schedule {
                 )
             };
         }
-        let zone = note(time_row, "", "muted");
+        let cron = add(
+            parent,
+            input(
+                "minute hour day month weekday, such as 0 7 * * mon-fri",
+                &task.cron_expression,
+            ),
+        );
+        name(cron, "schedule-cron");
+        on_input(cron, actions, Action::RefreshForm);
+        let time_zone = add(
+            parent,
+            input(
+                "Time zone, such as Europe/Warsaw (empty: the server's)",
+                &task.time_zone,
+            ),
+        );
+        name(time_zone, "schedule-zone");
+        on_input(time_zone, actions, Action::RefreshForm);
+        let zone = note(parent, "", "muted");
         let local = task.run_at.parse::<Timestamp>().ok().map_or_else(
             || {
                 Zoned::now()
@@ -378,14 +418,16 @@ impl Schedule {
             "muted",
         );
 
-        heading(parent, "Where");
-        let project = Pick::new(parent, "Project", actions);
+        // A bot's task runs in the bot's own folder.
+        let place = add(parent, panel(R_WIDGET_VBOX, 6.0));
+        heading(place, "Where");
+        let project = Pick::new(place, "Project", actions);
         name(project.widget, "schedule-project");
-        let mode = Pick::fixed(parent, "Thread", &THREAD_MODES, &task.thread_mode, actions);
+        let mode = Pick::fixed(place, "Thread", &THREAD_MODES, &task.thread_mode, actions);
         name(mode.widget, "schedule-mode");
-        let thread = Pick::new(parent, "Which thread", actions);
+        let thread = Pick::new(place, "Which thread", actions);
         name(thread.widget, "schedule-thread");
-        let folder_row = add(parent, panel(R_WIDGET_VBOX, 4.0));
+        let folder_row = add(place, panel(R_WIDGET_VBOX, 4.0));
         let folder = Pick::fixed(
             folder_row,
             "Folder",
@@ -411,8 +453,40 @@ impl Schedule {
         let asks = note(parent, ASKS, "muted");
         let plan = add(parent, checkbox("Plan first", actions, Action::RefreshForm));
         unsafe { Rcheckbox_set_checked(plan, (task.interaction_mode == "plan").into()) };
+        let plan_use = add(
+            parent,
+            checkbox("May use my Claude plan", actions, Action::RefreshForm),
+        );
+        unsafe { Rcheckbox_set_checked(plan_use, task.may_use_plan.into()) };
+        note(
+            parent,
+            "Only for Claude signed in with a claude.ai plan. Runs stop at the share of its week kept for you in Settings.",
+            "muted",
+        );
         let enabled = add(parent, checkbox("Enabled", actions, Action::RefreshForm));
         unsafe { Rcheckbox_set_checked(enabled, task.enabled.into()) };
+        heading(parent, "Automation");
+        let bots: Vec<(&str, &str)> = std::iter::once(("", "No bot"))
+            .chain(
+                view.bots
+                    .rows
+                    .iter()
+                    .map(|bot| (bot.bot_id.as_str(), bot.bot_name.as_str())),
+            )
+            .collect();
+        let bot = Pick::fixed(parent, "Bot", &bots, &task.bot_id, actions);
+        name(bot.widget, "schedule-bot");
+        let results = Pick::fixed(parent, "Results", &RESULTS, &task.results_to, actions);
+        name(results.widget, "schedule-results");
+        let precheck = add(
+            parent,
+            input(
+                "Run only if this shell command succeeds (optional)",
+                &task.precheck_command,
+            ),
+        );
+        name(precheck, "schedule-precheck");
+        on_input(precheck, actions, Action::RefreshForm);
         let summary = note(parent, "", "meta");
         let error = add(parent, label("", 13.0, false));
         class(error, "error-text");
@@ -429,8 +503,11 @@ impl Schedule {
             time,
             days,
             zone,
+            cron,
+            time_zone,
             date,
             webhook_note,
+            place,
             project,
             mode,
             thread,
@@ -443,6 +520,10 @@ impl Schedule {
             asks,
             plan,
             enabled,
+            plan_use,
+            bot,
+            precheck,
+            results,
             summary,
             error,
         };
@@ -582,15 +663,22 @@ impl Schedule {
         visible(self.minutes, kind == "interval");
         visible(self.time_row, kind == "fixed_time");
         visible(self.date, kind == "once");
+        visible(self.cron, kind == "cron");
+        let zoned = kind == "fixed_time" || kind == "cron";
+        visible(self.time_zone, zoned);
         visible(self.webhook_note, kind == "webhook");
         let zone = &view.settings.scheduled_time_zone;
         set_label(
             self.zone,
             &format!("Times use {zone}, the server's time zone."),
         );
-        visible(self.zone, !zone.is_empty());
+        visible(
+            self.zone,
+            zoned && !zone.is_empty() && input_text(self.time_zone).trim().is_empty(),
+        );
 
         let bound = self.bound();
+        visible(self.place, self.bot.value().is_empty());
         visible(self.thread.widget, self.mode.value() != "new_thread");
         visible(self.folder_row, !bound);
         visible(self.base_branch, self.folder.value() == "worktree");
@@ -651,7 +739,12 @@ impl Schedule {
                             .join(", ")
                     ),
                 };
-                let zone = &view.settings.scheduled_time_zone;
+                let own = input_text(self.time_zone).trim().to_owned();
+                let zone = if own.is_empty() {
+                    &view.settings.scheduled_time_zone
+                } else {
+                    &own
+                };
                 let zone = if zone.is_empty() {
                     String::new()
                 } else {
@@ -660,6 +753,7 @@ impl Schedule {
                 format!("uns {days} at {}{zone}", input_text(self.time).trim())
             }
             "once" => format!("uns once on {}", input_text(self.date).trim()),
+            "cron" => format!("uns on the schedule {}", input_text(self.cron).trim()),
             "interval" => format!("uns every {} minutes", input_text(self.minutes).trim()),
             _ => "uns whenever its webhook URL receives a request".into(),
         };
@@ -732,16 +826,28 @@ impl Schedule {
             return Err("Write the prompt it sends.");
         }
         task.project_id = self.project.value().into();
-        if task.project_id.is_empty() {
+        task.bot_id = self.bot.value().into();
+        let in_project = task.bot_id.is_empty();
+        if task.project_id.is_empty() && in_project {
             return Err("Choose a project.");
         }
-        task.thread_mode = self.mode.value().into();
+        task.thread_mode = if in_project {
+            self.mode.value()
+        } else {
+            "new_thread"
+        }
+        .into();
         task.thread_id = if task.thread_mode == "new_thread" {
             String::new()
         } else {
             self.thread.value().into()
         };
-        task.workspace = self.folder.value().into();
+        task.workspace = if in_project {
+            self.folder.value()
+        } else {
+            "root"
+        }
+        .into();
         task.base_branch = if task.workspace == "worktree" {
             input_text(self.base_branch).trim().into()
         } else {
@@ -759,10 +865,22 @@ impl Schedule {
             "default"
         }
         .into();
+        task.results_to = self.results.value().into();
+        task.precheck_command = input_text(self.precheck).trim().into();
+        if task.bot_id.is_empty() && matches!(task.results_to.as_str(), "bot_chat" | "owner_inbox")
+        {
+            return Err("Choose the bot those results go to.");
+        }
         task.schedule_kind = self.kind.value().into();
         task.enabled = unsafe { Rcheckbox_is_checked(self.enabled) != 0 };
+        task.may_use_plan = unsafe { Rcheckbox_is_checked(self.plan_use) != 0 };
         task.run_at.clear();
+        task.cron_expression = input_text(self.cron).trim().into();
+        task.time_zone = input_text(self.time_zone).trim().into();
         match self.kind.value() {
+            "cron" if task.cron_expression.split_whitespace().count() == 0 => {
+                return Err("Write the cron expression.");
+            }
             "interval" => {
                 task.interval_minutes = input_text(self.minutes)
                     .trim()

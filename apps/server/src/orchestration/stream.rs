@@ -241,6 +241,9 @@ fn replay_items(
 const REPLAY_EVENTS: i64 = 128;
 const REPLAY_BYTES: i64 = 256 * 1024;
 pub(crate) static SYNC_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+/// Dedicated permits for artifact gallery/presence reads so rapid switching
+/// cannot starve transcript synchronization or history paging.
+pub(crate) static ARTIFACT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 async fn synchronize(
     store: &Store,
@@ -400,6 +403,7 @@ mod tests {
         store
             .create_project(
                 crate::wire::shell::ProjectShell {
+                    tag_ids: None,
                     id: "p".into(),
                     title: "p".into(),
                     has_custom_title: false,
@@ -413,6 +417,7 @@ mod tests {
                     scripts: vec![],
                     pinned_at: None,
                     archived_at: None,
+                    bot_id: None,
                     created_at: "t".into(),
                     updated_at: "t".into(),
                 },

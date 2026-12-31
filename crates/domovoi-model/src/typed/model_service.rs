@@ -382,3 +382,51 @@ pub struct ModelServiceUsageRefreshInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 }
+
+/// A local model server found by an explicit `modelServices.detectLocal` run.
+/// Never persisted until the user saves a service from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedModelService {
+    /// Stable identifier for this detection target (e.g. `omlx:http://127.0.0.1:8000`).
+    pub id: String,
+    /// Preset to pre-fill when adding (`omlx`).
+    pub preset_id: String,
+    pub label: String,
+    /// Probed server root URL (without `/v1`).
+    pub base_url: String,
+    /// Where this candidate address came from (`default port 8000`,
+    /// `~/.omlx/settings.json`, `saved service`, `DOMOVOI_OMLX_URL`, `OMLX_PORT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub endpoints: ModelServiceEndpoints,
+    /// True when the server fingerprinted as oMLX but refused model listing with 401/403.
+    #[serde(default)]
+    pub auth_required: bool,
+    /// Chat/VLM models reported by the server (`loaded` first, then `default_model`, then id).
+    #[serde(default)]
+    pub models: Vec<ModelServiceModel>,
+    #[serde(default)]
+    pub loaded_model_count: u32,
+    /// Optional default model from non-secret `~/.omlx/settings.json`, when offered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Matching saved service id when one already targets the same local origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_service_id: Option<String>,
+    /// Detected models absent from the matching saved service.
+    #[serde(default)]
+    pub new_models_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedModelServiceList {
+    #[serde(default)]
+    pub detected: Vec<DetectedModelService>,
+    /// Human-readable summary of what was checked when nothing was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}

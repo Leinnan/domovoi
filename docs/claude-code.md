@@ -45,21 +45,54 @@ Claude Code can run on any Anthropic-compatible API, such as DeepSeek, Z.ai (GLM
 
 | Value | A turn you send | Work no one attends |
 | --- | --- | --- |
-| `never` (the default) | refused | refused |
-| `attended` | runs | refused |
+| not chosen yet | refused, and you are asked | refused |
+| `never` | refused | refused |
+| `attended` | runs | runs only where you let the task use the plan |
 | `always` | runs | runs |
+
+Domovoi asks once, on the first turn a subscription would pay for and in the provider settings, and the refused message can be sent again from there. Anthropic decides what a plan may be used for: read [its terms](https://code.claude.com/docs/en/legal-and-compliance) before you choose.
 
 An API key, a Console sign-in, an Enterprise plan, Bedrock, Vertex and gateways are never refused.
 
 - A refused launch runs the adapter with `--hide-claude-auth`: the adapter itself turns the session away, at its start and before every prompt. Domovoi adds one thing: a subscription's token in the environment (`CLAUDE_CODE_OAUTH_TOKEN`) is not passed to such a launch, because the adapter lets a token named there through.
-- **Work no one attends** is what the server starts by itself: a scheduled task or webhook (also when run by hand), a pull request watcher's wake-up or review, a continuation after a usage limit, a handoff to another provider instance. A run is attended when its message was sent from an app by its user, or by an agent working on such a run (a delegated task, a thread it messages); a turn continued after the server restarted is what the turn it continues was. The server decides this; a client cannot set it.
+- **Work no one attends** is what the server starts by itself: a scheduled task or webhook (not **Run now** in an app, which a person asked for), a pull request watcher's wake-up or review, a continuation after a usage limit, a handoff to another provider instance. A run is attended when its message was sent from an app by its user, or by an agent working on such a run (a delegated task, a thread it messages); a turn continued after the server restarted is what the turn it continues was. The server decides this; a client cannot set it.
+- **May use my Claude plan** on a scheduled task lets that task's runs use the subscription under `attended`. It is off unless you turn it on; an agent cannot, and an agent that changes the task's prompt, schedule or model turns it off. It covers the task's own runs, not the threads those start.
+- **Background share of a Claude plan** (`claudePlanReservePercent`, 70 unless set): work no one attends stops on a subscription once that much of a weekly limit is used, `always` included. Domovoi reads the limits from Claude's session before it sends the prompt. When it cannot read them, the run does not start.
+- **Claude account for background work** (`claudeBackgroundInstance`) names a Claude account billed by use. Work no one attends runs there when its own account may not pay. The thread says so and stays on its own account; as with any move between accounts, the run is given the conversation as text.
 - Titles, branch names, commit messages, pull request texts, reviews and [prompt suggestions](configuration.md#prompt-suggestions-what-they-cost) are written by Claude Code run once (`claude -p`), which the adapter's guard does not cover. Domovoi asks who is signed in before each such run and does not start it for an account that may not pay; it does not start it either when the adapter would not say.
+
+#### Paying for background work with a plan's API credits
+
+Some plans include monthly API credits ([which, and how much](https://support.claude.com/en/articles/17154008)). They pay for API keys of one linked Console organization, not for a claude.ai sign-in:
+
+1. Link the Console organization to your plan, as that page describes.
+2. Create an API key in that organization.
+3. **Settings > Providers > Add Claude Account**, and give the new account the key as `ANTHROPIC_API_KEY` in its environment.
+4. Choose it under **Claude account for background work**.
+
+Domovoi cannot see how much credit is left. When it runs out, the Console organization's own billing settings decide what happens; set a spend limit there.
 
 ### Several accounts
 
 **Settings > Providers > Add Claude Account** adds a Claude with a name and a configuration folder of its own (`CLAUDE_CONFIG_DIR`). Each account has its own sign-in, commands, skills and usage limits, and is chosen in the model picker like any other provider. The subscription setting above holds for all of them.
 
 A thread moved from one account to another starts a new session there and is given the conversation so far.
+
+### A conversation that is open elsewhere
+
+Two Claude Codes that write to one session lose parts of it. Before each turn Domovoi looks in Claude Code's own list of running sessions (`sessions/` in its configuration folder) for another one with the thread's session. If that one is working or waits for an answer, the turn is refused: send it again later, or fork the thread to go on in a copy. If it only has the conversation open, the turn runs and the thread says so. The list is not documented by Anthropic, so a Claude Code that writes none is not noticed. Domovoi never opens the `.key` files there.
+
+### Pull requests from other repositories
+
+A pull request from a fork, checked out for a thread, brings the fork's own `.claude` settings, hooks, skills, `.mcp.json` servers and `CLAUDE.md`. Claude Code would load them, and hooks and MCP servers run programs, before you have read any of it. So Claude works there with your own settings only. The thread says so and offers **Trust This Folder**, which loads the folder's settings from the next turn on.
+
+- Only a person can trust a folder: there is no agent tool for it.
+- A worktree made for the pull request, or made later from its commits, waits for trust of its own. Your own checkout waits only while it has the fork's commits and the pull request's base branch does not.
+- Checking the pull request out again with new commits in your own checkout asks again. In its own worktree, trust covers what is pulled later.
+- This holds back what loads by itself. Claude can still read the files, and run them as far as the thread's permissions allow. Other agents have no such switch, so for them nothing changes.
+- Checkouts made before this version are covered once they are opened from the pull request again.
+
+Titles, commit messages, reviews and the other texts Claude Code writes with `claude -p` never load a project's settings, trusted or not.
 
 ### What a turn shows
 
@@ -68,7 +101,8 @@ A thread moved from one account to another starts a new session there and is giv
 - **A command left in the background** keeps its run open for up to ten minutes. One that ends later is reported in a new run, which Claude begins itself; it is attended if the run that started the command was. The agent's process is kept while such work is pending.
 - **Work Claude schedules for itself** (`/loop`, wake-ups, cron) is work no one attends. Where that may not run, Claude is not given the tools for it.
 - **An option Claude Code does not take** (an effort, a context window, Auto mode where it is not offered) is said in the turn. Auto mode never becomes a mode that asks less.
-- **Usage limits** appear after a turn reported them, not before the first.
+- **New models** join the model picker for that account before an update of Domovoi knows them, when a session names them by their full id (`claude-…`), or by a short name under a newer version than the list has (`opus`, "Opus 5.7"). A new runtime still arrives only with a Domovoi update.
+- **Usage limits** are read from Claude's own session when it opens and as it reports them, the weekly limits of single models included. Domovoi never starts Claude only to ask, so an account no session has run on shows none.
 
 ### MCP servers that need a sign-in
 
@@ -116,6 +150,6 @@ DOMOVOI_LIVE_CLAUDE_SUBSCRIPTION=attended just live claude
 DOMOVOI_LIVE_CLAUDE_SUBSCRIPTION=always just live claude scheduled_run
 ```
 
-The stand-in answers as adapter 0.118.1 does: its messages were taken from the adapter's source, from the real adapter asked everything that needs no prompt (the handshake, sign-in status in each state, opening and resuming a session, modes, models and options, its errors), and from the protocol logs of the live turns. [verification.md](verification.md#live-turns-of-the-real-clis) has what the live turns found.
+The stand-in answers as adapter 0.119.0 does: its messages were taken from the adapter's source, from the real adapter asked everything that needs no prompt (the handshake, sign-in status in each state, opening and resuming a session, modes, models and options, its errors), and from the protocol logs of the live turns. [verification.md](verification.md#live-turns-of-the-real-clis) has what the live turns found.
 
 To move to another release of the adapter, change `version` and each platform's `sha256` in `apps/server/defaults/claude-acp.json` (the checksums are in the ACP registry's `claude-acp` entry and on the GitHub release), then run the checks above.

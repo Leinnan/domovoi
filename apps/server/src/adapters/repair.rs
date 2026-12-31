@@ -13,22 +13,144 @@
 
 use super::claude::{is_background_launch, task_status};
 use super::turn::spelled;
+use crate::orchestration::commands::is_slash_command;
 use crate::orchestration::events::{Kept, Origin};
 use crate::store::{Store, decode_record};
 use domovoi_model::typed::{
     Actor, AppThread, AssistantMessageItem, CommandExecutionItem, ConversationMessage,
-    CreationSource, DynamicToolItem, ExecutionNode, FileChangeItem, ForkSource, InputIntent,
-    MessageId, MessageRole, NodeId, NodeKind, NodeStatus, ParentRelationship, PlanArtifact, PlanId,
-    PlanStatus, ProposedPlan, ProposedPlanItem, ProviderDriverKind, ProviderInstanceId,
-    ProviderThread, RunId, RunStatus, Subagent, SubagentItem, SubagentOrigin, SubagentStatus,
-    ThreadChange, ThreadId, ThreadLineage, Timestamp, TurnItem, TurnItemId, TurnItemStatus,
-    UserMessageItem,
+    CreationSource, DynamicToolItem, EventBody, ExecutionNode, FileChangeItem, ForkSource,
+    InputIntent, InteractionMode, MessageId, MessageRole, NodeId, NodeKind, NodeStatus,
+    ParentRelationship, PlanArtifact, PlanId, PlanStatus, ProposedPlan, ProposedPlanItem,
+    ProviderDriverKind, ProviderInstanceId, ProviderThread, RunId, RunStatus, Subagent,
+    SubagentItem, SubagentOrigin, SubagentStatus, ThreadChange, ThreadId, ThreadLineage, Timestamp,
+    TurnItem, TurnItemId, TurnItemStatus, UserMessageItem,
 };
 use rusqlite::params;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::Path;
+
+/// Plans implemented by a typed message, which an older server left waiting:
+/// each has a later turn, and the thread is out of plan mode or a later turn
+/// edited files. The thread's `updatedAt` stays, so nothing turns unread.
+/// Returns how many plans it marked accepted.
+pub fn implemented_plans(store: &Store) -> usize {
+    let thread_ids: Vec<String> = store
+        .db()
+        .with(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT thread_id FROM thread_entities
+                 WHERE kind = 'plans' AND json_extract(record, '$.kind') = 'proposed_plan'
+                   AND json_extract(record, '$.status') = 'active'",
+            )?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            rows.collect()
+        })
+        .unwrap_or_default();
+    let mut fixed = 0;
+    for thread_id in thread_ids {
+        match accept_implemented(store, &thread_id) {
+            Ok(n) => fixed += n,
+            Err(e) => {
+                tracing::warn!(thread = %thread_id, "could not repair implemented plans: {e}")
+            }
+        }
+    }
+    fixed
+}
+
+fn accept_implemented(store: &Store, thread_id: &str) -> Result<usize, crate::store::StoreError> {
+    let Some(thread) = store.load_thread(thread_id)? else {
+        return Ok(0);
+    };
+    if thread.record.deleted_at.is_some() {
+        return Ok(0);
+    }
+    let planning = thread.record.interaction_mode == InteractionMode::Plan;
+    let implemented = |plan: &ProposedPlan| {
+        let Some(planned) = plan
+            .run_id
+            .as_ref()
+            .and_then(|id| thread.runs.get(id.as_str()))
+        else {
+            return false;
+        };
+        thread
+            .runs
+            .iter()
+            .filter(|run| {
+                run.ordinal > planned.ordinal
+                    && run.status != RunStatus::RolledBack
+                    && run.started_at.is_some()
+                    && run.started_by_agent != Some(true)
+                    && thread
+                        .messages
+                        .get(run.user_message_id.as_str())
+                        .is_some_and(|m| {
+                            m.idle_compaction.is_none()
+                                && !is_slash_command(&m.text, &m.attachments)
+                        })
+            })
+            .any(|run| {
+                !planning
+                    || thread.turn_items.iter().any(|item| {
+                        matches!(item, TurnItem::FileChange(change)
+                            if change.run_id.as_ref() == Some(&run.id)
+                                && edits_the_project(change))
+                    })
+            })
+    };
+    let accepted: Vec<ProposedPlan> = thread
+        .plans
+        .iter()
+        .filter_map(|plan| match plan {
+            PlanArtifact::ProposedPlan(p) if p.status == PlanStatus::Active && implemented(p) => {
+                Some(ProposedPlan {
+                    status: PlanStatus::Completed,
+                    ..p.clone()
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    let count = accepted.len();
+    if count == 0 {
+        return Ok(0);
+    }
+    let origin = Origin::default();
+    store
+        .db()
+        .batch(|| -> Result<(), crate::store::StoreError> {
+            let Some(record) = store.app_thread(thread_id)? else {
+                return Ok(());
+            };
+            for plan in accepted {
+                let plan = PlanArtifact::ProposedPlan(plan);
+                store.append_event(thread_id, EventBody::PlanUpdated(Box::new(plan)), &origin)?;
+            }
+            let thread = EventBody::Thread {
+                change: ThreadChange::MetadataUpdated,
+                thread: Box::new(record),
+            };
+            store.append_event(thread_id, thread, &origin)?;
+            Ok(())
+        })?;
+    Ok(count)
+}
+
+/// Whether a finished edit touched more than the agent's own plan files.
+fn edits_the_project(change: &FileChangeItem) -> bool {
+    let own = |path: &str| {
+        let path = path.replace('\\', "/");
+        path.contains("/.claude/plans/") || path.contains("/antigravity-acp/brain/")
+    };
+    change.status == TurnItemStatus::Completed
+        && match change.changes.as_deref() {
+            Some(changes) if !changes.is_empty() => changes.iter().any(|c| !own(&c.path)),
+            _ => !own(&change.file_name),
+        }
+}
 
 /// What an agent reported when it finished.
 #[derive(Debug, Clone)]
@@ -864,6 +986,7 @@ fn repair_antigravity_subagents_in_thread(
                         created_at: started_at.clone().unwrap_or_else(|| ts.clone()),
                         updated_at: ts.clone(),
                         active_provider_thread_id: None,
+                        detected_workspace: None,
                         archived_at: None,
                         deleted_at: None,
                         title_regeneration: Some(None),
@@ -1151,6 +1274,7 @@ fn repair_antigravity_subagents_in_thread(
                                                     input: Some(input),
                                                     output: step.text.clone().map(Value::String),
                                                     output_omitted: None,
+                                                    output_expired: None,
                                                 }))
                                             };
                                         store.append_event(&child, item.updated(), &origin)?;
@@ -1185,6 +1309,7 @@ fn repair_antigravity_subagents_in_thread(
                                 input: Some(input),
                                 output: None,
                                 output_omitted: None,
+                                output_expired: None,
                             }));
                             store.append_event(&child, item.updated(), &origin)?;
                         }
@@ -1320,6 +1445,72 @@ mod tests {
             provider_instance_id: Some("claudeAgent".into()),
             command_id: None,
         }
+    }
+
+    #[test]
+    fn plans_implemented_by_a_typed_message_are_marked_accepted() {
+        use crate::test_records::{AT, append, message, run, thread, with};
+        let store = Store::new(Db::open_in_memory().unwrap());
+        let o = origin();
+        let later = "2030-01-01T00:00:00.000Z";
+        // A plan, then a second turn: with or without an edit, in a mode.
+        let recorded = |id: &str, mode: &str, edited: Option<&str>, followed: bool| {
+            let record = with(thread(id, "p1"), json!({ "interactionMode": mode }));
+            append(&store, id, "thread.created", record, &o).unwrap();
+            for (ordinal, run_id) in [(1, "r1"), (2, "r2")] {
+                if ordinal == 2 && !followed {
+                    break;
+                }
+                let said = format!("m{ordinal}");
+                let record = with(
+                    run(id, run_id, "completed"),
+                    json!({ "ordinal": ordinal, "userMessageId": said, "startedAt": AT }),
+                );
+                append(&store, id, "run.created", record, &o).unwrap();
+                let record = message(id, &said, "user", "Proceed", false);
+                append(&store, id, "message.updated", record, &o).unwrap();
+            }
+            let plan = json!({ "kind": "proposed_plan", "id": "p", "threadId": id, "runId": "r1",
+                "nodeId": "n", "status": "active", "markdown": "# Plan" });
+            append(&store, id, "plan.updated", plan, &o).unwrap();
+            if let Some(path) = edited {
+                let item = json!({ "type": "file_change", "id": "f", "threadId": id, "runId": "r2",
+                    "nodeId": "n", "ordinal": 2000001, "status": "completed", "updatedAt": AT,
+                    "fileName": path, "changes": [{ "operation": "update", "path": path }] });
+                append(&store, id, "turn-item.updated", item, &o).unwrap();
+            }
+            // The thread's own record, as last written.
+            let mut record = store.app_thread(id).unwrap().unwrap();
+            record.updated_at = later.into();
+            let body = EventBody::Thread {
+                change: ThreadChange::MetadataUpdated,
+                thread: Box::new(record),
+            };
+            store.append_event(id, body, &o).unwrap();
+        };
+        recorded("typed", "default", None, true);
+        recorded("edited", "plan", Some("/w/src/main.rs"), true);
+        recorded("asked", "plan", None, true);
+        recorded("revised", "plan", Some("/home/u/.claude/plans/a.md"), true);
+        recorded("fresh", "default", None, false);
+
+        assert_eq!(implemented_plans(&store), 2);
+
+        let status = |id: &str| {
+            let thread = store.load_thread(id).unwrap().unwrap();
+            assert_eq!(thread.record.updated_at.as_str(), later, "{id} stays read");
+            match thread.plans.iter().next() {
+                Some(PlanArtifact::ProposedPlan(plan)) => plan.status.clone(),
+                _ => panic!("no plan in {id}"),
+            }
+        };
+        for id in ["typed", "edited"] {
+            assert_eq!(status(id), PlanStatus::Completed, "{id}");
+        }
+        for id in ["asked", "revised", "fresh"] {
+            assert_eq!(status(id), PlanStatus::Active, "{id}");
+        }
+        assert_eq!(implemented_plans(&store), 0);
     }
 
     /// A parent thread with one background agent recorded the old way.

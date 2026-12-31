@@ -442,4 +442,45 @@ impl Thread {
             .rev()
             .find(|item| item.message_id() == Some(message))
     }
+
+    /// Rough serialized byte size for local cache budgeting without cloning
+    /// or JSON-encoding the projection.
+    pub fn approx_bytes(&self) -> usize {
+        let mut bytes = 512usize
+            .saturating_add(self.record.title.len())
+            .saturating_add(self.record.branch.as_deref().map_or(0, str::len))
+            .saturating_add(self.record.worktree_path.as_deref().map_or(0, str::len));
+        for item in self.turn_items.iter() {
+            bytes = bytes.saturating_add(item.approx_bytes());
+        }
+        for message in self.messages.iter() {
+            bytes = bytes.saturating_add(160usize.saturating_add(message.text.len()));
+        }
+        for plan in self.plans.iter() {
+            let plan_bytes = match plan {
+                super::plan::PlanArtifact::ProposedPlan(p) => p.markdown.len(),
+                super::plan::PlanArtifact::TodoList(t) => t
+                    .steps
+                    .len()
+                    .saturating_mul(160)
+                    .saturating_add(t.explanation.as_deref().map_or(0, str::len)),
+            };
+            bytes = bytes.saturating_add(160usize.saturating_add(plan_bytes));
+        }
+        let fixed_count = self
+            .runs
+            .len()
+            .saturating_add(self.attempts.len())
+            .saturating_add(self.nodes.len())
+            .saturating_add(self.subagents.len())
+            .saturating_add(self.provider_sessions.len())
+            .saturating_add(self.provider_threads.len())
+            .saturating_add(self.provider_turns.len())
+            .saturating_add(self.runtime_requests.len())
+            .saturating_add(self.checkpoint_scopes.len())
+            .saturating_add(self.checkpoints.len())
+            .saturating_add(self.context_handoffs.len())
+            .saturating_add(self.context_transfers.len());
+        bytes.saturating_add(fixed_count.saturating_mul(384))
+    }
 }

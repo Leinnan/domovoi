@@ -329,8 +329,14 @@ mod tests {
         let conn_dark = render(IconKind::Connected, Style::OnDark, SIZE);
         let left_eye = pixel(&on_dark, 16, 22);
         let right_eye = pixel(&on_dark, 27, 22);
-        assert!(left_eye.3 < 30, "expected hollow left eye in On, got {left_eye:?}");
-        assert!(right_eye.3 < 30, "expected hollow right eye in On, got {right_eye:?}");
+        assert!(
+            left_eye.3 < 30,
+            "expected hollow left eye in On, got {left_eye:?}"
+        );
+        assert!(
+            right_eye.3 < 30,
+            "expected hollow right eye in On, got {right_eye:?}"
+        );
 
         let left_eye_c = pixel(&conn_dark, 16, 22);
         let right_eye_c = pixel(&conn_dark, 27, 22);

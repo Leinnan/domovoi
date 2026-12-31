@@ -21,6 +21,17 @@ use serde_json::{Map, Number, Value};
 use std::collections::BTreeMap;
 use std::ops::Deref;
 
+/// A user tag: a stable id, a display name unique case-insensitively, and a
+/// `#rrggbb` colour.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagDefinition {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub color: String,
+}
+
 /// Everything a server lets its user configure (`ServerSettings`).
 ///
 /// The default value is settings of which nothing was sent.
@@ -81,6 +92,11 @@ pub struct ServerSettings {
     /// Domovoi's off-by-default retention of an inert terminal screen across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_terminal_screens: Option<bool>,
+    /// Opt-in: deletes completed/interrupted/cancelled tool calls and reasoning
+    /// of idle threads (2 days for subagents, 30 days otherwise), and expires
+    /// tool output older than 2 days behind a compaction. Defaults to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_old_tool_calls: Option<bool>,
     /// Defaults to `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_awake_while_agents_work: Option<bool>,
@@ -208,6 +224,15 @@ pub struct ServerSettings {
     /// Defaults to `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_tagged_threads: Option<bool>,
+    /// User tag definitions, shared by every paired client. Defaults to `[]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<TagDefinition>>,
+    /// Suggested tag colours (`#rrggbb`). Defaults to the built-in palette.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_colors: Option<Vec<String>>,
+    /// The default sidebar query; unset means `-status:archived`, `""` clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thread_query: Option<String>,
     /// Defaults to `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_sharing_enabled: Option<bool>,
@@ -429,6 +454,14 @@ pub struct ServerSettings {
     /// Whether a claude.ai subscription may pay for Claude's work. Defaults to `never`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_subscription_use: Option<SubscriptionUse>,
+    /// The Claude instance, billed by use, that runs background work whose
+    /// own account may not pay for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_background_instance: Option<String>,
+    /// How much of a claude.ai plan's weekly limits background work may use
+    /// up to, in percent. Defaults to 70.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_plan_reserve_percent: Option<serde_json::Number>,
     /// Offer Claude Code its hosted `Artifact` tools. Defaults to `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_code_artifacts: Option<bool>,

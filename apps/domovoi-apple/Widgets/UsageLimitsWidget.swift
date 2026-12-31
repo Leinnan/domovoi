@@ -56,8 +56,8 @@ struct UsageLimitsWidget: Widget {
             UsageLimitsWidgetView(entry: entry)
                 .containerBackground(.fill.tertiary, for: .widget)
         }
-        .configurationDisplayName("Usage & Rate Limits")
-        .description("Track provider quota windows, burn pace, and live reset countdowns.")
+        .configurationDisplayName("Limits")
+        .description("Track provider quota headroom, burn pace, and live reset countdowns.")
         .supportedFamilies([.systemSmall, .systemMedium, .accessoryCircular, .accessoryRectangular, .accessoryInline])
     }
 }
@@ -116,7 +116,7 @@ private struct UsageLimitsWidgetView: View {
                     }
                 }
             } else {
-                Text("Open Usage in Domovoi").font(.caption).foregroundStyle(.secondary)
+                Text("Open Limits in Domovoi").font(.caption).foregroundStyle(.secondary)
             }
         case .systemSmall:
             VStack(alignment: .leading, spacing: 6) {
@@ -143,7 +143,7 @@ private struct UsageLimitsWidgetView: View {
                     }
                 } else {
                     Spacer(minLength: 0)
-                    Text("Open Usage in Domovoi to sync limits.").font(.caption2).foregroundStyle(.secondary)
+                    Text("Open Limits in Domovoi to sync limits.").font(.caption2).foregroundStyle(.secondary)
                     Spacer(minLength: 0)
                 }
             }
@@ -183,7 +183,7 @@ private struct UsageLimitsWidgetView: View {
                         }
                     }
                 } else {
-                    Text("Open Usage in Domovoi to sync provider rate limits.")
+                    Text("Open Limits in Domovoi to sync provider rate limits.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

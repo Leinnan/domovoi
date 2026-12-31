@@ -65,7 +65,7 @@ struct ThreadView: View {
                             .frame(maxWidth: .infinity)
                     }
                 }
-                if let header, header.plan != nil || header.tasks != nil {
+                if let header, header.showsWork {
                     WorkProgressStrip(plan: header.plan, tasks: header.tasks) { progress = true }
                         .padding(.horizontal, Space.gutter)
                         .padding(.top, Space.xs)
@@ -73,14 +73,39 @@ struct ThreadView: View {
                         .frame(maxWidth: .infinity)
                 }
             }
-            .animation(.snappy, value: header?.tasks == nil && header?.plan == nil)
+            .animation(.snappy, value: header?.showsWork)
             .animation(.snappy, value: header?.waitingChildren.map(\.threadId))
             .id(header?.id)
             .transition(.identity)
             if let move = header?.machineHandoff {
                 MachineHandoffCard(move: move, send: { core.update($0) }).padding(.horizontal, Space.gutter)
             }
-            if let page = core.view.thread, page.isReadOnlySubagent {
+            if let header, let detected = header.detectedWorkspace {
+                HStack(spacing: Space.s) {
+                    Image(systemName: "arrow.triangle.branch").foregroundStyle(.secondary)
+                    Text("Working in \(detected.label)").lineLimit(1)
+                    Spacer(minLength: Space.s)
+                    Button("Switch") {
+                        core.update(.switchToDetectedWorkspace(threadId: header.id, path: detected.path))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    Button("Dismiss") {
+                        core.update(.dismissDetectedWorkspace(threadId: header.id))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .font(.callout)
+                .padding(.horizontal, Space.m)
+                .padding(.vertical, Space.s)
+                .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: Radius.chip + 2, style: .continuous))
+                .padding(.horizontal, Space.gutter)
+                .padding(.bottom, Space.xs)
+                .frame(maxWidth: Space.column)
+                .frame(maxWidth: .infinity)
+            }
+            if let page = core.view.page, page.isReadOnlySubagent {
                 ProviderSubagentBar(
                     thread: page,
                     loadNativeWork: { core.update(.loadNativeChildWork) },
@@ -91,6 +116,12 @@ struct ThreadView: View {
                 .frame(maxWidth: Space.column)
                 .frame(maxWidth: .infinity)
             } else if header?.machineHandoff?.locked != true {
+                if let bot = header?.bot {
+                    BotModelQuestion(core: core, bot: bot)
+                        .padding(.horizontal, Space.gutter)
+                        .frame(maxWidth: Space.column)
+                        .frame(maxWidth: .infinity)
+                }
                 ComposerPane(core: core)
             }
         }
@@ -98,13 +129,27 @@ struct ThreadView: View {
         .navigationTitle(header.map { $0.title.isEmpty ? "New Thread" : $0.title } ?? "Thread")
         .navigationSubtitle(header?.subtitle ?? "")
         .toolbar {
+            if let bot = header?.bot {
+                ToolbarItem(placement: .navigation) {
+                    Button { core.update(.showPanel(tab: "bot")) } label: {
+                        BotPicture(look: bot.botLook, paused: bot.botPaused, size: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .help("What \(bot.botName) does, plans and remembers")
+                    .accessibilityLabel("Show \(bot.botName)")
+                }
+            } else if let from = header?.fromBot {
+                ToolbarItem(placement: .navigation) {
+                    BotOriginLink(from: from) { core.update(.selectThread(threadId: $0)) }
+                }
+            }
             if let thread = header {
                 ToolbarItemGroup {
                     ThreadToolbarItems(
                         core: core,
                         thread: thread,
                         onSchedule: {
-                            guard let page = core.view.thread, page.id == thread.id else { return }
+                            guard let page = core.view.page, page.id == thread.id else { return }
                             core.update(.loadSettings(section: "scheduled"))
                             scheduling = ScheduledTaskEditor.new(thread: page)
                         },
@@ -118,7 +163,7 @@ struct ThreadView: View {
             }
         }
         .sheet(isPresented: $artifacts) {
-            if let page = core.view.thread {
+            if let page = core.view.page {
                 ArtifactGallery(core: core, thread: page, close: { artifacts = false }) { item in
                     core.update(.closeFind)
                     artifactJump = item
@@ -337,7 +382,7 @@ private struct ThreadToolbarItems: View {
     var body: some View {
         PlanBadge(core: core)
         ScriptsToolbarButton(core: core)
-        if core.view.thread?.artifactPresence == .present {
+        if core.view.page?.artifactPresence == .present {
             ThreadArtifactsButton(core: core, thread: thread)
         }
         if let usage = thread.usage {
@@ -376,7 +421,8 @@ private struct ThreadUsageMeter: View {
     var body: some View {
         UsageMeter(usage: usage, showsLabel: true, compact: { core.update(.compact) },
                    inspectContext: { core.update(.inspectOpenCodeContext) }, closeContext: { core.update(.closeOpenCodeContext) },
-                   showAll: { core.update(.showRoute(route: "usage")) })
+                   showLimits: { core.update(.showRoute(route: "limits")) },
+                   showUsage: { core.update(.showRoute(route: "usage")) })
             .padding(.horizontal, Space.xs)
     }
 }
@@ -384,12 +430,29 @@ private struct ThreadUsageMeter: View {
 /// The thread menu: split from the toolbar so SwiftUI type-checks it on its own.
 private struct ThreadActionsMenu: View {
     @ObservedObject var core: Core
+    @State private var deletingBot: ThreadBotView?
+    @State private var renamingBot: ThreadBotView?
     let thread: ThreadHeader
     let onSchedule: () -> Void
     let onInspectTask: (String) -> Void
     let onDelete: () -> Void
 
     var body: some View {
+        if let bot = thread.bot {
+            Menu {
+                BotMenuItems(core: core, bot: bot, thread: thread.id, openBots: { core.update(.showRoute(route: "bots")) },
+                             openFiles: { core.update(.showPanel(tab: "files")) }, rename: { renamingBot = bot }, confirm: { deletingBot = bot })
+            } label: {
+                Label("Bot", systemImage: "ellipsis.circle")
+            }
+            .modifier(BotDeletePrompt(core: core, bot: $deletingBot))
+            .modifier(BotRenamePrompt(core: core, bot: $renamingBot))
+        } else {
+            threadMenu
+        }
+    }
+
+    private var threadMenu: some View {
         Menu {
             Button("Fork Thread") { core.update(.forkThread(threadId: thread.id)) }
                 .disabled(!thread.canFork)
@@ -433,7 +496,7 @@ private struct ThreadActionsMenu: View {
             Divider()
             if let pr = core.view.threadChrome?.pullRequestStatus {
                 Button("Open Pull Request") {
-                    if core.view.panel.pullRequestTab != .absent {
+                    if core.view.panelChrome.pullRequestTab != .absent {
                         core.update(.inspectPullRequest(key: pr.prStatusKey))
                     } else if let url = URL(string: pr.prStatusUrl) {
                         NSWorkspace.shared.open(url)
@@ -487,7 +550,6 @@ private struct PlanBadge: View {
                     .foregroundStyle(Tint.plan)
                     .padding(.horizontal, Space.s)
                     .padding(.vertical, Space.xxs)
-                    .background(Tint.plan.opacity(0.14), in: Capsule())
             }
             .buttonStyle(.plain)
             .help("The agent plans first and waits for your go-ahead. Click to turn off.")

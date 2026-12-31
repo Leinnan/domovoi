@@ -1,0 +1,30 @@
+[package]
+name = "domovoi_core"
+crate = "domovoi_ffi"
+version = "0.1.0"
+
+[targets.apple]
+output = "../../apps/domovoi-apple/generated/Shared"
+include_macos = true
+include_ios = true
+# The Mac app is arm64 only (no Intel slice).
+macos_architectures = ["arm64"]
+
+[targets.apple.swift]
+module_name = "Shared"
+
+[targets.apple.spm]
+package_name = "Shared"
+layout = "ffi-only"
+
+[targets.android]
+output = "../../apps/domovoi-android/shared/build/boltffi"
+min_sdk = 29
+architectures = ["arm64", "x86_64"]
+
+[targets.android.kotlin]
+package = "com.crayen.domovoi.ffi"
+output = "../../apps/domovoi-android/shared/src/main/kotlin"
+
+[targets.android.pack]
+output = "../../apps/domovoi-android/shared/src/main/jniLibs"

@@ -84,8 +84,9 @@ val scheduledThreadModes = listOf("new_thread" to "New thread each run", "contin
 /** A new task in `projectId`: daily at 9:00 in a new thread, with the composer's model, in full access (nobody answers an unattended run). */
 fun newScheduledTask(projectId: String) = ScheduledTaskEdit(
     id = "", name = "", prompt = "", projectId = projectId, scheduleKind = "fixed_time", intervalMinutes = 60u, timeOfDay = "09:00", weekdays = emptyList(),
-    runAt = "", threadMode = "new_thread", threadId = "", workspace = "root", baseBranch = "", modelInstance = "", model = "",
-    runtimeMode = "full-access", interactionMode = "default", enabled = true,
+    runAt = "", cronExpression = "", timeZone = "", threadMode = "new_thread", threadId = "", workspace = "root", baseBranch = "", modelInstance = "", model = "",
+    runtimeMode = "full-access", interactionMode = "default", enabled = true, mayUsePlan = false,
+    botId = "", precheckCommand = "", resultsTo = "",
 )
 
 /** Said under a permissions picker set to "Ask first". */
@@ -101,8 +102,10 @@ fun scheduledTaskFromThread(thread: com.crayen.domovoi.app.ThreadPageView) = new
 /** The editor's fields for a task that exists. */
 fun editedScheduledTask(t: ScheduledTaskView) = ScheduledTaskEdit(
     id = t.id, name = t.name, prompt = t.prompt, projectId = t.projectId, scheduleKind = t.scheduleKind.ifEmpty { "interval" }, intervalMinutes = t.intervalMinutes,
-    timeOfDay = t.timeOfDay.ifEmpty { "09:00" }, weekdays = t.weekdays, runAt = t.runAt, threadMode = t.threadMode, threadId = t.threadId, workspace = t.workspace,
+    timeOfDay = t.timeOfDay.ifEmpty { "09:00" }, weekdays = t.weekdays, runAt = t.runAt, cronExpression = t.cronExpression, timeZone = t.timeZone, threadMode = t.threadMode, threadId = t.threadId, workspace = t.workspace,
     baseBranch = t.baseBranch, modelInstance = t.modelInstance, model = t.model, runtimeMode = t.runtimeMode, interactionMode = t.interactionMode, enabled = t.enabled,
+    mayUsePlan = t.mayUsePlan,
+    botId = t.botId, precheckCommand = t.precheckCommand, resultsTo = t.resultsTo,
 )
 
 /** A new draft copied from an existing task. */
@@ -163,15 +166,24 @@ internal fun scheduleDaysText(weekdays: List<UByte>, locale: Locale): String {
     }
 }
 
+private fun zoneSuffix(zone: String) = if (zone.isEmpty()) "" else " ($zone)"
+
 /**
  * When a draft runs, as its summary starts: "Runs on Mondays and Thursdays at
  * 09:00 (Europe/Warsaw)". `runAt` is a one-off's moment as the editor shows it.
  */
 internal fun scheduleWhenText(t: ScheduledTaskEdit, runAt: String, serverTimeZone: String, locale: Locale, is24Hour: Boolean = true): String = when (t.scheduleKind) {
-    "fixed_time" -> "Runs ${scheduleDaysText(t.weekdays, locale)} at ${shownTime(timeOfDay(t.timeOfDay), is24Hour, locale)}" + if (serverTimeZone.isEmpty()) "" else " ($serverTimeZone)"
+    "fixed_time" -> "Runs ${scheduleDaysText(t.weekdays, locale)} at ${shownTime(timeOfDay(t.timeOfDay), is24Hour, locale)}" + zoneSuffix(t.timeZone.ifEmpty { serverTimeZone })
+    "cron" -> "Runs on the schedule ${t.cronExpression}" + zoneSuffix(t.timeZone.ifEmpty { serverTimeZone })
     "once" -> "Runs once on $runAt"
     "interval" -> "Runs every ${scheduleIntervals.firstOrNull { it.first == t.intervalMinutes.toInt() }?.second ?: "${t.intervalMinutes} minutes"}"
     else -> "Runs on webhook requests"
+}
+
+@Composable
+private fun ZoneField(zone: String, onChange: (String) -> Unit) {
+    OutlinedTextField(zone, onChange, label = { Text("Time zone") }, placeholder = { Text("Europe/Warsaw") },
+        supportingText = { Text("Empty: the server's time zone.") }, singleLine = true, modifier = Modifier.fillMaxWidth())
 }
 
 /** The picker the editor has open. */
@@ -191,6 +203,7 @@ fun ScheduledTaskEditorSheet(
     threadsOf: (String) -> List<ScheduledThreadChoiceView>,
     isScratch: (String) -> Boolean,
     models: List<Pair<String, String>>,
+    bots: List<Pair<String, String>>,
     serverTimeZone: String = "",
     onDismiss: () -> Unit,
     /** The task, and the bound thread's permissions when they were changed here. */
@@ -210,7 +223,7 @@ fun ScheduledTaskEditorSheet(
     val firstRunStartsThread = start.id.isEmpty() || start.threadId.isEmpty() || t.projectId != start.projectId
     // Large text: what shares a row at the usual sizes (four segments, a date beside a time) would be cut.
     val largeText = isLargeText()
-    val complete = t.name.isNotBlank() && t.prompt.isNotBlank() && t.projectId.isNotEmpty() &&
+    val complete = t.name.isNotBlank() && t.prompt.isNotBlank() && (t.projectId.isNotEmpty() || t.botId.isNotEmpty()) &&
         (t.threadMode == "new_thread" || t.threadId.isNotEmpty() || firstRunStartsThread)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.padding(horizontal = Space.xl).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(Space.m)) {
@@ -234,7 +247,7 @@ fun ScheduledTaskEditorSheet(
             }
 
             Text("When", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
-            val kinds = listOf("fixed_time" to "Schedule", "once" to "Once", "interval" to "Repeat", "webhook" to "Webhook")
+            val kinds = listOf("fixed_time" to "Schedule", "once" to "Once", "interval" to "Repeat", "cron" to "Cron", "webhook" to "Webhook")
             // Chips that wrap in place of the segments, whose labels would be cut.
             if (largeText) FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.xs)) {
                 kinds.forEach { (kind, label) -> FilterChip(selected = t.scheduleKind == kind, onClick = { t = t.copy(scheduleKind = kind) }, label = { Text(label) }) }
@@ -264,6 +277,11 @@ fun ScheduledTaskEditorSheet(
                             )
                         }
                     }
+                    ZoneField(t.timeZone) { t = t.copy(timeZone = it) }
+                }
+                "cron" -> {
+                    OutlinedTextField(t.cronExpression, { t = t.copy(cronExpression = it) }, label = { Text("minute hour day month weekday") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    ZoneField(t.timeZone) { t = t.copy(timeZone = it) }
                 }
                 "once" -> {
                     // A run in the past never happens: said here, for a task whose time has gone by.
@@ -282,13 +300,17 @@ fun ScheduledTaskEditorSheet(
                 else -> Text("Runs on each request to the task's URL, shown once it is saved.", style = MaterialTheme.typography.bodyMedium)
             }
 
-            Text("Where", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
-            Choice("Project", projects, t.projectId) { t = t.copy(projectId = it, threadId = "") }
-            Choice("Thread", scheduledThreadModes, t.threadMode) { t = t.copy(threadMode = it) }
+            // A bot's task runs in the bot's own folder.
+            val inProject = t.botId.isEmpty()
+            if (inProject) {
+                Text("Where", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
+                Choice("Project", projects, t.projectId) { t = t.copy(projectId = it, threadId = "") }
+                Choice("Thread", scheduledThreadModes, t.threadMode) { t = t.copy(threadMode = it) }
+            }
             val threads = threadsOf(t.projectId)
             if (t.threadMode != "new_thread") ThreadChoice(threads, firstRunStartsThread, t.threadId) { t = t.copy(threadId = it); threadMode = null }
             val bound = t.threadMode != "new_thread" && t.threadId.isNotEmpty()
-            Text(
+            if (inProject) Text(
                 when (t.threadMode) {
                     "continue" -> "Each run is a new message in one thread, which remembers the earlier runs."
                     "fresh_session" -> "Each run is a new message in one thread, answered by an agent that starts without the earlier conversation."
@@ -296,7 +318,7 @@ fun ScheduledTaskEditorSheet(
                 },
                 style = MaterialTheme.typography.bodySmall,
             )
-            if (!bound) {
+            if (!bound && inProject) {
                 Choice("Folder", listOf("root" to "Project folder", "worktree" to "New worktree"), t.workspace) { t = t.copy(workspace = it) }
                 if (t.workspace == "worktree") OutlinedTextField(t.baseBranch, { t = t.copy(baseBranch = it) }, label = { Text("Base branch") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             }
@@ -321,7 +343,26 @@ fun ScheduledTaskEditorSheet(
                 if (t.runtimeMode == "approval-required") Text(ASKS_WARNING, style = MaterialTheme.typography.bodySmall)
                 Toggle("Plan first", t.interactionMode == "plan") { t = t.copy(interactionMode = if (it) "plan" else "default") }
             }
+            Toggle("May use my Claude plan", t.mayUsePlan) { t = t.copy(mayUsePlan = it) }
+            if (t.mayUsePlan) {
+                Text("Only for Claude signed in with a claude.ai plan. Runs stop at the share of its week kept for you in Settings.", style = MaterialTheme.typography.bodySmall)
+            }
             Toggle("Enabled", t.enabled) { t = t.copy(enabled = it) }
+
+            Text("Automation", style = MaterialTheme.typography.titleSmall, modifier = Modifier.sectionHeading())
+            Choice("Bot", listOf("" to "No bot") + bots, t.botId) { bot ->
+                val kept = bot.isNotEmpty() || (t.resultsTo != "bot_chat" && t.resultsTo != "owner_inbox")
+                t = t.copy(botId = bot, resultsTo = if (kept) t.resultsTo else "")
+                t = if (bot.isEmpty()) {
+                    if (projects.any { it.first == t.projectId }) t else t.copy(projectId = projects.firstOrNull()?.first.orEmpty())
+                } else {
+                    t.copy(threadMode = "new_thread", workspace = "root")
+                }
+            }
+            val botResults = if (t.botId.isEmpty()) emptyList() else listOfNotNull(("bot_chat" to "The bot's chat").takeIf { t.resultsTo == "bot_chat" }, "owner_inbox" to "My inbox")
+            val usual = if (t.botId.isEmpty()) listOf("" to "The usual place", "thread" to "Its thread") else listOf("" to "The bot's chat", "thread" to "A thread of its own")
+            Choice("Results", usual + botResults + ("none" to "Run history only"), t.resultsTo) { t = t.copy(resultsTo = it) }
+            OutlinedTextField(t.precheckCommand, { t = t.copy(precheckCommand = it) }, label = { Text("Run only if this shell command succeeds") }, singleLine = true, modifier = Modifier.fillMaxWidth())
 
             val summary = buildString {
                 val whenText = scheduleWhenText(t, "$runDate at $runTime", serverTimeZone, locale, is24Hour)
@@ -371,7 +412,7 @@ private fun PickerField(label: String, value: String, modifier: Modifier = Modif
 
 /** A clock that opens at `start`; a time `passed` says has gone by can't be chosen. */
 @Composable
-private fun TimeDialog(start: LocalTime, passed: (LocalTime) -> Boolean = { false }, onDismiss: () -> Unit, pick: (LocalTime) -> Unit) {
+internal fun TimeDialog(start: LocalTime, passed: (LocalTime) -> Boolean = { false }, onDismiss: () -> Unit, pick: (LocalTime) -> Unit) {
     val state = rememberTimePickerState(initialHour = start.hour, initialMinute = start.minute, is24Hour = android.text.format.DateFormat.is24HourFormat(LocalContext.current))
     val late = passed(LocalTime.of(state.hour, state.minute))
     AlertDialog(

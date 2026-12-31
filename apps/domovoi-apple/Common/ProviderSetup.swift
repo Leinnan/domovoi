@@ -60,6 +60,7 @@ struct ProviderSetupRows: View {
 
     var body: some View {
         let s = provider.signIn
+        if let choice = provider.subscriptionChoice { SubscriptionChoiceCard(choice: choice, send: update) }
         if provider.canAuthenticate && !provider.signedIn {
             if s.busy {
                 if !s.url.isEmpty, let url = URL(string: s.url) {

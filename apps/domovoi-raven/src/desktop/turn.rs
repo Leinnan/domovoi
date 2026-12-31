@@ -2,7 +2,8 @@ use domovoi_core::{
     Event,
     view::{
         BubbledRequestView, DelegateView, MachineHandoffView, PendingSendView, QueuedMessageView,
-        ThreadMoveView, ThreadPageView, ThreadToolRowView, ThreadToolsView,
+        SubscriptionChoiceView, ThreadMoveView, ThreadPageView, ThreadToolRowView, ThreadToolsView,
+        UntrustedFolderView,
     },
 };
 use raven::*;
@@ -19,6 +20,12 @@ pub struct Turn {
     limit_card: Rid,
     limit_body: Rid,
     limit_state: Option<(String, String)>,
+    choice_card: Rid,
+    choice_body: Rid,
+    choice_state: Option<SubscriptionChoiceView>,
+    trust_card: Rid,
+    trust_body: Rid,
+    trust_state: Option<UntrustedFolderView>,
     status_card: Rid,
     status: Rid,
     progress_card: Rid,
@@ -56,6 +63,14 @@ impl Turn {
         outline_from_theme(limit_card, 1.0);
         let limit_body = add(limit_card, panel(R_WIDGET_HBOX, 8.0));
         visible(limit_card, false);
+        let choice_card = card(list, "card", 12.0, 9.0);
+        unsafe { Rwidget_set_name(choice_card, c"subscription-choice".as_ptr()) };
+        let choice_body = add(choice_card, panel(R_WIDGET_VBOX, 6.0));
+        visible(choice_card, false);
+        let trust_card = card(list, "card", 12.0, 9.0);
+        unsafe { Rwidget_set_name(trust_card, c"untrusted-folder".as_ptr()) };
+        let trust_body = add(trust_card, panel(R_WIDGET_VBOX, 6.0));
+        visible(trust_card, false);
         let status_card = card(list, "card", 12.0, 9.0);
         let status = add(status_card, panel(R_WIDGET_VBOX, 6.0));
         visible(status_card, false);
@@ -84,6 +99,12 @@ impl Turn {
             limit_card,
             limit_body,
             limit_state: None,
+            choice_card,
+            choice_body,
+            choice_state: None,
+            trust_card,
+            trust_body,
+            trust_state: None,
             status_card,
             status,
             progress_card,
@@ -273,13 +294,20 @@ impl Turn {
         if !thread.background.is_empty() {
             status.push((thread.background.clone(), None));
         }
-        if !thread.background_tasks.is_empty() {
-            status.push((
-                format!("Background activity · {}", thread.background_tasks.len()),
-                None,
-            ));
+        let running_tasks: Vec<_> = thread
+            .background_tasks
+            .iter()
+            .filter(|t| t.running)
+            .collect();
+        if !running_tasks.is_empty() {
+            let label = if running_tasks.len() == 1 {
+                "Tasks · 1 running · Inspect".to_owned()
+            } else {
+                format!("Tasks · {} running · Inspect", running_tasks.len())
+            };
+            status.push((label, Some(Event::OpenTasksPanel)));
         }
-        for task in &thread.background_tasks {
+        for task in running_tasks.iter().take(2) {
             let text = [
                 task.label.as_str(),
                 task.progress.as_deref().unwrap_or(&task.status),
@@ -288,12 +316,15 @@ impl Turn {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
-            status.push((
-                text,
-                task.child_thread_id
-                    .clone()
-                    .map(|thread_id| Event::SelectThread { thread_id }),
-            ));
+            let ev = task
+                .child_thread_id
+                .clone()
+                .map(|thread_id| Event::InspectBackgroundTask {
+                    task_id: task.id.clone(),
+                    thread_id,
+                })
+                .or(Some(Event::OpenTasksPanel));
+            status.push((text, ev));
         }
         for child in &thread.waiting_children {
             status.push((
@@ -390,6 +421,22 @@ impl Turn {
             }
         }
         visible(self.limit_card, limit_state.is_some());
+        if switched || self.choice_state != thread.subscription_choice {
+            self.choice_state.clone_from(&thread.subscription_choice);
+            unsafe { Rwidget_clear_children(self.choice_body) };
+            if let Some(choice) = &self.choice_state {
+                subscription_choice(self.choice_body, choice, actions);
+            }
+        }
+        visible(self.choice_card, self.choice_state.is_some());
+        if switched || self.trust_state != thread.untrusted_folder {
+            self.trust_state.clone_from(&thread.untrusted_folder);
+            unsafe { Rwidget_clear_children(self.trust_body) };
+            if let Some(folder) = &self.trust_state {
+                untrusted_folder(self.trust_body, folder, actions);
+            }
+        }
+        visible(self.trust_card, self.trust_state.is_some());
         if switched || self.status_state != status {
             unsafe { Rwidget_clear_children(self.status) };
             for (text, event) in &status {
@@ -454,7 +501,7 @@ impl Turn {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
-            if summary.is_empty() {
+            if summary.is_empty() || !thread.shows_work {
                 None
             } else {
                 let implement_id = thread
@@ -575,6 +622,8 @@ impl Turn {
                 self.work.root,
                 self.queue,
                 self.limit_card,
+                self.choice_card,
+                self.trust_card,
                 self.status_card,
                 self.progress_card,
                 self.handoff,

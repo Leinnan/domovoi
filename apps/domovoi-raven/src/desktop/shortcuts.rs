@@ -41,11 +41,19 @@ pub enum AppCommand {
     FindNext(bool),
     ReloadThread,
     Refresh,
+    /// To your previous (-1) or next (1) message.
+    StepMessage(i32),
 }
 
 pub fn app_command(key: i32, modifiers: u32) -> Option<AppCommand> {
     let shift = COMMAND | R_MOD_SHIFT as u32;
     let option = COMMAND | R_MOD_ALT as u32;
+    // Control-Alt-arrow moves between workspaces on Linux and Windows' tools.
+    let step = if cfg!(target_os = "macos") {
+        option
+    } else {
+        R_MOD_ALT as u32
+    };
     Some(match key {
         R_KEY_K if modifiers == COMMAND => AppCommand::Palette("commands"),
         R_KEY_P if modifiers == COMMAND => AppCommand::Palette("files"),
@@ -61,6 +69,8 @@ pub fn app_command(key: i32, modifiers: u32) -> Option<AppCommand> {
         R_KEY_G if modifiers == shift => AppCommand::FindNext(false),
         R_KEY_R if modifiers == COMMAND => AppCommand::ReloadThread,
         R_KEY_R if modifiers == shift => AppCommand::Refresh,
+        R_KEY_UP if modifiers == step => AppCommand::StepMessage(-1),
+        R_KEY_DOWN if modifiers == step => AppCommand::StepMessage(1),
         _ => return None,
     })
 }
@@ -221,6 +231,7 @@ mod tests {
             app_command(R_KEY_K, COMMAND),
             Some(AppCommand::Palette("commands"))
         );
+        assert_eq!(app_command(R_KEY_UP, 0), None);
         assert_eq!(app_command(R_KEY_K, 0), None);
         assert_eq!(spelled("⌘⇧A"), "Ctrl+Shift+A");
     }

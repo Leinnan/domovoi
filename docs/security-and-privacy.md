@@ -88,6 +88,10 @@ To show DeepSeek's balance or Z.ai's GLM Coding Plan usage, the server makes a d
 
 Successful reports are cached in `<home>/userdata/model-service-balances.json` and `<home>/userdata/model-service-usage.json`, readable only by this user. Each entry contains the normalized report, its checked time, the destination revision and a fingerprint of the key, never the API key itself. A cached report is discarded when the key or service address changes or the service is removed, including changes made while the server was stopped. Reads happen only on the shared account-report triggers (opening Usage, an explicit refresh, a passing connection test, or after work on the service); usage refreshes do not change the service revision or move conversations.
 
+### Pull requests from other repositories
+
+Claude Code runs a folder's hooks and MCP servers when it opens it. In a checkout of a fork's pull request those are a stranger's, so Domovoi opens Claude there without them, and without the fork's `CLAUDE.md` and skills, until a person chooses **Trust This Folder** in the thread. It does not stop an agent from running the fork's code when a turn asks for that and the thread's permissions allow it. [The details](claude-code.md#pull-requests-from-other-repositories).
+
 ### Administrator policy (`policy.json`)
 
 Teams and security-conscious users can deploy a read-only administrator policy file (`policy.json`) to lock server settings or disable remote access, webhooks, specific providers, or the preview tunnel. When a policy disables remote access (`limits.clients` omitting `remote`), iroh does not start and existing remote device sessions are signed out on startup.

@@ -7,7 +7,7 @@ use crate::orchestration::events::Outline;
 use crate::time_fmt::{iso_from_millis, millis_from_iso, now_millis};
 use domovoi_model::typed::command::{
     ThreadAutoSettleSet, ThreadDelete, ThreadIssueLinkCommand, ThreadIssueUnlink, ThreadMarkUnread,
-    ThreadMetadataUpdate, ThreadProjectAdoptFolder, ThreadSnooze, ThreadTagSet,
+    ThreadMetadataUpdate, ThreadProjectAdoptFolder, ThreadSnooze, ThreadTagSet, ThreadTagsSet,
     ThreadTitleRegenerationComplete, ThreadToolOverrideSet, ThreadUnsnooze, ThreadVisit,
     ThreadWorkspaceMove,
 };
@@ -397,8 +397,11 @@ impl Orchestrator {
         }
         thread.project_id = c.project_id.clone();
         thread.worktree_path = c.worktree_path.clone();
-        // They are of the checkout it leaves.
-        thread.branch = None;
+        // Read the destination checkout's branch so the header stays true.
+        thread.branch = domovoi_vcs::checkout_of(std::path::Path::new(folder))
+            .and_then(|checkout| checkout.branch);
+        thread.worktree_adopted = None;
+        thread.detected_workspace = Some(None);
         thread.base_branch = None;
         thread.branch_pull_request = Some(None);
         let written =
@@ -411,6 +414,85 @@ impl Orchestrator {
             thread_id: c.thread_id.as_str().to_owned(),
         });
         Ok(written)
+    }
+
+    /// `thread.workspace.adopt`: updates the thread's checkout when the agent
+    /// itself enters or exits a worktree, keeping the active provider session
+    /// intact via `ProviderThread.session_cwd`.
+    pub(super) fn workspace_adopt(
+        &self,
+        c: &domovoi_model::typed::command::ThreadWorkspaceAdopt,
+    ) -> Result<DispatchResult, Refusal> {
+        let mut thread = self.thread(&c.thread_id)?;
+        if let Some(wt) = &c.worktree_path {
+            thread.worktree_path = wt.clone();
+        }
+        if let Some(branch) = &c.branch {
+            thread.branch = branch.clone();
+        }
+        if let Some(adopted) = c.adopted {
+            thread.worktree_adopted = if adopted && thread.worktree_path.is_some() {
+                Some(true)
+            } else {
+                None
+            };
+        }
+        thread.detected_workspace = Some(None);
+        thread.updated_at = now();
+        let origin = Self::origin(&c.command_id, Some(&thread.provider_instance_id));
+        let tid = c.thread_id.as_str();
+        let mut seq = self
+            .store
+            .append_event(
+                tid,
+                EventBody::Thread {
+                    change: ThreadChange::MetadataUpdated,
+                    thread: Box::new(thread.clone()),
+                },
+                &origin,
+            )?
+            .sequence;
+        if let (Some(session_cwd), Some(pt_id)) =
+            (&c.session_cwd, thread.active_provider_thread_id.as_ref())
+            && let Some(mut pt) = self
+                .store
+                .record::<domovoi_model::typed::ProviderThread>(tid, pt_id.as_str())?
+        {
+            pt.session_cwd = Some(session_cwd.clone());
+            pt.updated_at = now();
+            seq = self
+                .store
+                .append_event(tid, EventBody::ProviderThreadUpdated(Box::new(pt)), &origin)?
+                .sequence;
+        }
+        self.answer(Some(seq))
+    }
+
+    /// `thread.workspace.detected`: sets or clears a weak workspace suggestion.
+    pub(super) fn detected_workspace_set(
+        &self,
+        c: &domovoi_model::typed::command::ThreadDetectedWorkspaceSet,
+    ) -> Result<DispatchResult, Refusal> {
+        let mut thread = self.thread(&c.thread_id)?;
+        let changed = match &c.detected_workspace {
+            Some(next) => {
+                let before = thread.detected_workspace.as_ref().and_then(Option::as_ref);
+                let after = next.as_ref();
+                if before == after {
+                    false
+                } else {
+                    thread.detected_workspace = Some(next.clone());
+                    true
+                }
+            }
+            None => false,
+        };
+        self.write_thread(
+            &c.command_id,
+            ThreadChange::MetadataUpdated,
+            thread,
+            changed,
+        )
     }
 
     pub(super) fn auto_settle_set(
@@ -469,6 +551,28 @@ impl Orchestrator {
             tags.push(tag.to_owned());
         }
         thread.tags = Some(tags);
+        self.write_thread(&c.command_id, ThreadChange::TagsUpdated, thread, false)
+    }
+
+    /// `thread.tags.set`: replaces the thread's user tag ids (`TagDefinition.id`).
+    /// Idempotent; an empty list clears them.
+    pub(super) fn tags_set(&self, c: &ThreadTagsSet) -> Result<DispatchResult, Refusal> {
+        let mut thread = self.thread(&c.thread_id)?;
+        let mut tag_ids: Vec<String> = Vec::new();
+        for raw in &c.tag_ids {
+            let id = raw.trim();
+            if id.is_empty() || id.chars().count() > 64 || id.chars().any(char::is_control) {
+                return Err(Refusal::InvalidTag);
+            }
+            if !tag_ids.iter().any(|held| held == id) {
+                tag_ids.push(id.to_owned());
+            }
+        }
+        thread.tag_ids = if tag_ids.is_empty() {
+            None
+        } else {
+            Some(tag_ids)
+        };
         self.write_thread(&c.command_id, ThreadChange::TagsUpdated, thread, false)
     }
 

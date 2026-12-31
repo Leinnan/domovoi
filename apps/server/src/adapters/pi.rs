@@ -272,7 +272,7 @@ pub struct PiSession {
     rpc: Arc<PiRpc>,
     events: Arc<Mutex<mpsc::UnboundedReceiver<PiEvent>>>,
     pub runtime_mode: String,
-    pub cwd: String,
+    cwd: std::sync::RwLock<String>,
     session_file: std::sync::Mutex<String>,
     /// pi's own model and thinking level when it started: what `default` restores.
     baseline: (Value, Option<String>),
@@ -288,6 +288,20 @@ pub struct PiSession {
 }
 
 impl PiSession {
+    pub fn cwd(&self) -> String {
+        self.cwd
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_cwd(&self, next: String) {
+        *self
+            .cwd
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
     /// Starts pi for a thread: on its session file when it has one, on a copy
     /// of the fork source for a forked thread's first turn, else on a new session.
     pub async fn start(
@@ -322,6 +336,12 @@ impl PiSession {
             &input.runtime_mode,
             crate::mcp::session_for(&input.thread_id),
         );
+        // A bot's chat is told who it is, tools or not.
+        let tools_on = crate::mcp::session_for(&input.thread_id).is_some();
+        if let Some(text) = crate::agent_instructions::for_thread(&input.thread_id, tools_on) {
+            env.retain(|(name, _)| name != crate::pi_rpc::INSTRUCTIONS_ENV);
+            env.push((crate::pi_rpc::INSTRUCTIONS_ENV.into(), Some(text)));
+        }
         let (tools, problems) = crate::agent_tools::agents::pi(&input.tools);
         env.push((crate::pi_rpc::TOOLS_ENV.into(), tools));
         env.push((
@@ -379,7 +399,7 @@ impl PiSession {
             rpc,
             events: Arc::new(Mutex::new(events)),
             runtime_mode: input.runtime_mode.clone(),
-            cwd: input.cwd.clone(),
+            cwd: std::sync::RwLock::new(input.cwd.clone()),
             session_file: std::sync::Mutex::new(file),
             baseline: (
                 state["model"].clone(),
@@ -1035,6 +1055,8 @@ impl PiSession {
                     &format!("{base}:compaction:{}", state.compaction),
                     Work::Compaction {
                         before_token_count: None,
+                        after_token_count: None,
+                        summary: None,
                     },
                     TurnItemStatus::Running,
                 );
@@ -1058,6 +1080,8 @@ impl PiSession {
                     &id,
                     Work::Compaction {
                         before_token_count: before,
+                        after_token_count: None,
+                        summary: None,
                     },
                     status,
                 );

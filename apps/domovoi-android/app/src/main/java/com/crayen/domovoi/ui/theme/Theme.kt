@@ -18,6 +18,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.material3.Typography
 
 /** Spacing on a 4 dp grid (`Theme.swift` `Space`). */
 object Space {
@@ -29,7 +31,7 @@ object Space {
     val xl = 24.dp
     val xxl = 32.dp
     /** The widest a column of reading text gets. */
-    val column = 840.dp
+    val column = ChatMetrics.column
 }
 
 /** Colours by meaning, beside the Material roles (`Theme.swift` `Tint`). */
@@ -81,11 +83,23 @@ private val DarkScheme = darkColorScheme(
 
 val DomovoiShapes = Shapes(
     extraSmall = RoundedCornerShape(6.dp),
-    small = RoundedCornerShape(8.dp),
-    medium = RoundedCornerShape(16.dp),
+    small = RoundedCornerShape(ChatMetrics.blockRadius),
+    medium = RoundedCornerShape(ChatMetrics.cardRadius),
     large = RoundedCornerShape(20.dp),
     extraLarge = RoundedCornerShape(28.dp),
 )
+
+/** Material's text styles at the chat's sizes, and without the letter spacing it adds to running text. */
+val DomovoiTypography = Typography().run {
+    copy(
+        bodyLarge = bodyLarge.copy(fontSize = ChatMetrics.body, lineHeight = ChatMetrics.bodyLine, letterSpacing = 0.sp),
+        bodyMedium = bodyMedium.copy(fontSize = ChatMetrics.step, letterSpacing = 0.sp),
+        bodySmall = bodySmall.copy(letterSpacing = 0.sp),
+        labelLarge = labelLarge.copy(letterSpacing = 0.sp),
+        labelMedium = labelMedium.copy(fontSize = ChatMetrics.meta, letterSpacing = 0.sp),
+        labelSmall = labelSmall.copy(letterSpacing = 0.sp),
+    )
+}
 
 @Composable
 fun DomovoiTheme(dark: Boolean = isSystemInDarkTheme(), dynamic: Boolean = true, content: @Composable () -> Unit) {
@@ -96,6 +110,6 @@ fun DomovoiTheme(dark: Boolean = isSystemInDarkTheme(), dynamic: Boolean = true,
         else -> LightScheme
     }
     CompositionLocalProvider(LocalTints provides if (dark) DarkTints else LightTints) {
-        MaterialTheme(colorScheme = scheme, shapes = DomovoiShapes, content = content)
+        MaterialTheme(colorScheme = scheme, shapes = DomovoiShapes, typography = DomovoiTypography, content = content)
     }
 }

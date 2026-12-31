@@ -87,11 +87,9 @@ enum SidebarFocus {
 
     @MainActor
     static var isSidebarFirstResponder: Bool {
-        if isSidebarListFirstResponder { return true }
-        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
-           textView.delegate is NSSearchField {
-            return true
-        }
-        return false
+        isSidebarListFirstResponder || searchFieldFocused
     }
+
+    /// Set by the sidebar's search field.
+    static var searchFieldFocused = false
 }

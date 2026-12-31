@@ -48,6 +48,8 @@ import com.crayen.domovoi.core.Core
 import com.crayen.domovoi.ui.theme.LocalTints
 import com.crayen.domovoi.ui.theme.Space
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 /** The core, for composables deep in rows that are not handed it
  *  (`DiagramPreview` asks it for the server's drawing). */
@@ -56,6 +58,13 @@ val LocalCore = staticCompositionLocalOf<Core?> { null }
 /** Collects one slice of the core's view model. */
 @Composable
 fun <T> StateFlow<T>.watch(): State<T> = collectAsStateWithLifecycle()
+
+/** Collects part of a slice: what reads it redraws only when that part changes. [part] reads nothing but what it is given. */
+@Composable
+fun <T, R> StateFlow<T>.watch(part: (T) -> R): State<R> {
+    val parts = remember(this) { map(part).distinctUntilChanged() }
+    return parts.collectAsStateWithLifecycle(remember(this) { part(value) })
+}
 
 /** A thread's state in a row: spinner, raised hand, error, stop, or an unread dot. */
 @Composable
@@ -115,15 +124,36 @@ fun agentColor(source: String): androidx.compose.ui.graphics.Color? {
     }
 }
 
+/** A small pill badge displaying a section's count, optionally tinted for actionable sections. */
+@Composable
+fun CountBadge(
+    count: UInt,
+    tint: androidx.compose.ui.graphics.Color? = null,
+    muted: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val fg = tint ?: MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (muted) 0.65f else 1f)
+    val bg = tint?.copy(alpha = 0.14f) ?: MaterialTheme.colorScheme.surfaceContainerHighest
+    Surface(color = bg, shape = CircleShape, modifier = modifier) {
+        Text(
+            "$count",
+            style = MaterialTheme.typography.labelSmall,
+            color = fg,
+            fontWeight = if (tint != null) FontWeight.SemiBold else FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.5.dp),
+        )
+    }
+}
+
 /** A section title in a list. */
 @Composable
 fun SectionHeader(text: String, modifier: Modifier = Modifier, icon: ImageVector? = null, tint: androidx.compose.ui.graphics.Color? = null, leading: @Composable (() -> Unit)? = null, trailing: @Composable (() -> Unit)? = null) {
     androidx.compose.foundation.layout.Row(
-        modifier.fillMaxWidth().padding(start = Space.l, end = Space.xs, top = Space.l, bottom = Space.xs),
+        modifier.fillMaxWidth().padding(start = Space.m, end = Space.s, top = Space.m, bottom = Space.xs),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Space.s),
     ) {
-        val color = tint ?: MaterialTheme.colorScheme.primary
+        val color = tint ?: MaterialTheme.colorScheme.onSurfaceVariant
         leading?.invoke()
         icon?.let { Icon(it, null, tint = color, modifier = Modifier.size(16.dp)) }
         // At the largest text sizes a title takes the lines it needs instead of being cut.
@@ -207,8 +237,8 @@ fun View.haptic(moment: Haptic) {
 fun duration(ms: Long): String {
     val s = (ms / 1000).toInt()
     return when {
-        s < 60 -> "$s s"
-        s < 3600 -> "${s / 60} min ${s % 60} s"
-        else -> "${s / 3600} h ${s % 3600 / 60} min"
+        s < 60 -> "${s}s"
+        s < 3600 -> "${s / 60}m ${(s % 60).toString().padStart(2, '0')}s"
+        else -> "${s / 3600}h ${(s % 3600 / 60).toString().padStart(2, '0')}m"
     }
 }

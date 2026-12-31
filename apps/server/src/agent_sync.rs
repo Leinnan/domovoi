@@ -112,7 +112,7 @@ fn now_iso() -> String {
 /// roots marked removed.
 fn reconcile_roots(store: &Store) -> rusqlite::Result<HashSet<String>> {
     let present: HashSet<String> = store
-        .list_projects()
+        .people_projects()
         .map(|ps| ps.into_iter().map(|p| norm(&p.workspace_root)).collect())
         .unwrap_or_default();
     store.db().with(|c| {
@@ -350,7 +350,7 @@ fn imported_roots(store: &Store) -> Vec<(String, String)> {
         .map(|c| norm(&c))
         .collect();
     store
-        .list_projects()
+        .people_projects()
         .unwrap_or_default()
         .into_iter()
         .filter(|p| cwds.contains(&norm(&p.workspace_root)))

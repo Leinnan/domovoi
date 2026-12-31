@@ -35,13 +35,18 @@ class SystemSurfaces(private val context: Context, private val core: Core) {
     /** What the surfaces outside the app are drawn from. */
     private data class Outside(val sidebar: SidebarView, val server: String, val serverId: String, val attention: Int)
 
+    private var lastLiveWanted = false
+
     fun start() {
         scope.launch {
             combine(core.view.sidebar, core.view.connection) { s, c -> Outside(s, c.environmentLabel, serverId(c), c.activity.attention.toInt()) }
                 .distinctUntilChanged()
                 .collect { (sidebar, server, serverId, attention) ->
-                    // A turn under way while the app is in front: the service keeps it going if the user leaves.
-                    if (core.foreground && LiveTurnService.live(sidebar.surfaceThreads).isNotEmpty()) LiveTurnService.start(context)
+                    // A turn under way while the app is in front: start once per live transition
+                    // (not on every 3 s tunnel RTT update).
+                    val liveWanted = core.foreground && LiveTurnService.live(sidebar.surfaceThreads).isNotEmpty()
+                    if (liveWanted && !lastLiveWanted) LiveTurnService.start(context)
+                    lastLiveWanted = liveWanted
                     writeSnapshot(sidebar, server, serverId, attention)
                 }
         }

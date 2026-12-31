@@ -331,6 +331,104 @@ impl Services {
                 default_picker(card, default, connected, actions);
             }
         }
+        let detect_row = add(card, panel(R_WIDGET_HBOX, 8.0));
+        let detect_btn = add(
+            detect_row,
+            button(
+                if view.detecting {
+                    "Detecting oMLX…"
+                } else {
+                    "Detect oMLX"
+                },
+                R_BUTTON_FLAT,
+                actions,
+                Action::core(Event::DetectLocalModelServices),
+            ),
+        );
+        class(detect_btn, "chip");
+        enabled(detect_btn, connected && !view.detecting);
+        let detect_hint = add(
+            detect_row,
+            label(
+                "Probes port 8000 and non-secret ~/.omlx/settings.json only when clicked.",
+                12.0,
+                false,
+            ),
+        );
+        class(detect_hint, "muted");
+        unsafe { Rslot_set_valign(detect_hint, R_VALIGN_CENTER) };
+        if !view.detect_message.is_empty() {
+            muted(card, &view.detect_message, 12.0);
+        }
+        for detected in &view.detected {
+            let item = add(card, panel(R_WIDGET_VBOX, 4.0));
+            class(item, "card");
+            let title = if detected.source.is_empty() {
+                format!("{} ({})", detected.label, detected.base_url)
+            } else {
+                format!(
+                    "{} ({}) — from {}",
+                    detected.label, detected.base_url, detected.source
+                )
+            };
+            add(item, label(&title, 14.0, true));
+            let detail = if !detected.note.is_empty() {
+                detected.note.clone()
+            } else if detected.model_count == 0 {
+                "No chat or vision models listed yet.".to_owned()
+            } else if detected.loaded_model_count > 0 {
+                format!(
+                    "{} model{}, {} loaded.",
+                    detected.model_count,
+                    if detected.model_count == 1 { "" } else { "s" },
+                    detected.loaded_model_count
+                )
+            } else {
+                format!(
+                    "{} model{} available.",
+                    detected.model_count,
+                    if detected.model_count == 1 { "" } else { "s" }
+                )
+            };
+            muted(item, &detail, 12.0);
+            if detected.configured_service_id.is_empty() {
+                let b = add(
+                    item,
+                    button(
+                        &format!("Add {}", detected.label),
+                        R_BUTTON_DEFAULT,
+                        actions,
+                        Action::core(Event::StartDetectedServiceDraft {
+                            detected_id: detected.id.clone(),
+                        }),
+                    ),
+                );
+                class(b, "btn-secondary");
+                unsafe { Rslot_set_halign(b, R_HALIGN_LEFT) };
+                enabled(b, connected);
+            } else if detected.new_models_count > 0 {
+                let b = add(
+                    item,
+                    button(
+                        &format!(
+                            "Sync {} new model{}",
+                            detected.new_models_count,
+                            if detected.new_models_count == 1 { "" } else { "s" }
+                        ),
+                        R_BUTTON_FLAT,
+                        actions,
+                        Action::core(Event::StartDetectedServiceDraft {
+                            detected_id: detected.id.clone(),
+                        }),
+                    ),
+                );
+                class(b, "chip");
+                unsafe { Rslot_set_halign(b, R_HALIGN_LEFT) };
+                enabled(b, connected);
+            } else {
+                muted(item, "Already added.", 12.0);
+            }
+        }
         let add_title = add(card, label("Add a service", 14.0, true));
         class(add_title, "muted");
         for self_hosted in [false, true] {

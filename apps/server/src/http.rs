@@ -20,7 +20,9 @@ use crate::control;
 use crate::rpc;
 use crate::state::{ConnCtx, SharedState};
 use crate::wire::auth::AuthInvalidError;
-use axum::extract::{ConnectInfo, Extension, Form, Query, Request, State, WebSocketUpgrade};
+use axum::extract::{
+    ConnectInfo, Extension, Form, Query, RawQuery, Request, State, WebSocketUpgrade,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -81,6 +83,7 @@ pub fn router(state: SharedState) -> Router {
         .route(crate::wire::environment::OLD_ROUTE, get(environment))
         .route("/api/auth/session", get(auth_session))
         .route("/oauth/token", post(token_exchange))
+        .route(crate::agent_tools::oauth::CALLBACK, get(mcp_signed_in))
         .route("/api/auth/websocket-ticket", post(ws_ticket))
         .route("/api/auth/websocket-ticket/{use}", post(ws_ticket))
         .route("/api/auth/clients/revoke", post(revoke_client))
@@ -89,6 +92,7 @@ pub fn router(state: SharedState) -> Router {
             post(revoke_other_clients),
         )
         .route("/api/domovoi/remote", get(remote_status))
+        .route("/api/domovoi/diagnostics", get(diagnostics_snapshot))
         .route("/api/domovoi/terminals", get(terminal_details))
         .route("/api/domovoi/remote/pairing", post(remote_pairing))
         .route("/api/domovoi/remote/configure", post(remote_configure))
@@ -150,6 +154,13 @@ pub fn router(state: SharedState) -> Router {
             post(mcp_post)
                 .get(|| async { StatusCode::METHOD_NOT_ALLOWED })
                 .delete(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .route(
+            &format!("{}/{{id}}", crate::mcp::forward::ROUTE),
+            post(mcp_filter)
+                .get(mcp_filter)
+                .delete(mcp_filter)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route("/api/assets/attachment/{token}", get(attachment_asset))
         .route(
@@ -392,7 +403,8 @@ async fn guard_host(State(state): State<SharedState>, request: Request, next: Ne
     let safe = matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD
-    ) || path == "/mcp";
+    ) || path == "/mcp"
+        || path.starts_with(crate::mcp::forward::ROUTE);
     if !safe && let Some(origin) = request.headers().get(header::ORIGIN) {
         let origin = shown(origin);
         if !own_origin(&origin, &host) {
@@ -894,6 +906,41 @@ async fn artifact_bundle(
         .into_response()
 }
 
+/// Where the server machine's browser lands after signing in to an MCP
+/// server ([`crate::agent_tools::oauth`]). It takes no session: the `state`
+/// in the address is one this server made, and takes once.
+async fn mcp_signed_in(peer: Peer, RawQuery(query): RawQuery) -> Response {
+    if peer.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let result = crate::agent_tools::oauth::returned(&query.unwrap_or_default()).await;
+    let (status, title, detail) = match result {
+        Ok(()) => (
+            StatusCode::OK,
+            "Signed in",
+            "You can close this page.".to_owned(),
+        ),
+        Err(why) => (StatusCode::BAD_REQUEST, "Not signed in", why),
+    };
+    let detail = detail
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let page = format!(
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>{title} · Domovoi</title><body style=\"font:16px system-ui;margin:3em auto;max-width:28em;padding:0 1em\"><h1>{title}</h1><p>{detail}</p>"
+    );
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        page,
+    )
+        .into_response()
+}
+
 async fn artifact_react(
     State(state): State<SharedState>,
     axum::extract::Path(token): axum::extract::Path<String>,
@@ -1253,6 +1300,19 @@ async fn terminal_details(
         return response;
     }
     Json(state.terminals.attention_summaries()).into_response()
+}
+
+/// Domovoi only: local-only connection diagnostics (zero external telemetry).
+async fn diagnostics_snapshot(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    peer: Peer,
+) -> Response {
+    if let Err(r) = require_permission(&state, &headers, &peer, "access:read") {
+        return r;
+    }
+    let (hits, misses) = state.auth.cache_stats();
+    Json(state.diagnostics.snapshot(hits, misses)).into_response()
 }
 
 /// Domovoi only: remote access status.
@@ -1846,6 +1906,21 @@ async fn mcp_post(
     }
 }
 
+/// An MCP server of the user's, reached through Domovoi
+/// (`crate::mcp::forward`); local connections with the route's token only.
+async fn mcp_filter(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    peer: Peer,
+    body: axum::body::Bytes,
+) -> Response {
+    if peer.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    crate::mcp::forward::forward(&id, method, &headers, body).await
+}
+
 async fn server_stop(State(state): State<SharedState>, headers: HeaderMap, peer: Peer) -> Response {
     if let Err(r) = require_permission(&state, &headers, &peer, "access:write") {
         return r;
@@ -1873,6 +1948,7 @@ fn provider_refusal(message: String) -> Response {
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum ModelServicesRequest {
     List,
+    Detect,
     Save {
         input: domovoi_model::typed::ModelServiceSaveInput,
     },
@@ -1917,6 +1993,10 @@ async fn model_services(
     let userdata = state.paths.userdata.clone();
     let (changes, answer) = match body {
         ModelServicesRequest::List => (false, to_value(Ok(crate::model_services::list(&userdata)))),
+        ModelServicesRequest::Detect => (
+            false,
+            to_value(Ok(crate::model_services::detect_local(&userdata).await)),
+        ),
         ModelServicesRequest::Save { input } => (
             true,
             blocking(move || to_value(crate::model_services::save(&userdata, input))).await,
@@ -2082,12 +2162,14 @@ async fn shell_snapshot(
     if let Err(r) = require_session(&state, &headers, &peer) {
         return r;
     }
-    // A read that fails is not "resumable": the client gets a snapshot.
+    // A read that fails or is past event-log retention is not "resumable":
+    // the client gets a fresh snapshot.
     if q.resume_from.is_some_and(|seq| {
         state
             .store
             .latest_sequence()
             .is_ok_and(|latest| seq <= latest)
+            && state.store.replays_from(seq).unwrap_or(false)
     }) {
         return Json(Resumable { resumable: true }).into_response();
     }
@@ -2341,7 +2423,22 @@ async fn ws(
     // says which side to update: an app from before the versions were
     // compared shows nothing else the server can send it.
     if let Some(advice) = update_advice(&q) {
-        return upgrade.on_upgrade(move |socket| tell_to_update(socket, advice));
+        state.diagnostics.inc(&state.diagnostics.ws_update_advised);
+        state.diagnostics.record("ws", "update_advised");
+        let live = state.connections.open(&session.token_hash);
+        return upgrade.on_upgrade(move |socket| async move {
+            tokio::select! {
+                () = tell_to_update(socket, advice) => {}
+                () = live.cancel.cancelled() => {}
+            }
+            drop(live);
+        });
+    }
+    let windowed_ack = q.get("ack").is_some_and(|v| v == "window");
+    if windowed_ack {
+        state
+            .diagnostics
+            .inc(&state.diagnostics.windowed_ack_sessions);
     }
     let options = ConnectionOptions {
         // A client that vanished (no Close frame) is closed within about 40 s,
@@ -2349,6 +2446,12 @@ async fn ws(
         heartbeat: Some(heartbeat_interval()),
         // A client that reads packed frames says so.
         pack: q.contains_key("pack"),
+        // Credit-based stream acks when requested by newer clients.
+        max_unacked_chunks: if windowed_ack {
+            domovoi_rpc::connection::WINDOWED_ACK_CHUNKS
+        } else {
+            1
+        },
         ..Default::default()
     };
     let live = state.connections.open(&session.token_hash);
@@ -2364,6 +2467,9 @@ async fn ws(
         connection_id: live.id,
     });
     upgrade.on_upgrade(move |socket| async move {
+        ctx.state.diagnostics.inc(&ctx.state.diagnostics.ws_opened);
+        ctx.state.diagnostics.record("ws", "opened");
+        let diag = ctx.state.diagnostics.clone();
         // Revoking the session (or stopping the server) cancels `live`: the
         // client gets a Close frame. Handlers that do not stop within a few
         // seconds are cut off with the socket.
@@ -2375,6 +2481,8 @@ async fn ws(
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             } => {}
         }
+        diag.inc(&diag.ws_closed);
+        diag.record("ws", "closed");
         drop(live);
     })
 }
@@ -2423,7 +2531,22 @@ async fn rpc_stream(
         greet(&mut writer, &refused("missing_credential")).await;
         return writer.finish().await;
     };
-    let session = match state.auth.redeem_ws_ticket(&hello.ticket, Some(&peer)) {
+    let session = match hello
+        .bearer
+        .as_deref()
+        .filter(|b| !b.is_empty() && hello.ticket.is_empty())
+    {
+        // Direct device-bound bearer auth over iroh (skips HTTP ticket minting).
+        Some(bearer) => {
+            state.diagnostics.inc(&state.diagnostics.rpc_bearer_auth);
+            state.auth.authenticate_bearer(bearer, Some(&peer))
+        }
+        None => {
+            state.diagnostics.inc(&state.diagnostics.rpc_ticket_auth);
+            state.auth.redeem_ws_ticket(&hello.ticket, Some(&peer))
+        }
+    };
+    let session = match session {
         Ok(Some(session)) => session,
         _ => {
             greet(&mut writer, &refused("invalid_credential")).await;
@@ -2431,6 +2554,14 @@ async fn rpc_stream(
         }
     };
     if !greet(&mut writer, &Greeting::Welcome).await {
+        return;
+    }
+    let live = state.connections.open(&session.token_hash);
+    // A revoke between auth and `open` found no socket to close.
+    if !matches!(
+        state.auth.session_for_hash(&session.token_hash),
+        Ok(Some(_))
+    ) {
         return;
     }
     // A client of another protocol version is told which side to update, and
@@ -2441,17 +2572,19 @@ async fn rpc_stream(
                 defect: advice.into(),
             },
         );
-        while writer.send(frame.as_bytes()).await.is_ok()
-            && matches!(reader.next().await, Ok(Some(_)))
-        {}
-        return;
-    }
-    let live = state.connections.open(&session.token_hash);
-    // A revoke between the ticket and `open` found no socket to close.
-    if !matches!(
-        state.auth.session_for_hash(&session.token_hash),
-        Ok(Some(_))
-    ) {
+        let cancel = live.cancel.clone();
+        loop {
+            if writer.send(frame.as_bytes()).await.is_err() {
+                break;
+            }
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                next = reader.next() => match next {
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+        }
         return;
     }
     let ctx = Arc::new(ConnCtx {
@@ -2477,10 +2610,70 @@ async fn rpc_stream(
         futures::future::ready(go_on.then_some(frame))
     })
     .take_until(live.cancel.clone().cancelled_owned());
-    let (frames, mut queued) = futures::channel::mpsc::channel::<String>(64);
+    // Route control frames (`Pong`, `Defect`) and small frames for requests
+    // with no queued bulk frame ahead of large packed chunks, preserving strict
+    // FIFO ordering per `requestId`.
+    let (priority_tx, mut priority_rx) = futures::channel::mpsc::channel::<String>(64);
+    let (bulk_tx, mut bulk_rx) = futures::channel::mpsc::channel::<(Option<String>, String)>(64);
+    let bulk_pending: Arc<std::sync::Mutex<HashMap<String, usize>>> = Arc::default();
+    let bulk_pending_sender = bulk_pending.clone();
+    let frames = Box::pin(futures::sink::unfold(
+        (priority_tx, bulk_tx, bulk_pending),
+        move |(mut priority_tx, mut bulk_tx, bulk_pending), frame: String| async move {
+            let req_id = frame_request_id(&frame);
+            let must_bulk = frame.len() >= domovoi_rpc::packed::PACK_APART_FROM
+                || req_id.as_deref().is_some_and(|id| {
+                    crate::util::locked(&bulk_pending)
+                        .get(id)
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+                });
+            if must_bulk {
+                if let Some(id) = req_id.as_ref() {
+                    *crate::util::locked(&bulk_pending)
+                        .entry(id.clone())
+                        .or_insert(0) += 1;
+                }
+                if futures::SinkExt::send(&mut bulk_tx, (req_id.clone(), frame))
+                    .await
+                    .is_err()
+                {
+                    if let Some(id) = req_id.as_deref() {
+                        decrement_bulk(&bulk_pending, id);
+                    }
+                    return Err(());
+                }
+            } else {
+                futures::SinkExt::send(&mut priority_tx, frame)
+                    .await
+                    .map_err(|_| ())?;
+            }
+            Ok((priority_tx, bulk_tx, bulk_pending))
+        },
+    ));
     let pack = hello.pack;
     let sender = tokio::spawn(async move {
-        while let Some(frame) = queued.next().await {
+        let mut priority_open = true;
+        let mut bulk_open = true;
+        while priority_open || bulk_open {
+            let (req_id, frame) = tokio::select! {
+                biased;
+                next = priority_rx.next(), if priority_open => match next {
+                    Some(frame) => (None, frame),
+                    None => {
+                        priority_open = false;
+                        continue;
+                    }
+                },
+                next = bulk_rx.next(), if bulk_open => match next {
+                    Some((req_id, frame)) => (req_id, frame),
+                    None => {
+                        bulk_open = false;
+                        continue;
+                    }
+                },
+            };
             let bytes = match pack {
                 false => frame.into_bytes(),
                 true if frame.len() < domovoi_rpc::packed::PACK_APART_FROM => {
@@ -2495,7 +2688,11 @@ async fn rpc_stream(
                     Err(_) => break,
                 },
             };
-            if writer.send(&bytes).await.is_err() {
+            let sent = writer.send(&bytes).await;
+            if let Some(id) = req_id.as_deref() {
+                decrement_bulk(&bulk_pending_sender, id);
+            }
+            if sent.is_err() {
                 return;
             }
         }
@@ -2503,8 +2700,27 @@ async fn rpc_stream(
     });
     // QUIC keeps the path alive and ends the stream when the peer is gone:
     // no heartbeat of this socket's own. Packing is done above, as bytes.
-    let options = ConnectionOptions::default();
+    let windowed_ack = hello
+        .capabilities
+        .iter()
+        .any(|cap| cap == domovoi_rpc::message::CAP_WINDOWED_ACK);
+    if windowed_ack {
+        ctx.state
+            .diagnostics
+            .inc(&ctx.state.diagnostics.windowed_ack_sessions);
+    }
+    ctx.state.diagnostics.inc(&ctx.state.diagnostics.rpc_opened);
+    ctx.state.diagnostics.record("rpc", "opened");
+    let options = ConnectionOptions {
+        max_unacked_chunks: if windowed_ack {
+            domovoi_rpc::connection::WINDOWED_ACK_CHUNKS
+        } else {
+            1
+        },
+        ..Default::default()
+    };
     let cancel = live.cancel.clone();
+    let diag = ctx.state.diagnostics.clone();
     tokio::select! {
         () = domovoi_rpc::serve_connection(rpc_router(), ctx, Box::pin(incoming), frames.sink_map_err(|_| ()), options) => {}
         () = async move {
@@ -2512,8 +2728,34 @@ async fn rpc_stream(
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         } => {}
     }
+    diag.inc(&diag.rpc_closed);
+    diag.record("rpc", "closed");
     drop(live);
-    let _ = sender.await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), sender).await;
+}
+
+/// Extracts `requestId` from the prefix of a serialized `domovoi_rpc::Outgoing`
+/// frame (`Chunk` or `Exit`), returning `None` for control frames (`Pong`, `Defect`).
+fn frame_request_id(frame: &str) -> Option<String> {
+    let end = frame.len().min(192);
+    let mut prefix_end = end;
+    while prefix_end > 0 && !frame.is_char_boundary(prefix_end) {
+        prefix_end -= 1;
+    }
+    let prefix = &frame[..prefix_end];
+    let rest = prefix.split_once("\"requestId\":\"")?.1;
+    let id = rest.split_once('"')?.0;
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+fn decrement_bulk(bulk_pending: &std::sync::Mutex<HashMap<String, usize>>, id: &str) {
+    let mut map = crate::util::locked(bulk_pending);
+    if let Some(count) = map.get_mut(id) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(id);
+        }
+    }
 }
 
 /// The socket URL's parameter naming the client's [`PROTOCOL_VERSION`].

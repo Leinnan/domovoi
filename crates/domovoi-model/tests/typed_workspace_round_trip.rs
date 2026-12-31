@@ -901,3 +901,56 @@ fn a_resumed_terminal_event_round_trips() {
     assert_eq!(typed.sequence(), Some(7));
     assert_eq!(serde_json::to_value(&typed).unwrap(), event);
 }
+
+/// Older servers omit `restored`, `agent`, and `agentThreadId`; newer ones send them.
+#[test]
+fn host_terminal_decodes_older_and_newer_catalog_entries() {
+    use domovoi_model::typed::{HostTerminal, TerminalAgent};
+    let old = json!({
+        "threadId": "",
+        "terminalId": "shell-1",
+        "instanceId": "inst-1",
+        "label": "Build",
+        "title": null,
+        "cwd": "/w",
+        "reportedCwd": null,
+        "status": "running",
+        "running": true,
+        "exitCode": null,
+        "hasSavedScreen": false,
+        "updatedAt": "1"
+    });
+    let parsed: HostTerminal = serde_json::from_value(old).unwrap();
+    assert!(!parsed.restored);
+    assert_eq!(parsed.agent, None);
+    assert_eq!(parsed.agent_thread_id, None);
+
+    let full = json!({
+        "threadId": "",
+        "terminalId": "shell-2",
+        "instanceId": "inst-2",
+        "label": "Agent",
+        "title": "codex",
+        "cwd": "/w",
+        "reportedCwd": "/w/sub",
+        "status": "exited",
+        "running": false,
+        "exitCode": 0,
+        "hasSavedScreen": true,
+        "restored": true,
+        "agent": { "agent": "codex", "activity": "needsInput", "revision": 3 },
+        "agentThreadId": "thread-9",
+        "updatedAt": "2"
+    });
+    let parsed: HostTerminal = serde_json::from_value(full).unwrap();
+    assert!(parsed.restored);
+    assert_eq!(
+        parsed.agent,
+        Some(TerminalAgent {
+            agent: "codex".into(),
+            activity: "needsInput".into(),
+            revision: 3,
+        })
+    );
+    assert_eq!(parsed.agent_thread_id.as_deref(), Some("thread-9"));
+}

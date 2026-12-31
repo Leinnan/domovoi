@@ -11,6 +11,8 @@ use domovoi_core::view::{
 use domovoi_raven::{Approval, Changes};
 use raven::*;
 
+use super::bot_form::BotDialogs;
+use super::bot_note::{self, BotNote};
 use super::composer_chips::{ChipPanel, ComposerChips, PanelRow};
 use super::dialog::{Field, Prompt, given};
 use super::files::FileOp;
@@ -35,6 +37,9 @@ use domovoi_desktop_host::prefs::{
     Appearance, GlassBackdrop, Prefs, SIDEBAR_MAX, SIDEBAR_MIN, ThemeLook,
 };
 
+const HERO_HELPER: &str =
+    "Ask, or turn on Plan to agree on a plan first. Type @ to mention a file.";
+
 #[derive(Clone)]
 pub enum Action {
     Core(Box<Event>),
@@ -50,6 +55,8 @@ pub enum Action {
     /// Esc: from a file search to the commands, from there closed.
     PaletteBack,
     ShowPanel(&'static str),
+    /// Opens a bot's own page.
+    OpenBot(String),
     /// Opens a conversation's terminal from the sidebar's terminal activity.
     OpenTerminal {
         thread_id: String,
@@ -78,6 +85,22 @@ pub enum Action {
     /// A generated commit message would replace what is written.
     ReplaceCommitMessage,
     ClearSidebarSearch,
+    /// The search field was entered or left.
+    SearchFocus(bool),
+    /// Up or Down among the search suggestions.
+    SearchMove(i32),
+    /// Enter (`tab` false) or Tab in the search field.
+    SearchAccept {
+        tab: bool,
+    },
+    SearchChipMenu(u32),
+    SavedSearchMenu(String),
+    RecentSearchMenu(String),
+    /// The tags of a thread or a project, checked where held.
+    TagMenu {
+        id: String,
+        project: bool,
+    },
     SidebarUnread,
     SidebarAttention,
     SidebarAdd,
@@ -105,6 +128,11 @@ pub enum Action {
         side: bool,
     },
     ToggleActivityGroup {
+        id: String,
+        side: bool,
+    },
+    /// Lists the files a turn changed, by its last row.
+    ToggleTurnFiles {
         id: String,
         side: bool,
     },
@@ -153,10 +181,13 @@ pub enum Action {
     /// Opens the issue picker, with the issue the draft names if there is one.
     AttachIssue,
     BrowseFolders,
+    CloneRepository,
     ImportSessions,
     ScheduleThread,
     /// Opens the editor for a new task, or for a copy of this one.
     NewScheduledTask,
+    /// Opens the editor with this draft.
+    ScheduleDraft(Box<domovoi_core::ScheduledTaskEdit>),
     DuplicateSchedule(String),
     InsertScheduleToken(&'static str),
     SearchScheduled(String),
@@ -167,6 +198,10 @@ pub enum Action {
     CommitSchedule,
     CloseForm,
     RefreshForm,
+    /// Saves the open bot form.
+    SaveBot,
+    /// Saves the open editor of a bot's persona or memory.
+    SaveBotText,
     SearchIssues,
     PickModel {
         instance: String,
@@ -178,6 +213,8 @@ pub enum Action {
     SideMode,
     OtherSideChats,
     SideSubmit,
+    /// Lists the hidden projects in the project panel, which stays open.
+    RevealHiddenProjects,
     ThreadActions,
     /// Opens the dialog on the thread's context and limits.
     UsageDetails,
@@ -188,6 +225,12 @@ pub enum Action {
     /// Back to the list of issues.
     IssueList,
     RefreshIssues,
+    NewIssue,
+    CancelIssue,
+    CreateIssue,
+    IssueScope(String),
+    IssueTemplate(String),
+    PostIssueComment,
     CloseImagePreview,
     Noop,
     HandoffConfirm(Rid),
@@ -234,11 +277,25 @@ pub enum Action {
     SetAppearance(Appearance),
     SetThemeLook(ThemeLook),
     SetGlassBackdrop(GlassBackdrop),
+    /// Whether a finished turn's work stays open.
+    SetKeepWorkOpen(bool),
+    SetWideColumn(bool),
+    /// To your previous (-1) or next (1) message.
+    StepMessage(i32),
     SetSettingText {
         key: String,
         value: String,
     },
     CopyText(String),
+    LocalReveal(std::path::PathBuf),
+    LocalOpen(std::path::PathBuf),
+    LocalTerminal(std::path::PathBuf),
+    NewThreadInWorktree {
+        path: String,
+        branch: Option<String>,
+    },
+    MoveThreadToWorktree(String),
+    OpenInFiles(String),
     OpenDiffSource(String),
     SelectDiffSource(i32),
     DiffSourceMenu,
@@ -307,6 +364,7 @@ pub enum Action {
 #[derive(Clone)]
 pub enum TextEdit {
     Thread(String),
+    Bot(String),
     Project(String),
     NewProject,
     AddProject,
@@ -327,6 +385,12 @@ pub struct Ui {
     banner_message: Rid,
     machine: Rid,
     machine_message: Rid,
+    bot_note: BotNote,
+    detected_ws: Rid,
+    detected_ws_label: Rid,
+    detected_ws_switch: Rid,
+    detected_ws_dismiss: Rid,
+    pub bot_dialogs: BotDialogs,
     retry_store: Rid,
     toast: Rid,
     toast_message: Rid,
@@ -353,6 +417,7 @@ pub struct Ui {
     context_label: Rid,
     hero: Rid,
     hero_icon: IconTile,
+    hero_helper: Rid,
     hero_title: Rid,
     hero_issue: Rid,
     hero_issue_label: Rid,
@@ -508,9 +573,15 @@ impl Ui {
         let segment_row = add(segmented, panel(R_WIDGET_HBOX, 2.0));
         let tabs = [
             (Pane::Chat, "pane-chat", "message-square", "Chat"),
+            (
+                Pane::Bot,
+                "pane-bot",
+                "bot",
+                "What the bot does, plans and remembers",
+            ),
             (Pane::Diff, "pane-changes", "diff", "Changes"),
             (Pane::Artifacts, "pane-artifacts", "layers", "Artifacts"),
-            (Pane::Agents, "pane-agents", "bot", "Agents"),
+            (Pane::Agents, "pane-agents", "list-tree", "Tasks"),
             (Pane::Terminal, "pane-terminal", "terminal", "Terminal"),
             (
                 Pane::HostTerminals,
@@ -700,6 +771,26 @@ impl Ui {
         }
         visible(machine, false);
 
+        let bot_note = BotNote::new(main);
+        let detected_ws = add(main, unsafe { Rwidget_create(R_WIDGET_BORDER) });
+        class(detected_ws, "notice");
+        unsafe {
+            Rwidget_set_name(detected_ws, c"detected-workspace-chip".as_ptr());
+            Rborder_set_padding(detected_ws, 12.0, 6.0, 12.0, 6.0);
+            Rslot_set_padding(detected_ws, CHAT_GUTTER, 4.0, CHAT_GUTTER, 4.0);
+        }
+        outline_from_theme(detected_ws, 1.0);
+        let detected_row = add(detected_ws, panel(R_WIDGET_HBOX, 8.0));
+        let detected_ws_label = fill(detected_row, note(detected_row, "", "row-title"));
+        let detected_ws_switch = button(detected_row, "Switch", "btn btn-primary");
+        let detected_ws_dismiss = button(detected_row, "Dismiss", "btn");
+        unsafe {
+            Rslot_set_valign(detected_ws_label, R_VALIGN_CENTER);
+            Rslot_set_valign(detected_ws_switch, R_VALIGN_CENTER);
+            Rslot_set_valign(detected_ws_dismiss, R_VALIGN_CENTER);
+        }
+        visible(detected_ws, false);
+
         let toast = add(main, unsafe { Rwidget_create(R_WIDGET_BORDER) });
         class(toast, "notice");
         unsafe {
@@ -775,14 +866,7 @@ impl Ui {
             Rlabel_set_wrap(hero_title, 1);
             Rwidget_set_accessible_role(hero_title, R_ROLE_HEADING);
         }
-        let hero_helper = add(
-            hero,
-            label(
-                "Ask, or turn on Plan to agree on a plan first. Type @ to mention a file.",
-                13.0,
-                false,
-            ),
-        );
+        let hero_helper = add(hero, label(HERO_HELPER, 13.0, false));
         class(hero_helper, "hero-helper");
         unsafe {
             Rlabel_set_text_align(hero_helper, R_TEXT_ALIGN_CENTER);
@@ -830,6 +914,12 @@ impl Ui {
             banner_message,
             machine,
             machine_message,
+            bot_note,
+            detected_ws,
+            detected_ws_label,
+            detected_ws_switch,
+            detected_ws_dismiss,
+            bot_dialogs: BotDialogs::default(),
             retry_store: retry,
             toast,
             toast_message,
@@ -856,6 +946,7 @@ impl Ui {
             context_label,
             hero,
             hero_icon,
+            hero_helper,
             hero_title,
             hero_issue,
             hero_issue_label: issue_label,
@@ -963,6 +1054,31 @@ impl Ui {
         self.prefs.save(super::IDENTITY);
     }
 
+    /// Finished turns keep their work open, or fold it.
+    pub fn set_keep_work_open(&mut self, keep: bool) {
+        self.prefs.keep_work_open = keep;
+        self.prefs.save(super::IDENTITY);
+        self.apply_reading_prefs();
+    }
+
+    pub fn set_wide_column(&mut self, wide: bool) {
+        self.prefs.wide_column = wide;
+        self.prefs.save(super::IDENTITY);
+        self.apply_reading_prefs();
+    }
+
+    pub fn apply_reading_prefs(&mut self) {
+        let width = if self.prefs.wide_column {
+            WIDE_CHAT_WIDTH
+        } else {
+            CHAT_WIDTH
+        };
+        unsafe { Rwidget_set_size(self.column, width, -1.0) };
+        let keep = self.prefs.keep_work_open;
+        self.transcript.set_keep_work_open(keep);
+        self.side_chat.transcript.set_keep_work_open(keep);
+    }
+
     pub fn set_glass_backdrop(&mut self, backdrop: GlassBackdrop) {
         self.prefs.glass_backdrop = backdrop;
         self.prefs.save(super::IDENTITY);
@@ -1032,6 +1148,17 @@ impl Ui {
         self.composer.take_panel_action(index)
     }
 
+    /// Lists the hidden projects in the open project panel.
+    pub fn reveal_hidden_projects(&mut self) {
+        let actions = self.action_queue();
+        let dark = self.dark.unwrap_or(true);
+        if let Some(state) = &mut self.composer.panel_state {
+            state.revealed = true;
+        }
+        self.composer
+            .rebuild_panel(None, &actions, self.sidebar.icons_mut(), dark);
+    }
+
     pub fn panel_query_text(&self) -> String {
         input_text(self.composer.panel_search)
     }
@@ -1052,6 +1179,17 @@ impl Ui {
 
     pub fn refresh_sidebar_search(&self) {
         self.sidebar.refresh_clear();
+    }
+
+    /// Redraws the list with the highlight moved.
+    pub fn move_search_highlight(&mut self, delta: i32, view: &SidebarView, dark: bool) {
+        if self.sidebar.move_highlight(delta) {
+            self.sidebar.update(view, false, dark, &self.actions);
+        }
+    }
+
+    pub fn highlighted_search(&self, first: bool) -> Option<Action> {
+        self.sidebar.highlighted(first)
     }
 
     pub fn clear_sidebar_search(&self) {
@@ -1167,27 +1305,35 @@ impl Ui {
 
     pub fn sidebar_grouping(&self, sidebar: &SidebarView) {
         let by_project = sidebar.grouping == "project";
-        self.checked_menu(
-            vec![
-                (
-                    "Status".into(),
-                    Action::core(Event::SetSidebarGrouping {
-                        grouping: "status".into(),
-                    }),
-                ),
-                (
-                    "Project".into(),
-                    Action::core(Event::SetSidebarGrouping {
-                        grouping: "project".into(),
-                    }),
-                ),
-                ("Unread only".into(), Action::SidebarUnread),
-            ],
-            &[!by_project, by_project, sidebar.unread_only],
-        );
+        let mut entries = vec![
+            (
+                "Status".into(),
+                Action::core(Event::SetSidebarGrouping {
+                    grouping: "status".into(),
+                }),
+            ),
+            (
+                "Project".into(),
+                Action::core(Event::SetSidebarGrouping {
+                    grouping: "project".into(),
+                }),
+            ),
+            ("Unread only".into(), Action::SidebarUnread),
+        ];
+        let mut checks = vec![!by_project, by_project, sidebar.unread_only];
+        if sidebar.hidden_project_count > 0 || sidebar.show_hidden_projects {
+            entries.push((
+                format!("Show hidden projects ({})", sidebar.hidden_project_count),
+                Action::core(Event::SetShowHiddenProjects {
+                    show: !sidebar.show_hidden_projects,
+                }),
+            ));
+            checks.push(sidebar.show_hidden_projects);
+        }
+        self.checked_menu(entries, &checks);
     }
 
-    fn checked_menu(&self, entries: Vec<(String, Action)>, checks: &[bool]) {
+    pub(super) fn checked_menu(&self, entries: Vec<(String, Action)>, checks: &[bool]) {
         menu(
             self.window,
             &self.menu,
@@ -1299,7 +1445,10 @@ impl Ui {
             self.forms.close();
         }
         self.forms.update(view, &self.actions);
+        self.sidebar.show_clones(&view.clones, &self.actions);
         self.forms.layout();
+        self.bot_dialogs
+            .update(self.window, view, dark, &self.actions);
         if changes.sidebar || environment_changed || appearance_changed {
             self.sidebar
                 .update(&view.sidebar, environment_changed, dark, &self.actions);
@@ -1348,6 +1497,12 @@ impl Ui {
                 .map(|(title, _)| title.clone())
                 .unwrap_or_default();
             let subtitle = match &view.thread {
+                Some(thread) if thread.bot.is_some() => {
+                    let bot = thread.bot.as_ref();
+                    let parts = bot.map(|bot| [bot.header_line.as_str(), &bot.linked_project]);
+                    let parts = parts.into_iter().flatten().filter(|part| !part.is_empty());
+                    parts.collect::<Vec<_>>().join(" · ")
+                }
                 Some(thread) => {
                     let provider = provider_display(&thread.provider_instance_id);
                     let model = if thread.model_label.is_empty() {
@@ -1366,9 +1521,14 @@ impl Ui {
                     } else {
                         provider
                     };
+                    let place = thread
+                        .worktree_label
+                        .clone()
+                        .or_else(|| thread.branch.clone())
+                        .unwrap_or_default();
                     for part in [
                         project,
-                        thread.branch.clone().unwrap_or_default(),
+                        place,
                         provider_part,
                         model.to_owned(),
                     ] {
@@ -1436,8 +1596,13 @@ impl Ui {
 
         // Header project badge and context usage.
         let icon_source = active_project.as_ref().map(|(_, icon)| icon);
+        let bot = view.thread.as_ref().and_then(|thread| thread.bot.as_ref());
         self.header_icon
             .update(icon_source, dark, self.sidebar.icons_mut());
+        if let Some(bot) = bot {
+            self.header_icon
+                .show_bot(&bot.bot_look, bot.bot_paused, dark);
+        }
         self.header_project = icon_source.cloned();
         visible(
             self.header_icon.root,
@@ -1553,7 +1718,7 @@ impl Ui {
                 .and_then(|thread| thread.machine_handoff.as_ref())
                 .is_some_and(|handoff| handoff.locked);
         self.palette
-            .update(self.window, view.palette.as_ref(), &self.actions);
+            .update(self.window, view.palette.as_ref(), dark, &self.actions);
         self.usage_details.update(
             view.thread
                 .as_ref()
@@ -1564,15 +1729,56 @@ impl Ui {
             .thread
             .as_ref()
             .is_some_and(|thread| thread.items.is_empty() && !thread.loading);
+        let welcome = bot.and_then(|bot| bot.welcome.as_ref());
+        self.bot_note
+            .update(view.thread.as_ref(), dark, &self.actions);
+        if let Some(thread) = view.thread.as_ref()
+            && let Some(detected) = thread.detected_workspace.as_ref()
+        {
+            set_label(
+                self.detected_ws_label,
+                &format!("Working in {}", detected.label),
+            );
+            let tid = thread.id.clone();
+            let path = detected.path.clone();
+            let actions = &self.actions;
+            bind_click(
+                self.detected_ws_switch,
+                actions,
+                Action::core(Event::SwitchToDetectedWorkspace {
+                    thread_id: tid.clone(),
+                    path,
+                }),
+            );
+            bind_click(
+                self.detected_ws_dismiss,
+                actions,
+                Action::core(Event::DismissDetectedWorkspace { thread_id: tid }),
+            );
+            visible(self.detected_ws, true);
+        } else {
+            visible(self.detected_ws, false);
+        }
         let hero_mode = show && (view.route == "new-thread" || empty_thread);
         if hero_mode {
             let title = active_project.as_ref().map_or_else(
                 || "What should we build?".to_owned(),
                 |(project, _)| format!("What should we build in {project}?"),
             );
-            set_label(self.hero_title, &title);
+            set_label(self.hero_title, bot.map_or(&title, |bot| &bot.bot_name));
+            let helper = match (bot, &view.thread) {
+                (Some(_), _) if let Some(welcome) = welcome => bot_note::progress(welcome),
+                (Some(_), Some(thread)) => {
+                    format!("Runs on {}. Say hello to start.", thread.model_label)
+                }
+                _ => HERO_HELPER.to_owned(),
+            };
+            set_label(self.hero_helper, &helper);
             self.hero_icon
                 .update(icon_source, dark, self.sidebar.icons_mut());
+            if let Some(bot) = bot {
+                self.hero_icon.show_bot(&bot.bot_look, bot.bot_paused, dark);
+            }
             self.hero_project = icon_source.cloned();
             visible(self.hero_icon.root, icon_source.is_some());
             set_label(
@@ -1587,6 +1793,14 @@ impl Ui {
                 self.hero_issue,
                 view.composer.issue_available && view.composer.issue_chip.is_none(),
             );
+            let blocked = view.composer.issue_disabled_reason.as_deref();
+            enabled(self.hero_issue, blocked.is_none());
+            unsafe {
+                Rwidget_set_tooltip(
+                    self.hero_issue,
+                    string(blocked.unwrap_or("Attach an issue to this thread")).as_ptr(),
+                )
+            };
         }
         if self.hero_showing != hero_mode {
             self.hero_showing = hero_mode;
@@ -1727,8 +1941,9 @@ impl Ui {
 fn provider_display(id: &str) -> String {
     match id.to_ascii_lowercase().as_str() {
         "codex" | "codex-cli" => "Codex".into(),
-        "claude" | "claude-code" | "claude-agent-acp" => "Claude".into(),
+        "claude" | "claudeagent" | "claude-code" | "claude-agent-acp" => "Claude".into(),
         "antigravity" => "Antigravity".into(),
+        "opencode" => "OpenCode".into(),
         "pi" => "Pi".into(),
         "" => String::new(),
         _ => id.to_owned(),
@@ -1818,6 +2033,17 @@ fn in_dialog(window: Rid, mut widget: Rid) -> bool {
 unsafe extern "C" fn window_event(window: Rid, event: *const REvent, context: *mut c_void) -> i32 {
     // SAFETY: Raven passes a live event and the context set by Ui::new.
     let event = unsafe { &*event };
+    // Clicking into the search field opens its quick switcher.
+    if event.type_ == R_EVENT_MOUSE_DOWN
+        && event.button != R_MOUSE_RIGHT
+        && event.target != R_INVALID_ID
+    {
+        let name = unsafe { Rwidget_get_name(event.target) };
+        if !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name) } == c"sidebar-search" {
+            let actions = unsafe { &*context.cast::<std::cell::RefCell<Vec<Action>>>() };
+            actions.borrow_mut().push(Action::SearchFocus(true));
+        }
+    }
     if event.type_ == R_EVENT_MOUSE_DOWN
         && event.button == R_MOUSE_RIGHT
         && event.target != R_INVALID_ID
@@ -1833,7 +2059,8 @@ unsafe extern "C" fn window_event(window: Rid, event: *const REvent, context: *m
                 None
             } else {
                 let quote = unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy();
-                (!quote.trim().is_empty()).then(|| (id.to_owned(), quote.into_owned()))
+                let quote = domovoi_raven::markdown::plain_selection(&quote);
+                (!quote.trim().is_empty()).then(|| (id.to_owned(), quote))
             }
         } else {
             None
@@ -1854,6 +2081,21 @@ unsafe extern "C" fn window_event(window: Rid, event: *const REvent, context: *m
             if !name.is_null()
                 && let Ok(name) = unsafe { std::ffi::CStr::from_ptr(name) }.to_str()
             {
+                let search_menu = if let Some(index) = name.strip_prefix("search-chip:") {
+                    index.parse().ok().map(Action::SearchChipMenu)
+                } else if let Some(id) = name.strip_prefix("search-saved:") {
+                    Some(Action::SavedSearchMenu(id.to_owned()))
+                } else {
+                    name.strip_prefix("search-recent:")
+                        .map(|query| Action::RecentSearchMenu(query.to_owned()))
+                };
+                if let Some(menu) = search_menu {
+                    let actions = unsafe { &*context.cast::<std::cell::RefCell<Vec<Action>>>() };
+                    actions
+                        .borrow_mut()
+                        .push(Action::AnchoredMenu(widget, Box::new(menu)));
+                    return 1;
+                }
                 if let Some(id) = name.strip_prefix("thread-menu:") {
                     let actions = unsafe { &*context.cast::<std::cell::RefCell<Vec<Action>>>() };
                     actions.borrow_mut().push(Action::AnchoredMenu(
@@ -1987,6 +2229,7 @@ unsafe extern "C" fn window_event(window: Rid, event: *const REvent, context: *m
                 AppCommand::FindNext(forward) => Action::core(Event::FindNext { forward }),
                 AppCommand::ReloadThread => Action::core(Event::ReloadThread),
                 AppCommand::Refresh => Action::core(Event::Resync),
+                AppCommand::StepMessage(delta) => Action::StepMessage(delta),
             });
             return 1;
         }
@@ -1994,6 +2237,7 @@ unsafe extern "C" fn window_event(window: Rid, event: *const REvent, context: *m
             unsafe { Rwidget_find(Rwindow_get_content(window), c"main-composer".as_ptr()) };
         let find = unsafe { Rwidget_find(Rwindow_get_content(window), c"thread-find".as_ptr()) };
         let side = unsafe { Rwidget_find(Rwindow_get_content(window), c"side-composer".as_ptr()) };
+        let task = unsafe { Rwidget_find(Rwindow_get_content(window), c"task-composer".as_ptr()) };
         let suggestions = unsafe {
             Rwidget_find(
                 Rwindow_get_content(window),
@@ -2020,6 +2264,10 @@ unsafe extern "C" fn window_event(window: Rid, event: *const REvent, context: *m
             && editor_text_matches(composer, "");
         let search =
             unsafe { Rwidget_find(Rwindow_get_content(window), c"sidebar-search".as_ptr()) };
+        let offering =
+            unsafe { Rwidget_find(Rwindow_get_content(window), c"sidebar-suggesting".as_ptr()) };
+        let offering_searches =
+            offering != R_INVALID_ID && unsafe { Rwidget_get_visibility(offering) == R_VISIBLE };
         let command = event.modifiers == shortcuts::COMMAND && !shell_keys;
         let command_shift = event.modifiers == shortcuts::COMMAND | R_MOD_SHIFT as u32;
         let composer_focused = composer != R_INVALID_ID && focused == composer;
@@ -2034,12 +2282,27 @@ unsafe extern "C" fn window_event(window: Rid, event: *const REvent, context: *m
                     forward: event.modifiers != R_MOD_SHIFT as u32,
                 }))
             }
-            R_KEY_ESCAPE
-                if focused == search
-                    && search != R_INVALID_ID
-                    && !input_text(search).is_empty() =>
+            R_KEY_ESCAPE if focused == search && search != R_INVALID_ID => {
+                Some(if input_text(search).is_empty() {
+                    Action::SearchFocus(false)
+                } else {
+                    Action::ClearSidebarSearch
+                })
+            }
+            R_KEY_ENTER if focused == search && search != R_INVALID_ID && event.modifiers == 0 => {
+                Some(Action::SearchAccept { tab: false })
+            }
+            R_KEY_TAB if focused == search && offering_searches && event.modifiers == 0 => {
+                Some(Action::SearchAccept { tab: true })
+            }
+            R_KEY_UP | R_KEY_DOWN
+                if focused == search && offering_searches && event.modifiers == 0 =>
             {
-                Some(Action::ClearSidebarSearch)
+                Some(Action::SearchMove(if event.key == R_KEY_UP {
+                    -1
+                } else {
+                    1
+                }))
             }
             R_KEY_F if command_shift => Some(Action::FocusSidebarSearch),
             R_KEY_F if command => Some(Action::OpenFind),
@@ -2063,6 +2326,11 @@ unsafe extern "C" fn window_event(window: Rid, event: *const REvent, context: *m
             }
             R_KEY_ENTER if focused == side && (command || event.modifiers == 0) => {
                 Some(Action::SideSubmit)
+            }
+            R_KEY_ENTER
+                if focused == task && task != R_INVALID_ID && (command || event.modifiers == 0) =>
+            {
+                Some(Action::core(Event::SendTaskInspectorMessage))
             }
             R_KEY_ENTER if composer_focused && event.modifiers == 0 => Some(Action::ComposerEnter),
             R_KEY_ENTER if composer_focused && command => Some(Action::Steer),
@@ -2604,6 +2872,8 @@ fn clip(text: &str, max_chars: usize) -> String {
 struct Suggestion {
     primary: String,
     secondary: String,
+    /// A bot's picture, and whether it stands on dark.
+    look: Option<(domovoi_core::companion::CompanionLook, bool)>,
 }
 
 struct PanelState {
@@ -2612,6 +2882,8 @@ struct PanelState {
     shown: Vec<usize>,
     highlight: usize,
     query: String,
+    /// The project panel lists the hidden projects too.
+    revealed: bool,
 }
 
 struct DropContext {
@@ -2750,11 +3022,12 @@ struct Composer {
 
 impl Composer {
     fn new(parent: Rid, actions: &Actions) -> Self {
-        let overlay = add(parent, unsafe { Rwidget_create(R_WIDGET_OVERLAY) });
+        let overlay = add(parent, panel(R_WIDGET_VBOX, 4.0));
         unsafe { Rwidget_set_name(overlay, c"composer-overlay".as_ptr()) };
-        let surface = card(overlay, "composer", 12.0, 10.0);
+        let stack = add(overlay, unsafe { Rwidget_create(R_WIDGET_OVERLAY) });
+        let surface = card(stack, "composer", 12.0, 10.0);
         unsafe { Rwidget_set_name(surface, c"composer-surface".as_ptr()) };
-        let ring = add(overlay, unsafe { Rwidget_create(R_WIDGET_BORDER) });
+        let ring = add(stack, unsafe { Rwidget_create(R_WIDGET_BORDER) });
         unsafe {
             Rborder_set_background(ring, 0.0, 0.0, 0.0, 0.0);
             Rborder_set_outline(ring, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -2857,7 +3130,10 @@ impl Composer {
             Rslot_set_fill(chips_row, 1.0);
             Rslot_set_valign(chips_row, R_VALIGN_CENTER);
         }
-        let chips = ComposerChips::with_root(chips_row);
+        let place = add(overlay, unsafe { Rwidget_create(R_WIDGET_WRAP_BOX) });
+        unsafe { Rpanel_set_spacing(place, 3.0) };
+        padding(place, 4.0, 0.0);
+        let chips = ComposerChips::with_roots(chips_row, place);
         let stash = add(bar, menu_button("Stash", actions, Action::StashMenu));
         class(stash, "chip");
         visible(stash, false);
@@ -2985,6 +3261,9 @@ impl Composer {
             .min(count.saturating_sub(6));
         for (index, choice) in self.choices.iter().enumerate().skip(start).take(6) {
             let row = add(self.suggestions, panel(R_WIDGET_HBOX, 6.0));
+            if let Some((look, dark)) = &choice.look {
+                IconTile::sized(row, 18.0).show_bot(look, false, *dark);
+            }
             let primary = add(
                 row,
                 button(
@@ -3041,6 +3320,7 @@ impl Composer {
             shown: Vec::new(),
             highlight: 0,
             query: String::new(),
+            revealed: false,
         });
         visible(self.panel_search_row, kind == ChipPanel::Project);
         self.rebuild_panel(None, actions, icons, dark);
@@ -3070,10 +3350,15 @@ impl Composer {
                 .iter()
                 .enumerate()
                 .filter(|(_, row)| {
-                    !project
-                        || needle.is_empty()
-                        || row.search.to_lowercase().contains(&needle)
-                        || row.label.to_lowercase().contains(&needle)
+                    let reveals = matches!(row.action, Some(Action::RevealHiddenProjects));
+                    if !project {
+                        true
+                    } else if needle.is_empty() {
+                        !(row.tucked && !state.revealed || reveals && state.revealed)
+                    } else {
+                        row.search.to_lowercase().contains(&needle)
+                            || (!reveals && row.label.to_lowercase().contains(&needle))
+                    }
                 })
                 .map(|(index, _)| index)
                 .collect();
@@ -3300,18 +3585,7 @@ impl Composer {
             self.model_request = view.model_picker_requested;
             actions.borrow_mut().push(Action::ModelPicker);
         }
-        let was_plan = self.plan;
         self.plan = view.interaction_mode == "plan";
-        if self.plan != was_plan {
-            class(
-                self.root,
-                if self.plan {
-                    "composer-plan"
-                } else {
-                    "composer"
-                },
-            );
-        }
         self.apply_material();
         let placeholder = if self.plan {
             "Describe what to plan…"
@@ -3336,17 +3610,23 @@ impl Composer {
         let mut choices = Vec::new();
         if let Some(mention) = &view.mention {
             for item in &mention.items {
+                let look = item.mention_look.clone().map(|look| (look, dark));
                 let (primary, secondary) = match item.kind.as_str() {
                     "file" | "directory" => (
                         format!("@{}", item.label),
                         truncate_head(item.id.strip_prefix("file:").unwrap_or(&item.id), 44),
                     ),
+                    "bot" => (item.label.clone(), truncate_head(&item.detail, 44)),
                     kind => (
                         format!("{} {}", mention_mark(kind), item.label),
                         truncate_head(&item.detail, 44),
                     ),
                 };
-                choices.push(Suggestion { primary, secondary });
+                choices.push(Suggestion {
+                    primary,
+                    secondary,
+                    look,
+                });
             }
         } else {
             for command in &view.slash_commands {
@@ -3356,13 +3636,18 @@ impl Composer {
                     format!("/{} {}", command.name, command.hint)
                 };
                 let secondary = command_secondary(command.kind == "builtin", &command.description);
-                choices.push(Suggestion { primary, secondary });
+                choices.push(Suggestion {
+                    primary,
+                    secondary,
+                    look: None,
+                });
             }
             for skill in &view.skills {
                 let secondary = command_secondary(false, &skill.description);
                 choices.push(Suggestion {
                     primary: format!("${}", skill.name),
                     secondary,
+                    look: None,
                 });
             }
         }

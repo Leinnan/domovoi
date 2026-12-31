@@ -7,15 +7,15 @@ import SwiftUI
 
 /// Spacing on a 4 pt grid.
 enum Space {
-    static let xxs: CGFloat = 2
-    static let xs: CGFloat = 4
+    static let xxs = MevSpacing.xxs
+    static let xs = MevSpacing.xs
     /// Between `xs` and `s`: chip insets, compact rows.
-    static let tight: CGFloat = 6
-    static let s: CGFloat = 8
-    static let m: CGFloat = 12
-    static let l: CGFloat = 16
-    static let xl: CGFloat = 24
-    static let xxl: CGFloat = 32
+    static let tight = MevSpacing.tight
+    static let s = MevSpacing.s
+    static let m = MevSpacing.m
+    static let l = MevSpacing.l
+    static let xl = MevSpacing.xl
+    static let xxl = MevSpacing.xxl
 
     /// The transcript's side margin: narrow on a phone.
     #if os(iOS)
@@ -24,12 +24,12 @@ enum Space {
     static let gutter: CGFloat = xl
     #endif
 
-    /// The reading column: the transcript and the composer under it are
-    /// never wider than this, so their edges line up.
-    static let column: CGFloat = 900
+    /// The conversation with its margins: the transcript and the composer under
+    /// it are never wider than this, so their edges line up.
+    static var column: CGFloat { Reading.column + xl * 2 }
 
-    /// The widest a run of prose gets inside the column (markdown text).
-    static let readable: CGFloat = 680
+    /// Widest a page of settings-like rows gets.
+    static let page: CGFloat = 900
 
     /// Content under a disclosure header starts under its icon, not its chevron.
     static let disclosureIndent: CGFloat = Size.chevron + s
@@ -40,23 +40,23 @@ enum Size {
     /// The smallest a thing to tap gets on a touch screen.
     static let tap: CGFloat = 44
     /// Every chip: the composer's, the new thread's, the palette's back chip.
-    static let chip: CGFloat = 36
+    static let chip = MevSize.chip
     /// The icon column of a card or transcript row: titles line up whatever the symbol.
-    static let rowIcon: CGFloat = 20
+    static let rowIcon = MevSize.rowIcon
     /// The leading column of a list or settings row, and of option cards.
-    static let listIcon: CGFloat = 28
+    static let listIcon = MevSize.listIcon
     /// A thread's avatar (the base for `@ScaledMetric`).
     static let avatar: CGFloat = 32
     /// Status and unread dots.
-    static let dot: CGFloat = 8
+    static let dot = MevSize.dot
     /// A disclosure chevron's column.
-    static let chevron: CGFloat = 12
+    static let chevron = MevSize.chevron
     /// The big symbol over an empty state or the pairing screen.
     static let heroIcon: CGFloat = 44
     /// An icon-only button: a panel header's, a message's actions, the sidebar's footer.
-    static let iconButton: CGFloat = 28
+    static let iconButton = MevSize.iconButton
     /// An icon-only button inside a row or a chip.
-    static let iconButtonCompact: CGFloat = 22
+    static let iconButtonCompact = MevSize.iconButtonCompact
 }
 
 /// Shared layout geometry for the thread list across macOS, iPadOS, and iPhone,
@@ -71,8 +71,10 @@ enum ThreadListMetrics {
     static let chevronWidth: CGFloat = 10
     static let leadingGap: CGFloat = Space.tight      // 6 pt
     static let headerGap: CGFloat = Space.xs          // 4 pt
-    static let rowVerticalInset: CGFloat = 3
-    static let titleMetaGap: CGFloat = Space.xxs      // 2 pt
+    static let rowVerticalInset: CGFloat = 4
+    static let sectionTopGap: CGFloat = 6
+    static let rowHorizontalInset: CGFloat = 12
+    static let titleMetaGap: CGFloat = 3
     static let unreadBadge: CGFloat = 7
     static let quietDot: CGFloat = 4.5
     #else
@@ -85,9 +87,9 @@ enum ThreadListMetrics {
     static let projectLeadingGap: CGFloat = Space.s   // 8 pt
     static let headerGap: CGFloat = Space.tight       // 6 pt
     static let rowHorizontalInset: CGFloat = 14
-    static let rowVerticalInset: CGFloat = 7
+    static let rowVerticalInset: CGFloat = 8
     static let titleMetaGap: CGFloat = 3
-    static let sectionSpacing: CGFloat = Space.s      // 8 pt
+    static let sectionSpacing: CGFloat = Space.m      // 12 pt
     static let unreadBadge: CGFloat = 8
     static let quietDot: CGFloat = 5
     #endif
@@ -99,13 +101,13 @@ enum ThreadListMetrics {
 /// floating banners, `panel` for the composer and what stacks on it.
 enum Radius {
     /// Code blocks, inline badges, diff hunks.
-    static let chip: CGFloat = 8
+    static let chip: CGFloat = ChatMetrics.blockRadius
     /// Tool rows, plans, to-dos, approvals.
-    static let card: CGFloat = 14
-    /// The user's bubble and the composer field.
-    static let bubble: CGFloat = 20
-    /// The composer's floating panel.
-    static let panel: CGFloat = bubble + 6
+    static let card: CGFloat = ChatMetrics.cardRadius
+    /// Floating chrome.
+    static let bubble = MevRadius.bubble
+    /// The composer, and what stacks on it.
+    static let panel: CGFloat = ChatMetrics.composerRadius
 }
 
 /// What a colour means, not which colour it is.
@@ -157,6 +159,16 @@ enum TypeRole {
     static let rowTitle = Font.callout
     static let meta = Font.caption
     static let mono = Font.system(.callout, design: .monospaced)
+    /// A step's line in the conversation, and the counts and times beside one.
+    #if os(macOS)
+    static let step = Font.system(size: ChatMetrics.step)
+    static let stepMono = Font.system(size: ChatMetrics.step - 0.5, design: .monospaced)
+    static let note = Font.system(size: ChatMetrics.meta)
+    #else
+    static let step = Font.callout
+    static let stepMono = Font.system(.callout, design: .monospaced)
+    static let note = Font.caption
+    #endif
     static let monoSmall = Font.system(.caption, design: .monospaced)
     /// Code blocks and diffs: a touch under `mono`, so more fits per line.
     /// On iPhone and iPad it follows the user's text size.
@@ -173,6 +185,33 @@ enum TypeRole {
     static let metaSmall = Font.caption2
     /// Text in a badge capsule.
     static let badge = Font.caption2.weight(.medium)
+}
+
+extension EnvironmentValues {
+    #if os(macOS)
+    /// The Mac's prose size against `ChatMetrics.body`. Outside the transcript it is
+    /// the system's body size.
+    @Entry var proseScale: CGFloat = 13 / ChatMetrics.body
+    #endif
+}
+
+/// The user's own text, in the size of the replies to it.
+private struct MessageText: ViewModifier {
+    #if os(macOS)
+    @Environment(\.proseScale) private var proseScale
+    #endif
+
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        content.font(.system(size: (ChatMetrics.body * proseScale).rounded())).lineSpacing(Prose.lineSpacing)
+        #else
+        content.lineSpacing(Prose.lineSpacing)
+        #endif
+    }
+}
+
+extension View {
+    func messageText() -> some View { modifier(MessageText()) }
 }
 
 /// Symbol sizes for icons that stand alone. A symbol beside text in a label
@@ -464,12 +503,7 @@ extension View {
 
     /// A small capsule beside a title (a PR, a source, a count): one size
     /// and fill everywhere. No tint: a quiet grey.
-    func badgeCapsule(tint: Color? = nil) -> some View {
-        font(TypeRole.badge)
-            .padding(.horizontal, Space.tight)
-            .padding(.vertical, Space.xxs)
-            .background(tint.map { AnyShapeStyle($0.opacity(0.15)) } ?? AnyShapeStyle(.fill.tertiary), in: Capsule())
-    }
+    func badgeCapsule(tint: Color? = nil) -> some View { mevBadgeCapsule(tint: tint) }
 
     /// The symbol of an icon-only control at its size: a square to click on
     /// the Mac, a full tap target on a touch screen. `IconButtonStyle` adds
@@ -496,9 +530,7 @@ extension View {
     }
 
     /// A fixed-width icon column, so the titles beside icons line up.
-    func iconColumn(_ width: CGFloat = Size.rowIcon) -> some View {
-        frame(width: width, alignment: .center)
-    }
+    func iconColumn(_ width: CGFloat = Size.rowIcon) -> some View { mevIconColumn(width) }
 
     /// The sheets that hold options and pickers: half height, pulled up for
     /// more, with the grabber showing.
@@ -511,95 +543,38 @@ extension View {
     }
 }
 
-/// A chevron that turns as its section opens, in its fixed column.
-struct DisclosureChevron: View {
-    let open: Bool
+// The rows every screen shares (MevAppleSwiftUI).
+typealias DisclosureChevron = MevDisclosureChevron
+typealias LoadingRow = MevLoadingRow
+typealias ErrorRow = MevErrorRow
+typealias SettingsRow = MevSettingsRow
+typealias FileChangeRow = MevFileChangeRow
 
-    var body: some View {
-        Image(systemName: "chevron.right")
-            .font(.caption2.bold())
-            .rotationEffect(.degrees(open ? 90 : 0))
-            .frame(width: Size.chevron)
-            .foregroundStyle(.tertiary)
-            .accessibilityHidden(true)
+extension MevFileChangeRow {
+    /// A changed file as the core names the change.
+    init(path: String, added: Int, removed: Int, oldPath: String? = nil, change: DiffChangeKind) {
+        let kind: MevDiffChangeKind = switch change {
+        case .modified: .modified
+        case .added: .added
+        case .deleted: .deleted
+        case .renamed: .renamed
+        case .binary: .binary
+        }
+        self.init(path: path, added: added, removed: removed, oldPath: oldPath, change: kind)
     }
 }
 
-/// Something under way: a spinner and what it is.
-struct LoadingRow: View {
-    let text: String
-    init(_ text: String) { self.text = text }
-
-    var body: some View {
-        HStack(spacing: Space.s) {
-            ProgressView()
-            Text(text).foregroundStyle(.secondary)
-        }
-    }
-}
-
-/// Something that went wrong, the same way on every screen.
-struct ErrorRow: View {
-    let text: String
-    init(_ text: String) { self.text = text }
-
-    var body: some View {
-        Label(text, systemImage: "exclamationmark.triangle.fill")
-            .foregroundStyle(Tint.danger)
-    }
-}
-
-/// A list or settings row: an icon in its column, a title, and a line under it.
-struct SettingsRow<Icon: View>: View {
-    let title: String
-    var subtitle: String = ""
-    @ViewBuilder let icon: () -> Icon
-
-    var body: some View {
-        HStack(spacing: Space.m) {
-            icon().iconColumn(Size.listIcon)
-            VStack(alignment: .leading, spacing: Space.xxs) {
-                Text(title)
-                if !subtitle.isEmpty {
-                    Text(subtitle).font(TypeRole.meta).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-}
-
-/// A changed file: its path (and where it was, renamed), how it changed
-/// when not just edited, and the lines added and removed.
-struct FileChangeRow: View {
-    let path: String
-    let added: Int
-    let removed: Int
-    var oldPath: String?
-    var change: DiffChangeKind = .modified
-
-    private var changeLabel: String {
-        switch change {
-        case .added: "Added"
-        case .deleted: "Deleted"
-        case .renamed: "Renamed"
-        case .binary: "Binary"
-        case .modified: ""
-        }
-    }
-
-    var body: some View {
-        HStack(spacing: Space.s) {
-            Text(oldPath.map { "\($0) → \(path)" } ?? path).font(TypeRole.monoSmall).lineLimit(1).truncationMode(.middle)
-            Spacer(minLength: Space.s)
-            if !changeLabel.isEmpty {
-                Text(changeLabel)
-                    .foregroundStyle(change == .added ? Tint.diffAdd : change == .deleted ? Tint.diffDel : .secondary)
-                    .badgeCapsule(tint: change == .added ? Tint.diffAdd : change == .deleted ? Tint.diffDel : nil)
-            }
-            if added > 0 { Text("+\(added)").foregroundStyle(Tint.diffAdd) }
-            if removed > 0 { Text("−\(removed)").foregroundStyle(Tint.diffDel) }
-        }
-        .font(TypeRole.meta.monospacedDigit())
+extension MevFileEntry {
+    /// A row of the thread folder's tree; ignored files are dimmed.
+    init(_ entry: FileEntryView) {
+        self.init(
+            path: entry.path,
+            name: entry.name,
+            isDirectory: entry.directory,
+            depth: Int(entry.depth),
+            expanded: entry.expanded,
+            isDimmed: entry.ignored
+        )
     }
 }
 

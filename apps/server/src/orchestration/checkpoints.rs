@@ -231,24 +231,45 @@ pub struct DiffError {
 }
 
 /// The patch between two turns of a thread (`OrchestrationGetTurnDiffResult`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnDiff {
     pub thread_id: String,
     pub from_turn_count: u64,
     pub to_turn_count: u64,
     pub diff: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<domovoi_model::typed::ReviewDiffFileStat>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patches_deferred: Option<bool>,
 }
+
+const CHECKPOINT_FILE_MAX_BYTES: usize = 1024 * 1024;
 
 /// Patch between the checkpoints at turn counts `from` and `to` (turn count n =
 /// checkpoint `name:n` of the folder the thread was in). The whole thread's
 /// is that of its current folder, once it has worked in more than one.
+#[cfg(test)]
 pub async fn turn_diff(
     store: &Store,
     thread_id: &str,
     from: u64,
     to: u64,
     call: DiffCall,
+) -> Result<TurnDiff, DiffError> {
+    turn_diff_opts(store, thread_id, from, to, call, false, None).await
+}
+
+pub async fn turn_diff_opts(
+    store: &Store,
+    thread_id: &str,
+    from: u64,
+    to: u64,
+    call: DiffCall,
+    metadata_only: bool,
+    file: Option<&str>,
 ) -> Result<TurnDiff, DiffError> {
     let failed = |message: String| DiffError { call, message };
     let checkpoints = store
@@ -294,6 +315,57 @@ pub async fn turn_diff(
             None => "The thread moved to another folder between these turns.".into(),
         })
     })?;
+    if metadata_only && file.is_none() {
+        let stats = checkpoint::diff_files(cwd, before.git_ref.as_str(), after.git_ref.as_str())
+            .await
+            .map_err(|err| failed(err.to_string()))?;
+        let files = stats
+            .into_iter()
+            .map(|(path, kind, additions, deletions)| {
+                use domovoi_model::typed::ReviewDiffFileChange;
+                domovoi_model::typed::ReviewDiffFileStat {
+                    path,
+                    previous_path: None,
+                    additions: serde_json::Number::from(additions),
+                    deletions: serde_json::Number::from(deletions),
+                    change: match kind.as_str() {
+                        "added" => Some(ReviewDiffFileChange::Added),
+                        "deleted" => Some(ReviewDiffFileChange::Deleted),
+                        _ => None,
+                    },
+                }
+            })
+            .collect();
+        return Ok(TurnDiff {
+            thread_id: thread_id.to_owned(),
+            from_turn_count: from,
+            to_turn_count: to,
+            diff: String::new(),
+            files: Some(files),
+            truncated: Some(false),
+            patches_deferred: Some(true),
+        });
+    }
+    if let Some(path) = file {
+        let (diff, truncated) = checkpoint::diff_patch_file(
+            cwd,
+            before.git_ref.as_str(),
+            after.git_ref.as_str(),
+            path,
+            CHECKPOINT_FILE_MAX_BYTES,
+        )
+        .await
+        .map_err(|err| failed(err.to_string()))?;
+        return Ok(TurnDiff {
+            thread_id: thread_id.to_owned(),
+            from_turn_count: from,
+            to_turn_count: to,
+            diff,
+            files: None,
+            truncated: Some(truncated),
+            patches_deferred: None,
+        });
+    }
     let diff = checkpoint::diff_patch(cwd, before.git_ref.as_str(), after.git_ref.as_str())
         .await
         .map_err(|err| failed(err.to_string()))?;
@@ -302,6 +374,9 @@ pub async fn turn_diff(
         from_turn_count: from,
         to_turn_count: to,
         diff,
+        files: None,
+        truncated: None,
+        patches_deferred: None,
     })
 }
 
@@ -341,6 +416,7 @@ mod tests {
         store
             .create_project(
                 ProjectShell {
+                    tag_ids: None,
                     id: "p".into(),
                     title: "p".into(),
                     has_custom_title: false,
@@ -354,6 +430,7 @@ mod tests {
                     scripts: vec![],
                     pinned_at: None,
                     archived_at: None,
+                    bot_id: None,
                     created_at: "t".into(),
                     updated_at: "t".into(),
                 },

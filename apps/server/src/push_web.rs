@@ -638,6 +638,8 @@ pub fn spawn(state: SharedState) {
                 .await
                 .unwrap_or_default()
         };
+        let mut asked = HashSet::new();
+        crate::bots::items::newly_asked(&state.store, &mut asked);
         let mut dirty: HashSet<String> = HashSet::new();
         let mut due: Option<tokio::time::Instant> = None;
         loop {
@@ -664,6 +666,26 @@ pub fn spawn(state: SharedState) {
                 },
                 () = wait => {
                     due = None;
+                    for asking in crate::bots::items::newly_asked(&state.store, &mut asked) {
+                        let message = message(
+                            &state.environment.environment_id,
+                            &asking.thread_id,
+                            &asking.bot_name,
+                            &asking.body,
+                            None,
+                        );
+                        let news = News {
+                            message,
+                            category: NoticeCategory::Question,
+                            urgency: NoticeUrgency::TimeSensitive,
+                            project_id: asking.project_id,
+                            thread_id: asking.thread_id,
+                            turn_secs: 0,
+                            while_status: None,
+                            body: asking.body,
+                        };
+                        deliver(&state, &sender, &sends, news);
+                    }
                     for thread_id in std::mem::take(&mut dirty) {
                         check_pull_requests(&state, &sender, &sends, &mut pull_requests, &thread_id);
                         check(&state, &sender, &sends, &mut statuses, &thread_id);
@@ -881,7 +903,10 @@ fn check(
     let previous = statuses
         .insert(thread_id.to_owned(), status)
         .unwrap_or(ShellStatus::Idle);
-    let Some(spec) = rich_notice(Some(previous), &shell) else {
+    let Some(spec) = rich_notice(Some(previous), &shell).filter(|spec| {
+        spec.category != NoticeCategory::Completed
+            || !crate::scheduled_tasks::is_silent_run(&state.store, thread_id)
+    }) else {
         return;
     };
     let body = spec.body;

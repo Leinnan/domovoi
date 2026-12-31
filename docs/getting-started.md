@@ -12,7 +12,7 @@ Domovoi runs coding agents on your own machine and lets you control them from na
 
 Install and sign in to at least one supported coding agent on the machine that will run Domovoi Server:
 
-- **Claude Code**: sign in on that machine (`claude auth login`). Domovoi installs the runtime it runs Claude Code with, from **Settings → Providers** or at the first Claude turn (about 200 MB). A claude.ai subscription (Pro, Max, Team) is used only once you allow it under **Settings → Agents → Claude subscription use**; an API key or an Anthropic Console sign-in needs no setting. See [Claude Code in Domovoi](claude-code.md).
+- **Claude Code**: sign in on that machine (`claude auth login`). Domovoi installs the runtime it runs Claude Code with, from **Settings → Providers** or at the first Claude turn (about 200 MB). A claude.ai subscription (Pro, Max, Team) is used only once you say what for: the first turn asks, and **Settings → Agents → Claude subscription use** changes it; an API key or an Anthropic Console sign-in needs no setting. See [Claude Code in Domovoi](claude-code.md).
 - **Codex** (`codex`): sign in on that machine (`codex login`). A ChatGPT plan pays for the turns you send; scheduled and background work needs an API key, or **Settings → Agents → Codex subscription use** set to allow it. See [Codex in Domovoi](codex.md).
 - **OpenCode** (`opencode` 2.0.18+)
 - **pi** (`pi`)

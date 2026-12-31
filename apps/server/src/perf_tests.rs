@@ -302,7 +302,7 @@ fn perf_resume_after_other_threads_were_busy() {
 #[ignore = "measurement; run with --ignored --nocapture"]
 fn perf_event_log_bytes_per_streamed_reply() {
     // A 20,000-character reply at ~200 characters/s, flushed on `Turn`'s
-    // schedule: every 120 ms, every 250 ms past 8 KiB, then the final event.
+    // schedule: every 80 ms (every 250 ms past 32 KiB), then the final event.
     let (store, dir) = temp_store("bytes");
     seed(&store, "t1", 10);
     let before: i64 = store
@@ -327,7 +327,7 @@ fn perf_event_log_bytes_per_streamed_reply() {
         if done {
             break;
         }
-        t += if len > 8 * 1024 { 0.25 } else { 0.12 };
+        t += if len > 32 * 1024 { 0.25 } else { 0.08 };
     }
     let after: i64 = store
         .db()
@@ -376,6 +376,7 @@ fn orchestrator(
     store
         .create_project(
             crate::wire::shell::ProjectShell {
+                tag_ids: None,
                 id: "p".into(),
                 title: "p".into(),
                 has_custom_title: false,
@@ -389,6 +390,7 @@ fn orchestrator(
                 scripts: vec![],
                 pinned_at: None,
                 archived_at: None,
+                bot_id: None,
                 created_at: "t".into(),
                 updated_at: "t".into(),
             },
@@ -657,7 +659,7 @@ fn perf_flush_with_a_shell_subscriber() {
                         flush3(&store, "t1", &text);
                     }
                     let took = started.elapsed();
-                    // A streamed reply flushes every 120 ms: the subscriber is idle by the next one.
+                    // A streamed reply flushes every 80 ms: the subscriber is idle by the next one.
                     std::thread::sleep(Duration::from_millis(3));
                     took
                 })
@@ -712,6 +714,7 @@ fn project_at(store: &Store, id: &str, root: &std::path::Path) {
     store
         .create_project(
             crate::wire::shell::ProjectShell {
+                tag_ids: None,
                 id: id.into(),
                 title: id.into(),
                 has_custom_title: false,
@@ -725,6 +728,7 @@ fn project_at(store: &Store, id: &str, root: &std::path::Path) {
                 scripts: vec![],
                 pinned_at: None,
                 archived_at: None,
+                bot_id: None,
                 created_at: "t".into(),
                 updated_at: "t".into(),
             },
@@ -1063,7 +1067,7 @@ fn perf_real_home() {
     {
         let db = Db::open(&path).expect("db");
         let started = Instant::now();
-        let upgraded = crate::data_format::upgrade(&db, &dir.join("backups"))
+        let upgraded = crate::data_format::upgrade(&db, &dir.join("backups"), &dir)
             .expect("the records are brought to this format");
         let took = started.elapsed();
         match upgraded {

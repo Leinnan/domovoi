@@ -169,7 +169,7 @@ data class TurnDetail(
                     last?.kind == TranscriptRowKind.ERROR -> last.title.ifEmpty { last.text }
                     else -> page.items.lastOrNull { it.kind == TranscriptRowKind.ASSISTANT }?.blocks?.joinToString("\n") { it.text }.orEmpty()
                 }.trim().take(400),
-                durationMs = if (over) last?.runDurationMs ?: 0 else 0,
+                durationMs = if (over) last?.turnEnd?.durationMs ?: 0 else 0,
             )
         }
 

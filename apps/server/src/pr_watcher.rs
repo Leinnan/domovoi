@@ -332,6 +332,7 @@ pub fn start(state: SharedState) {
 pub async fn poll_once(state: &SharedState) {
     poll_watched_threads(state).await;
     poll_monitored_projects(state).await;
+    crate::bots::events::poll(state).await;
 }
 
 /// How often a link nobody watches is read while its pull request is open.
@@ -504,8 +505,9 @@ async fn poll_watched_threads(state: &SharedState) {
                         "creationSource": "server",
                         "dispatchMode": { "type": "queue_after_active" },
                     });
-                    let _ = crate::rpc::shell::dispatch_command(&state.orchestrator, dispatch_msg)
-                        .await;
+                    let _ =
+                        crate::claude_acp::background::send_json(&state.orchestrator, dispatch_msg)
+                            .await;
                 }
             }
 

@@ -94,7 +94,9 @@ pub enum Refusal {
     SubagentWithoutNativeId,
     #[error("Subagents from {0} cannot be stopped individually; stop the parent turn instead.")]
     SubagentStopUnsupported(String),
-    #[error("Provider-native subagents are read-only; send a message to the parent thread instead.")]
+    #[error(
+        "Provider-native subagents are read-only; send a message to the parent thread instead."
+    )]
     ProviderSubagentReadOnly,
     #[error("Unknown runtime request.")]
     UnknownRuntimeRequest,
@@ -118,6 +120,10 @@ pub enum Refusal {
         "File restore requires an isolated worktree. This workspace may contain changes from another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you no longer need."
     )]
     RestoreNeedsWorktree,
+    #[error(
+        "File restore is turned off for this worktree because Domovoi did not create it. Rewind the conversation without restoring files instead."
+    )]
+    RestoreAdoptedWorktree,
 
     // Forks.
     #[error(transparent)]

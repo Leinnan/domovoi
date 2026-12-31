@@ -87,7 +87,7 @@ pub fn devices_in(db: &crate::db::Db, live: impl Fn(&str) -> (bool, Option<i64>)
     let now = now_millis();
     type Row = (String, Option<String>, String);
     let rows: Vec<Row> = db
-        .with(|c| {
+        .read(|c| {
             let mut st = c.prepare("SELECT token_hash, bound_endpoint, client FROM auth_sessions WHERE expires_at_ms > ?1 ORDER BY created_at")?;
             let rows = st.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             rows.collect()
@@ -132,14 +132,16 @@ pub fn spawn_status(state: SharedState) {
     tokio::spawn(async move {
         let mut phase = state.remote.watch();
         loop {
-            let next = snapshot(&state);
-            state.status.send_if_modified(|current| {
-                let changed = *current != next;
-                if changed {
-                    *current = next;
-                }
-                changed
-            });
+            let snap_state = state.clone();
+            if let Ok(next) = tokio::task::spawn_blocking(move || snapshot(&snap_state)).await {
+                state.status.send_if_modified(|current| {
+                    let changed = *current != next;
+                    if changed {
+                        *current = next;
+                    }
+                    changed
+                });
+            }
             tokio::select! {
                 () = state.shutdown.cancelled() => return,
                 () = state.pulse.notified() => {}
@@ -156,9 +158,73 @@ pub fn spawn_status(state: SharedState) {
 /// use (and renew), expired ones are deleted along with their sockets and
 /// push devices, and leftovers of sessions that are gone are dropped.
 pub fn spawn_maintenance(state: SharedState) {
+    let reclaim_state = state.clone();
     tokio::spawn(async move {
+        let mut interval_minutes: u32 = 1;
+        let mut minutes_until_due: u32 = 1;
         loop {
-            sweep(&state);
+            tokio::select! {
+                () = reclaim_state.shutdown.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
+            minutes_until_due = minutes_until_due.saturating_sub(1);
+            if minutes_until_due > 0 {
+                continue;
+            }
+            let db = reclaim_state.store.db().clone();
+            let result = tokio::task::spawn_blocking(move || db.reclaim_pages()).await;
+            match result {
+                Ok(Ok((freed, hit_limit))) => {
+                    if freed > 0 {
+                        tracing::debug!(freed, hit_limit, "reclaimed SQLite free pages");
+                    }
+                    interval_minutes = if hit_limit {
+                        (interval_minutes * 2).min(60)
+                    } else {
+                        1
+                    };
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("incremental vacuum failed: {e}");
+                    interval_minutes = 1;
+                }
+                Err(e) => {
+                    tracing::warn!("incremental vacuum task failed: {e}");
+                    interval_minutes = 1;
+                }
+            }
+            minutes_until_due = interval_minutes;
+        }
+    });
+    tokio::spawn(async move {
+        let mut last_step_prune: Option<std::time::Instant> = None;
+        loop {
+            let sweep_state = state.clone();
+            let _ = tokio::task::spawn_blocking(move || sweep(&sweep_state)).await;
+            let delete_old = state
+                .settings
+                .read()
+                .await
+                .delete_old_tool_calls
+                .unwrap_or(false);
+            if delete_old
+                && last_step_prune.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600))
+            {
+                last_step_prune = Some(std::time::Instant::now());
+                let store = state.store.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    match crate::orchestration::step_retention::prune_steps(&store) {
+                        Ok(s) if s.deleted_steps == 0 && s.expired_outputs == 0 => {}
+                        Ok(s) => tracing::info!(
+                            deleted_steps = s.deleted_steps,
+                            expired_outputs = s.expired_outputs,
+                            "pruned old tool calls and compacted output"
+                        ),
+                        Err(e) => tracing::warn!("old tool call retention failed: {e}"),
+                    }
+                })
+                .await;
+            }
             tokio::select! {
                 () = state.shutdown.cancelled() => return,
                 () = tokio::time::sleep(Duration::from_secs(300)) => {}

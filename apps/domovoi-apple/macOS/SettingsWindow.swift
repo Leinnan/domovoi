@@ -21,6 +21,7 @@ enum SettingsSectionKind: String, CaseIterable, Identifiable {
     case models
     case tools
     case projects
+    case tags
     case integrations
     case scheduled
     case keybindings
@@ -33,7 +34,7 @@ enum SettingsSectionKind: String, CaseIterable, Identifiable {
 
     static let clientSections: [Self] = [.appearance, .notifications, .servers]
     static let serverSections: [Self] = [
-        .general, .providers, .models, .tools, .projects, .integrations, .scheduled, .keybindings, .access, .archived, .maintenance, .companion,
+        .general, .providers, .models, .tools, .projects, .tags, .integrations, .scheduled, .keybindings, .access, .archived, .maintenance, .companion,
     ]
 
     var title: String {
@@ -46,6 +47,7 @@ enum SettingsSectionKind: String, CaseIterable, Identifiable {
         case .models: "Models"
         case .tools: "Tools"
         case .projects: "Projects"
+        case .tags: "Tags"
         case .integrations: "Integrations"
         case .scheduled: "Scheduled Tasks"
         case .keybindings: "Keybindings"
@@ -66,6 +68,7 @@ enum SettingsSectionKind: String, CaseIterable, Identifiable {
         case .models: "square.stack.3d.up"
         case .tools: "wrench.and.screwdriver"
         case .projects: "folder"
+        case .tags: "tag"
         case .integrations: "link"
         case .scheduled: "calendar.badge.clock"
         case .keybindings: "keyboard"
@@ -245,6 +248,8 @@ struct SettingsWindow: View {
                     .modifier(AgentToolsSheets(core: core))
             case .projects:
                 ProjectsSettings(core: core)
+            case .tags:
+                TagsSettingsView(core: core)
             case .integrations:
                 ProjectIntegrationPanel(core: core)
             case .scheduled:
@@ -275,6 +280,8 @@ struct SettingsWindow: View {
             core.update(.loadSettings(section: "tools"))
         case .projects:
             core.update(.loadSettings(section: "projects"))
+        case .tags:
+            core.update(.loadSettings(section: "tags"))
         case .scheduled:
             core.update(.loadSettings(section: "scheduled"))
         case .archived:
@@ -494,6 +501,10 @@ private struct ServerConnectionPlaceholder: View {
 struct AppearanceSettings: View {
     @AppStorage(AppPreferenceKeys.appearance) private var rawAppearance = AppAppearance.system.rawValue
     @AppStorage(AppPreferenceKeys.transcriptTextScale) private var rawScale = TranscriptTextScale.default.rawValue
+    @AppStorage(AppPreferenceKeys.keepWorkOpen) private var keepWorkOpen = false
+    @AppStorage(AppPreferenceKeys.readingLine) private var line = Reading.Line.standard.rawValue
+    @AppStorage(AppPreferenceKeys.readingWidth) private var width = Reading.Width.standard.rawValue
+    @AppStorage(AppPreferenceKeys.readingCode) private var code = Reading.Code.standard.rawValue
 
     private var scale: TranscriptTextScale {
         TranscriptTextScale(rawValue: rawScale) ?? .default
@@ -526,15 +537,29 @@ struct AppearanceSettings: View {
                     Text("Preview")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("The quick brown fox asks the agent to review the pull request.")
-                        .font(.body)
-                        .dynamicTypeSize(scale.dynamicTypeSize)
+                    Text("The quick brown fox asks the agent to review the pull request, and reads the answer over two lines.")
+                        .font(.system(size: (ChatMetrics.body * scale.factor).rounded()))
+                        .lineSpacing(ChatMetrics.bodyLine - 17 + (Reading.Line(rawValue: line) ?? .standard).extra)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.vertical, Space.xs)
+                Picker("Line height", selection: $line) {
+                    ForEach(Reading.Line.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                Picker("Column width", selection: $width) {
+                    ForEach(Reading.Width.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                Picker("Code size", selection: $code) {
+                    ForEach(Reading.Code.allCases) { Text($0.label).tag($0.rawValue) }
+                }
+                .pickerStyle(.segmented)
+                Toggle("Keep finished work open", isOn: $keepWorkOpen)
             } header: {
                 Text("Reading")
             } footer: {
-                Text("Adjusts message text size in threads on this Mac.")
+                Text("How conversations read on this Mac. A finished turn folds its steps under “Worked for…” unless you keep them open.")
             }
         }
         .formStyle(.grouped)
@@ -785,25 +810,9 @@ struct ProvidersSettings: View {
     /// else the one-line summary (or why there's none).
     @ViewBuilder
     private func limitsRow(_ p: ProviderView) -> some View {
-        let limits = core.view.usage.limits.first { $0.instanceId == p.instanceId }
-        if let limits, !limits.windows.isEmpty {
-            VStack(alignment: .leading, spacing: Space.s) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Limits")
-                    Spacer()
-                    if !limits.checked.isEmpty {
-                        Text(limits.checked == "now" ? "Updated now" : "Updated \(limits.checked) ago")
-                            .font(TypeRole.meta)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                LimitWindowsList(windows: limits.windows)
-            }
-            .padding(.vertical, Space.xxs)
-        } else if !p.limits.isEmpty {
-            LabeledContent("Limits", value: p.limits)
-        } else if let limits, !limits.notice.isEmpty {
-            LabeledContent("Limits", value: limits.notice)
+        let limits = core.view.limits.providers.first { $0.instanceId == p.instanceId }
+        ProviderLimitsInlineRow(provider: p, limits: limits) {
+            core.update(.showRoute(route: "limits"))
         }
     }
 }
@@ -1499,7 +1508,7 @@ struct AccessSettings: View {
                                 .disabled(remote.busy)
                         } else {
                             HStack(alignment: .top, spacing: Space.l) {
-                                QRCodeView(text: remote.link)
+                                MevQRCodeView(text: remote.link)
                                     .frame(width: 168, height: 168)
                                     .padding(Space.tight)
                                     .background(.white, in: RoundedRectangle(cornerRadius: Radius.chip))

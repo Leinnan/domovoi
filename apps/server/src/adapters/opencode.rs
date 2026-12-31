@@ -2145,12 +2145,24 @@ impl OpenCodeServer {
             {
                 patch["title"] = Value::String(title.to_owned());
             }
-            self.call(
-                reqwest::Method::PATCH,
-                &format!("/api/session/{id}"),
-                Some(patch),
-            )
-            .await?;
+            let patched = self
+                .call(
+                    reqwest::Method::PATCH,
+                    &format!("/api/session/{id}"),
+                    Some(patch),
+                )
+                .await?;
+            if let Some(dir) = patched["data"]["location"]["directory"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                crate::workspace_identity::observe_in_background(
+                    &input.thread_id,
+                    dir,
+                    crate::workspace_identity::Signal::ProviderSessionDir,
+                    false,
+                );
+            }
             if let Some(m) = model
                 && let Err(e) = self
                     .call(
@@ -2451,7 +2463,7 @@ impl OpenCodeServer {
         // What Domovoi's tools are for, while the session has them.
         self.instruct(
             &session,
-            mcp.is_some().then(crate::agent_instructions::system_prompt),
+            crate::agent_instructions::for_thread(&input.thread_id, mcp.is_some()),
         )
         .await;
         #[expect(
@@ -3697,6 +3709,8 @@ impl<'a> Live<'a> {
                     &id,
                     Work::Compaction {
                         before_token_count: self.last_used_tokens,
+                        after_token_count: None,
+                        summary: None,
                     },
                     TurnItemStatus::Running,
                 );
@@ -3710,6 +3724,8 @@ impl<'a> Live<'a> {
                     &id,
                     Work::Compaction {
                         before_token_count: self.last_used_tokens,
+                        after_token_count: None,
+                        summary: None,
                     },
                     TurnItemStatus::Completed,
                 );
@@ -3723,6 +3739,8 @@ impl<'a> Live<'a> {
                     &id,
                     Work::Compaction {
                         before_token_count: self.last_used_tokens,
+                        after_token_count: None,
+                        summary: None,
                     },
                     TurnItemStatus::Failed,
                 );

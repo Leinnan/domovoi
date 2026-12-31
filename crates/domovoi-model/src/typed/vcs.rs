@@ -58,6 +58,19 @@ pub struct VcsStatusLocal {
     pub working_tree: VcsWorkingTree,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_changes: Option<VcsBranchChanges>,
+    /// The folder holds a fork's code that nobody has trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untrusted: Option<VcsUntrustedFolder>,
+}
+
+/// A pull request from another repository, checked out in a folder nobody
+/// has trusted (`git.trustFolder`): Claude does not load the hooks, skills,
+/// MCP servers and `CLAUDE.md` there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VcsUntrustedFolder {
+    pub pull_request: u64,
+    pub url: String,
 }
 
 string_enum! {
@@ -168,6 +181,8 @@ pub struct VcsStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ahead_of_default_count: Option<u64>,
     pub pr: Option<VcsStatusChangeRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untrusted: Option<VcsUntrustedFolder>,
 }
 
 /// One item of `subscribeVcsBranch` (`VcsBranchStatus`): the branch a checkout is on.

@@ -3,8 +3,8 @@
     {
       "value": {
         "linear-gradient": [
-          "srgb:0.14902,0.17647,0.27059,1.00000",
-          "srgb:0.06667,0.08235,0.13725,1.00000"
+          "srgb:0.21176,0.30588,0.34118,1.00000",
+          "srgb:0.10980,0.16863,0.19608,1.00000"
         ]
       }
     },
@@ -12,8 +12,8 @@
       "appearance": "dark",
       "value": {
         "linear-gradient": [
-          "srgb:0.09020,0.10980,0.17255,1.00000",
-          "srgb:0.03137,0.03922,0.07059,1.00000"
+          "srgb:0.13725,0.20000,0.22745,1.00000",
+          "srgb:0.06275,0.09804,0.11765,1.00000"
         ]
       }
     }
@@ -22,25 +22,8 @@
     {
       "layers": [
         {
-          "image-name": "frame.svg",
-          "name": "frame"
-        }
-      ],
-      "shadow": {
-        "kind": "neutral",
-        "opacity": 0.5
-      },
-      "translucency": {
-        "enabled": true,
-        "value": 0.12
-      },
-      "specular": true
-    },
-    {
-      "layers": [
-        {
-          "image-name": "flame.svg",
-          "name": "flame"
+          "image-name": "cat-client.png",
+          "name": "artwork"
         }
       ],
       "shadow": {
@@ -48,39 +31,6 @@
         "opacity": 0.0
       },
       "specular": false
-    },
-    {
-      "layers": [
-        {
-          "image-name": "chamber.svg",
-          "name": "chamber"
-        }
-      ],
-      "shadow": {
-        "kind": "none",
-        "opacity": 0.0
-      },
-      "specular": false
-    },
-    {
-      "layers": [
-        {
-          "image-name": "glow.svg",
-          "name": "glow",
-          "hidden-specializations": [
-            {
-              "appearance": "tinted",
-              "value": true
-            }
-          ]
-        }
-      ],
-      "glass": false,
-      "specular": false,
-      "shadow": {
-        "kind": "none",
-        "opacity": 0.0
-      }
     }
   ],
   "supported-platforms": {

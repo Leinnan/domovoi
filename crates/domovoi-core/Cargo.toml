@@ -1,0 +1,57 @@
+[package]
+name = "domovoi_core"
+description = "Crux client core of the Domovoi apps: connection, RPC, projects, threads, approvals"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "codegen"
+required-features = ["codegen"]
+
+[features]
+default = ["remote"]
+# Reads iroh tickets of remote servers (the bridge itself is domovoi-ffi's).
+remote = ["dep:domovoi-remote"]
+# A panic `domovoi-ffi`'s tests set off inside the core.
+test-hooks = []
+facet_typegen = ["crux_core/facet_typegen"]
+codegen = ["dep:anyhow", "dep:clap", "dep:mev_crux_codegen", "facet_typegen"]
+
+[dependencies]
+crux_core.workspace = true
+crux_http.workspace = true
+domovoi-rpc.workspace = true
+facet = "=0.46.5"
+serde.workspace = true
+serde_json.workspace = true
+domovoi-model.workspace = true
+sha2.workspace = true
+domovoi-local.workspace = true
+domovoi-remote = { workspace = true, features = ["bridge"], optional = true }
+uuid = { workspace = true, features = ["v4"] }
+
+anyhow = { version = "1", optional = true }
+clap = { workspace = true, optional = true }
+mev_crux_codegen = { workspace = true, optional = true }
+percent-encoding.workspace = true
+serde_bytes = "0.11.19"
+facet-generate-attrs = "0.18.1"
+pulldown-cmark.workspace = true
+rustc-hash.workspace = true
+vt100.workspace = true
+regex.workspace = true
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+crux_core = { workspace = true, features = ["testing"] }
+divan.workspace = true
+
+[[bench]]
+name = "view"
+harness = false
+
+[[bench]]
+name = "core_memory"
+harness = false

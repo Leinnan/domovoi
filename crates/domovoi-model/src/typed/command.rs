@@ -31,6 +31,7 @@ use super::message::{
     DelegatedCompletionReport, MessageContext, Notification, PullRequestWakeSection,
 };
 use super::provider::ProviderThreadNativeMetadata;
+use super::thread::DetectedWorkspace;
 use super::pull_request::{
     LinkedPullRequest, PullRequestLinkSource, PullRequestSnapshot, PullRequestStack,
     PullRequestWatch, PullRequestWatchUntil,
@@ -154,6 +155,7 @@ commands! {
     "thread.pin" => ThreadPin(ThreadPin) on thread_id,
     "thread.unpin" => ThreadUnpin(ThreadUnpin) on thread_id,
     "thread.tag.set" => ThreadTagSet(ThreadTagSet) on thread_id,
+    "thread.tags.set" => ThreadTagsSet(ThreadTagsSet) on thread_id,
     "thread.pin.reorder" => ThreadPinReorder(ThreadPinReorder) on thread_id,
     "thread.active.reorder" => ThreadActiveReorder(ThreadActiveReorder) on thread_id,
     "thread.visit" => ThreadVisit(ThreadVisit) on thread_id,
@@ -201,6 +203,8 @@ commands! {
     "thread.guest-share.redeem" => ThreadGuestShareRedeem(ThreadGuestShareRedeem) on thread_id,
     "thread.guest-message.submit" => ThreadGuestMessageSubmit(ThreadGuestMessageSubmit) on thread_id,
     "thread.workspace.move" => ThreadWorkspaceMove(ThreadWorkspaceMove) on thread_id,
+    "thread.workspace.adopt" => ThreadWorkspaceAdopt(ThreadWorkspaceAdopt) on thread_id,
+    "thread.workspace.detected" => ThreadDetectedWorkspaceSet(ThreadDetectedWorkspaceSet) on thread_id,
     "thread.project.adopt-folder" => ThreadProjectAdoptFolder(ThreadProjectAdoptFolder) on thread_id,
     "thread.pull-request-watch.checks-reopen" => ThreadPullRequestWatchChecksReopen(ThreadPullRequestWatchChecksReopen) on thread_id,
     "thread.pull-request-watch.sync" => ThreadPullRequestWatchSync(ThreadPullRequestWatchSync) on thread_id,
@@ -440,6 +444,15 @@ command! {
 }
 
 command! {
+    /// Replaces the thread's user tag ids (`TagDefinition.id`); empty clears them.
+    ThreadTagsSet {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        tag_ids: Vec<String>,
+    }
+}
+
+command! {
     ThreadPinReorder {
         command_id: CommandId,
         thread_id: ThreadId,
@@ -575,6 +588,28 @@ command! {
         worktree_path: Option<String>,
         expected_project_id: ProjectId,
         expected_worktree_path: Option<String>,
+    }
+}
+
+command! {
+    /// Adopts a checkout entered by the agent itself (or returns to the
+    /// project root on exit) without restarting the conversation.
+    ThreadWorkspaceAdopt {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        worktree_path??: String,
+        branch??: String,
+        session_cwd?: String,
+        adopted?: bool,
+    }
+}
+
+command! {
+    /// Records or clears a weak workspace suggestion ("Working in X").
+    ThreadDetectedWorkspaceSet {
+        command_id: CommandId,
+        thread_id: ThreadId,
+        detected_workspace??: DetectedWorkspace,
     }
 }
 
@@ -816,6 +851,12 @@ command! {
         /// agent did while working on what they sent. Only the server writes
         /// it: what a client sends here is replaced.
         attended?: bool,
+        /// A person let what sends it use their claude.ai plan. Only the
+        /// server writes it.
+        plan_allowed?: bool,
+        /// The model this message's run works with, where that is not the
+        /// thread's: the thread keeps its own. Only the server writes it.
+        run_on?: ModelSelection,
         /// The agent is already at work on it: the run shows a turn the
         /// agent began itself. Only the server writes it.
         started_by_agent?: bool,
@@ -867,6 +908,8 @@ impl MessageDispatch {
             idle_compaction: None,
             fresh_context: None,
             attended: None,
+            plan_allowed: None,
+            run_on: None,
             started_by_agent: None,
             output_schema: None,
             command_id: command_id.into(),

@@ -60,14 +60,24 @@ class LiveTurnService : Service() {
         core.setKeepAlive(true)
         // The server in use (what `RespondToThread` checks the answer against).
         val server = core.view.connection.map { c -> c.environments.firstOrNull { it.active }?.serverId.orEmpty() }.distinctUntilChanged()
+        val connState = core.view.connection.map { it.state }.distinctUntilChanged()
         val rows = core.view.sidebar.map { it.surfaceThreads }.distinctUntilChanged()
         // Equal while a reply streams: nothing is rebuilt for a word.
         val detail = core.view.thread.map { it?.let(TurnDetail::of) }.distinctUntilChanged()
         scope.launch {
-            combine(rows, server, detail) { threads, id, page -> Triple(threads, id, page) }
+            combine(rows, server, connState, detail) { threads, id, state, page -> listOf(threads, id, state, page) }
                 // Steps can follow each other fast, and the system drops notifications posted faster.
                 .conflate()
-                .collect { (threads, serverId, page) ->
+                .collect { values ->
+                    @Suppress("UNCHECKED_CAST")
+                    val threads = values[0] as List<ThreadRowView>
+                    val serverId = values[1] as String
+                    val state = values[2] as String
+                    val page = values[3] as TurnDetail?
+                    if (state == "disconnected" || state == "failed") {
+                        stopSelf()
+                        return@collect
+                    }
                     if (!sync(threads, serverId, page)) {
                         stopSelf()
                         return@collect

@@ -143,7 +143,24 @@ A change reaches an agent at its next turn, in the same conversation. Your serve
 - Claude, Codex, OpenCode and Pi hide a skill that is off. Other agents have no switch for that.
 - Pi does not get a server with a value that still contains `${`, or begins with `!`, because it would read those itself. A server with the same name in Pi's own `mcp.json` wins.
 
-There is no sign-in (OAuth) for MCP servers yet: one that needs it has to take a token in a header.
+### Signing in to a server
+
+A server at an `https` address that asks for OAuth shows **Sign in** under **Settings → Tools**. Domovoi does the sign-in itself (MCP 2025-11-25, "Authorization"). The tokens stay in the Domovoi server's secret store, and agents reach the MCP server through Domovoi, which adds them, so no agent holds one.
+
+- The browser comes back to `http://127.0.0.1:<port>/mcp-oauth/callback` on the Domovoi server's machine. From a browser on another device, copy the address it ends on and paste it into the app.
+- A server that registers no apps itself needs one you registered there, with that redirect address: enter its **OAuth Client ID** when you edit the server. A client secret cannot be entered.
+- Everything that is not on the server's own machine has to be `https`.
+- Tokens go only to the origin you signed in to. Removing or renaming the server, or moving it to another origin, forgets them. **Sign out** forgets them too.
+
+A server that takes a token you already have can still have it as a header.
+
+## Bots: what they may do and what they cost
+
+Each [bot](bots.md) has its own settings, in its menu and on the Bots page: agent and model, permissions, linked project, **Start work only in this project**, and for Claude whether work no one attends may use your plan. Its files are in `userdata/bots/<name>/`.
+
+- A new bot's first message is one turn on the agent you chose.
+- **Tidy memory** and **Look for work** are off until you turn them on. Each run is one model call.
+- An automation that comes with a template is off until you turn it on.
 
 ## Prompt suggestions: what they cost
 
@@ -226,6 +243,7 @@ Set them in the environment the server is started from.
 | `DOMOVOI_DISABLED_PROVIDERS` | Provider ids, separated by commas or spaces, turned off for this run. Same as `--disable-provider`. |
 | `DOMOVOI_NO_SESSION_IMPORT=1` | Same as `--no-session-import`. |
 | `DOMOVOI_NO_SHELL_ENV=1` | Do not take `PATH` and related variables from your login shell; use the environment the server was started with. |
+| `DOMOVOI_MCP_SCHEMA_FILTER=off` | Hand your MCP servers to Antigravity as they are, without repairing tool schemas it would refuse. |
 | `DOMOVOI_NO_AGENT_TOOLS=1` | Do not give agents Domovoi's own tools (reading sibling threads, delegating, scheduling, publishing artifacts). |
 | `DOMOVOI_PI_ARGS` | Extra arguments for every `pi` the server starts. |
 | `DOMOVOI_SHELL` | Windows: the shell terminals open. |

@@ -7,7 +7,6 @@
 
 use base64::Engine;
 use sha2::{Digest, Sha256};
-use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
 #[error("git {command} failed: {stderr}")]
@@ -52,10 +51,7 @@ pub fn checkpoint_ref(scope_id: &str, ordinal: u64) -> String {
 }
 
 pub async fn is_git_repository(cwd: &str) -> bool {
-    Path::new(cwd).is_dir()
-        && git(cwd, &["rev-parse", "--is-inside-work-tree"])
-            .await
-            .is_ok_and(|s| s.trim() == "true")
+    crate::vcs::is_repo(cwd).await
 }
 
 /// Captures the working tree into `checkpoint_ref`; returns the commit id.
@@ -174,55 +170,65 @@ pub async fn restore(cwd: &str, checkpoint_ref: &str) -> Result<(), GitError> {
     Ok(())
 }
 
-/// Per-file `(path, insertions, deletions)` between two checkpoints.
-pub async fn diff_numstat(
-    cwd: &str,
-    from_ref: &str,
-    to_ref: &str,
-) -> Result<Vec<(String, u64, u64)>, GitError> {
-    let out = git(
-        cwd,
-        &["diff", "--numstat", "--no-renames", from_ref, to_ref],
-    )
-    .await?;
-    Ok(out
-        .lines()
-        .filter_map(|l| {
-            let mut it = l.splitn(3, '\t');
-            let i = it.next()?.parse().unwrap_or(0);
-            let d = it.next()?.parse().unwrap_or(0);
-            Some((it.next()?.to_owned(), i, d))
-        })
-        .collect())
-}
-
 /// Per-file `(path, kind, additions, deletions)` with kind `added` / `modified` / `deleted`.
+/// Uses a single `git diff --raw --numstat -z` pass instead of spawning git twice.
 pub async fn diff_files(
     cwd: &str,
     from_ref: &str,
     to_ref: &str,
 ) -> Result<Vec<(String, String, u64, u64)>, GitError> {
-    let status = git(
+    let out = git(
         cwd,
-        &["diff", "--name-status", "--no-renames", from_ref, to_ref],
+        &[
+            "diff",
+            "--raw",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            from_ref,
+            to_ref,
+        ],
     )
     .await?;
-    let stats = diff_numstat(cwd, from_ref, to_ref).await?;
-    Ok(status
-        .lines()
-        .filter_map(|l| {
-            let (code, path) = l.split_once('\t')?;
-            let kind = match code.chars().next()? {
-                'A' => "added",
-                'D' => "deleted",
-                _ => "modified",
-            };
-            let (a, d) = stats
-                .iter()
-                .find(|s| s.0 == path)
-                .map(|s| (s.1, s.2))
-                .unwrap_or((0, 0));
-            Some((path.to_owned(), kind.to_owned(), a, d))
+    let mut kinds: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut stats: Vec<(String, u64, u64)> = Vec::new();
+    let fields: Vec<&str> = out.split('\0').collect();
+    let mut i = 0;
+    while i < fields.len() {
+        let f = fields[i];
+        if f.is_empty() {
+            i += 1;
+            continue;
+        }
+        if f.starts_with(':') {
+            let status_char = f.rsplit(' ').next().and_then(|s| s.chars().next());
+            let path = fields.get(i + 1).copied().unwrap_or_default();
+            if !path.is_empty() {
+                let kind = match status_char {
+                    Some('A') => "added",
+                    Some('D') => "deleted",
+                    _ => "modified",
+                };
+                kinds.insert(path.to_owned(), kind.to_owned());
+            }
+            i += 2;
+        } else {
+            let mut it = f.splitn(3, '\t');
+            if let (Some(a), Some(d), Some(path)) = (it.next(), it.next(), it.next())
+                && !path.is_empty()
+            {
+                let ins = a.parse().unwrap_or(0);
+                let del = d.parse().unwrap_or(0);
+                stats.push((path.to_owned(), ins, del));
+            }
+            i += 1;
+        }
+    }
+    Ok(stats
+        .into_iter()
+        .map(|(path, a, d)| {
+            let kind = kinds.remove(&path).unwrap_or_else(|| "modified".to_owned());
+            (path, kind, a, d)
         })
         .collect())
 }
@@ -233,6 +239,40 @@ pub async fn diff_patch(cwd: &str, from_ref: &str, to_ref: &str) -> Result<Strin
         &["diff", "--no-renames", "--no-color", from_ref, to_ref],
     )
     .await
+}
+
+/// Diff patch for one file between two checkpoints, truncated at `max_bytes`.
+pub async fn diff_patch_file(
+    cwd: &str,
+    from_ref: &str,
+    to_ref: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<(String, bool), GitError> {
+    let lit = format!(":(top,literal){path}");
+    let mut patch = git(
+        cwd,
+        &[
+            "diff",
+            "--no-renames",
+            "--no-color",
+            from_ref,
+            to_ref,
+            "--",
+            &lit,
+        ],
+    )
+    .await?;
+    if patch.len() <= max_bytes {
+        return Ok((patch, false));
+    }
+    let mut cut = max_bytes;
+    while !patch.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    patch.truncate(cut);
+    patch.push_str("\n[truncated]\n");
+    Ok((patch, true))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -247,6 +287,7 @@ pub async fn delete_refs(cwd: &str, refs: &[String]) -> Result<(), GitError> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::Path;
 
     async fn repo() -> tempdir::Dir {
         let d = tempdir::Dir::new();
@@ -313,7 +354,7 @@ mod tests {
         fs::write(format!("{p}/ignored.log"), "keep me\n").unwrap();
         let r1 = checkpoint_ref("scope-x", 1);
         capture(p, &r1).await.unwrap();
-        let stats = diff_numstat(p, &r0, &r1).await.unwrap();
+        let stats = diff_files(p, &r0, &r1).await.unwrap();
         let paths: Vec<_> = stats.iter().map(|s| s.0.as_str()).collect();
         assert_eq!(paths, vec!["a.txt", "new.rs", "notes.md"]);
 

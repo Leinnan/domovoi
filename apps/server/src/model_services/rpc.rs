@@ -29,6 +29,12 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
         },
     )
     .unary(
+        "modelServices.detectLocal",
+        |ctx: Arc<ConnCtx>, _: serde::de::IgnoredAny| async move {
+            Ok::<_, String>(super::detect_local(&ctx.state.paths.userdata).await)
+        },
+    )
+    .unary(
         "modelServices.save",
         |ctx: Arc<ConnCtx>, input: ModelServiceSaveInput| async move {
             let userdata = ctx.state.paths.userdata.clone();

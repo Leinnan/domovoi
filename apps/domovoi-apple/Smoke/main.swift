@@ -4,6 +4,7 @@
 // Usage: DomovoiSmoke <server-url> <pairing-code>
 //        DomovoiSmoke <domovoi://connect?… link>   (remote, over iroh)
 //        DomovoiSmoke --transcript-deltas <fixture folder>
+//        DomovoiSmoke --view-patches <fixture folder>
 // DOMOVOI_SMOKE_THREAD=<thread id> opens that thread instead of the newest finished one.
 // DOMOVOI_SMOKE_MAX_STALL_MS=<ms> fails the run if the main thread stalls longer.
 import App
@@ -25,6 +26,43 @@ func check(_ name: String, _ seconds: Double = 10, _ condition: () -> Bool) asyn
     let ok = await waitFor(seconds, condition)
     print(ok ? "ok   \(name)" : "FAIL \(name)")
     return ok
+}
+
+/// The thread list, composer and settings patches as Rust wrote them, applied
+/// here, give what Rust holds after each.
+func checkViewPatches(at path: String) throws -> Int32 {
+    let dir = URL(fileURLWithPath: path, isDirectory: true)
+    let expected = try String(contentsOf: dir.appendingPathComponent("expected.txt"), encoding: .utf8)
+    var parts = PatchedParts()
+    func rows(_ rows: [ThreadRowView]) -> String { rows.map { "\($0.id):\($0.status)" }.joined(separator: ",") }
+    let steps = expected.components(separatedBy: "\n")
+    for (index, summary) in steps.enumerated() {
+        let bytes = try Data(contentsOf: dir.appendingPathComponent("\(index).bin"))
+        let delta = try ViewDelta.bincodeDeserialize(input: [UInt8](bytes))
+        if let patch = delta.sidebar { _ = parts.apply(patch) }
+        if let patch = delta.composer { _ = parts.apply(patch) }
+        if let patch = delta.settings { _ = parts.apply(patch) }
+        guard let list = parts.sidebar, let composer = parts.composer, let settings = parts.settings else {
+            print("FAIL view patch \(index): the first one carries every part")
+            return 1
+        }
+        let lists = list.sections.map { "\($0.kind)=\(rows($0.rows))" }
+            + list.projects.map { "\($0.id)=\(rows($0.threads))/\(rows($0.earlier))" }
+        let actual = [
+            lists.joined(separator: ";"), rows(list.settled), rows(list.snoozed), rows(list.surfaceThreads),
+            composer.draft,
+            composer.modelGroups.map(\.key).joined(separator: ","),
+            composer.favoriteModels.map(\.option.model).joined(separator: ","),
+            settings.projects.map { "\($0.id):\($0.threadCount)" }.joined(separator: ","),
+            settings.scheduledThreadChoices.map(\.id).joined(separator: ","),
+        ].joined(separator: "|")
+        guard actual == summary else {
+            print("FAIL view patch \(index): \(actual), expected \(summary)")
+            return 1
+        }
+    }
+    print("ok   \(steps.count) view patches")
+    return 0
 }
 
 func checkTranscriptDeltas(at path: String) throws -> Int32 {
@@ -58,6 +96,14 @@ func run() async -> Int32 {
             return try checkTranscriptDeltas(at: args[2])
         } catch {
             print("FAIL transcript deltas: \(error)")
+            return 1
+        }
+    }
+    if args.count == 3 && args[1] == "--view-patches" {
+        do {
+            return try checkViewPatches(at: args[2])
+        } catch {
+            print("FAIL view patches: \(error)")
             return 1
         }
     }
@@ -216,6 +262,8 @@ func run() async -> Int32 {
     expect(await check("diagnostics load", 10, { !core.view.settings.diagnostics.processes.isEmpty }))
     expect(await check("server settings and keybindings arrive", 5, { !core.view.settings.groups.isEmpty && !core.view.settings.keybindings.isEmpty }))
 
+    core.update(.showRoute(route: "limits"))
+    expect(await check("limits load", 10, { core.view.route == "limits" && !core.view.limits.refreshing }))
     core.update(.showRoute(route: "usage"))
     expect(await check("usage loads", 15, { !core.view.usage.loading && !core.view.usage.rangeLabel.isEmpty }))
 

@@ -38,6 +38,23 @@ pub fn bound_command_line(text: &str, limit: usize) -> String {
     format!("{head}\n{TRUNCATED}")
 }
 
+/// Where in a session a turn ended: the session, and the step of the last
+/// message agy named (`step-12`). It holds the session because steps are
+/// numbered anew in each, and a thread's session can be replaced.
+pub fn cursor(session_id: &str, message_id: &str) -> Option<String> {
+    let cursor = format!("{session_id}#{message_id}");
+    read_cursor(&cursor)?;
+    Some(cursor)
+}
+
+/// The session and message a [`cursor`] names.
+pub fn read_cursor(cursor: &str) -> Option<(&str, &str)> {
+    let (session, message) = cursor.rsplit_once('#')?;
+    let step = message.strip_prefix("step-")?;
+    (!session.is_empty() && !step.is_empty() && step.bytes().all(|b| b.is_ascii_digit()))
+        .then_some((session, message))
+}
+
 /// The tail of a long text (the end of output is what matters), marked as cut.
 pub fn bound_text(text: &str, limit: usize) -> String {
     let count = text.chars().count();
@@ -239,10 +256,109 @@ pub fn work_status(work: &Work, status: TurnItemStatus) -> TurnItemStatus {
     }
 }
 
+/// A call of a tool of an MCP server's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpCall {
+    pub server: String,
+    pub tool: String,
+}
+
+impl McpCall {
+    /// Its name as every provider's MCP tools are recorded.
+    pub fn name(&self) -> String {
+        format!("mcp__{}__{}", self.server, self.tool)
+    }
+
+    /// Whether it is one of Domovoi's own tools: by the server's exact name,
+    /// and only a tool Domovoi has (`mcp_domovoi_x_y` could be the tool `y` of
+    /// a server `domovoi_x`).
+    pub fn is_own(&self) -> bool {
+        self.server == crate::mcp::SERVER_NAME
+            && crate::mcp::tools()
+                .iter()
+                .any(|t| t["name"] == self.tool.as_str())
+    }
+}
+
+/// The MCP tool a call is for: `call_mcp_tool` names both in its input (tools
+/// agy loads when asked, since 1.5.26); a tool loaded from the start is called
+/// `mcp_<server>_<tool>`, read against the names of the session's `servers`.
+pub fn mcp_call(call: &Value, servers: &[String]) -> Option<McpCall> {
+    let name = call["name"].as_str()?;
+    if name == "call_mcp_tool" {
+        let input = [&call["rawInput"], &call["args"]]
+            .into_iter()
+            .find(|i| i.is_object())?;
+        let part = |key: &str| {
+            input[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        return Some(McpCall {
+            server: part("ServerName")?,
+            tool: part("ToolName")?,
+        });
+    }
+    let rest = name.strip_prefix("mcp_")?;
+    servers
+        .iter()
+        .filter_map(|server| {
+            let tool = rest
+                .strip_prefix(server.as_str())?
+                .strip_prefix('_')
+                .filter(|t| !t.is_empty())?;
+            Some((server, tool))
+        })
+        // `a_b` over `a`, when both are servers of the session.
+        .max_by_key(|(server, _)| server.len())
+        .map(|(server, tool)| McpCall {
+            server: server.clone(),
+            tool: tool.to_owned(),
+        })
+}
+
+/// What "Allow for this thread" allows when a request is answered with it, as
+/// [`crate::thread_permissions::ANTIGRAVITY_RULES`] reads it: the MCP tool, the
+/// exact command, or the tool. `None` when the request does not say.
+pub fn permission_subject(call: &Value, mcp: Option<&McpCall>) -> Option<(String, Value)> {
+    if let Some(mcp) = mcp {
+        let name = mcp.name();
+        crate::thread_permissions::ANTIGRAVITY_RULES.rule_for(&name, &Value::Null)?;
+        return Some((name, Value::Null));
+    }
+    let name = call["name"].as_str().map(str::trim)?;
+    let subject = if name == "run_command" {
+        // The whole command, not its bounded form: a rule must not match on a cut one.
+        let command = field(
+            &call["rawInput"],
+            &["CommandLine", "command_line", "commandLine", "command"],
+        )?;
+        json!({ "command": command.trim() })
+    } else if call["kind"] == "execute" || name == "call_mcp_tool" {
+        return None;
+    } else {
+        Value::Null
+    };
+    crate::thread_permissions::ANTIGRAVITY_RULES.rule_for(name, &subject)?;
+    Some((name.to_owned(), subject))
+}
+
 /// A tool call (all its updates merged) as a turn item: the generic ACP
 /// reading, with Antigravity's native fields and placed edit patches.
 /// `patch` is the edit's patch, worked out while the edit was pending.
-pub fn tool_work(call: &Value, patch: Option<&EditPatch>) -> Work {
+/// `servers` are the names of the session's MCP servers.
+pub fn tool_work(call: &Value, patch: Option<&EditPatch>, servers: &[String]) -> Work {
+    if let Some(mcp) = mcp_call(call, servers) {
+        let mut merged = call.clone();
+        merged["kind"] = json!("other");
+        merged["title"] = json!(mcp.name());
+        if call["name"] == "call_mcp_tool" {
+            merged["rawInput"] = call["rawInput"]["Arguments"].clone();
+        }
+        return crate::adapters::acp::tool_work(&merged);
+    }
     let command = command_of(call);
     let kind = call["kind"]
         .as_str()
@@ -1004,9 +1120,7 @@ pub fn attachment_blocks(
             && size > INLINED_TEXT_BYTES
             && take(size, MAX_TEXT_BYTES)
             && let Some(uri) = file_url(path)
-            && let Some(text) = std::fs::read(path)
-                .ok()
-                .and_then(|b| decode_text_bytes(&b))
+            && let Some(text) = std::fs::read(path).ok().and_then(|b| decode_text_bytes(&b))
         {
             // Larger than Domovoi inlines in the text: the file itself, as an embedded resource.
             let mime = if mime.is_empty() || mime == "application/octet-stream" {
@@ -1035,9 +1149,10 @@ pub struct Failure {
     /// A usage limit: the turn waits for it to reset.
     pub usage_limit: bool,
     pub reset_at: Option<String>,
-    /// True when the native session is permanently poisoned (e.g. INVALID_THINKING_SIGNATURE)
-    /// and the next turn must start a fresh session.
+    /// The agent's process must be replaced before the next turn.
     pub broken_session: bool,
+    /// The session cannot be continued: the next turn opens another one.
+    pub poisoned: bool,
     /// True when a transient upstream error happened after the model responded.
     pub retryable: bool,
 }
@@ -1299,9 +1414,8 @@ fn safe_google_validation_url(raw: &str) -> Option<String> {
 
 /// Extracts a verified `validation_url` from a `VALIDATION_REQUIRED` 403 payload.
 fn validation_url(text: &str) -> Option<String> {
-    static START_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"\{\s*"error"\s*:"#).expect("valid regex")
-    });
+    static START_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"\{\s*"error"\s*:"#).expect("valid regex"));
     for m in START_RE.find_iter(text) {
         let Some(obj) = balanced_json_object(text, m.start()) else {
             continue;
@@ -1372,6 +1486,50 @@ pub fn failure(
     failure_inner(stop_reason, step, false, Some(now_ms))
 }
 
+/// A failure of the session itself, which every later turn of it would meet
+/// again, by what agy says of it: in its session log or in an RPC error.
+pub fn session_failure(text: &str) -> Option<Failure> {
+    static INVALID_THINKING_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+        || {
+            regex::Regex::new(
+                r"\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)",
+            )
+            .expect("valid regex")
+        },
+    );
+    let lower = text.to_lowercase();
+    let has = |needle: &str| lower.contains(needle);
+    // The process lost its model list; the conversation is fine.
+    let restart = has("unknown model key model_placeholder") || has("plan model not specified");
+    let why = if text.contains("INVALID_THINKING_SIGNATURE")
+        || INVALID_THINKING_RE.is_match(text)
+        || has("corrupted thought signature")
+    {
+        "Antigravity's thinking signature became invalid for this session."
+    } else if has("failed to rebuild agent") {
+        "Antigravity could not load this session again."
+    } else if has("inline media budget exceeded") {
+        "This session holds more images than Antigravity can send."
+    } else if restart {
+        "Antigravity lost its list of models and was restarted."
+    } else {
+        return None;
+    };
+    let next = if restart {
+        "Send your message again."
+    } else {
+        "Send your message again to continue in a fresh session, which is given the conversation so far."
+    };
+    Some(Failure {
+        message: format!("{why} {next}"),
+        usage_limit: false,
+        reset_at: None,
+        broken_session: true,
+        poisoned: !restart,
+        retryable: false,
+    })
+}
+
 fn failure_inner(
     stop_reason: Option<&str>,
     step: Option<(i64, &[u8])>,
@@ -1383,19 +1541,14 @@ fn failure_inner(
             .expect("valid regex")
     });
     static HTTP_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\b(400|401|403|404|408|429|500|502|503|504)\s+([A-Za-z][A-Za-z ]{2,40})")
-            .expect("valid regex")
+        regex::Regex::new(
+            r"\b(400|401|403|404|408|429|500|502|503|504)\s+([A-Za-z][A-Za-z ]{2,40})",
+        )
+        .expect("valid regex")
     });
     static QUOTA_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"\breason"?\s*:\s*"?QUOTA_EXHAUSTED\b"#).expect("valid regex")
     });
-    static INVALID_THINKING_RE: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| {
-            regex::Regex::new(
-                r"\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)",
-            )
-            .expect("valid regex")
-        });
     let error = step
         .filter(|(t, _)| *t == ERROR_STEP)
         .map(|(_, p)| String::from_utf8_lossy(p).into_owned());
@@ -1404,29 +1557,22 @@ fn failure_inner(
         return None;
     }
     let text = error.unwrap_or_default();
-    if text.contains("INVALID_THINKING_SIGNATURE") || INVALID_THINKING_RE.is_match(&text) {
-        return Some(Failure {
-            message: "Antigravity's thinking signature became invalid for this session. Send your message again to continue in a fresh session.".into(),
-            usage_limit: false,
-            reset_at: None,
-            broken_session: true,
-            retryable: false,
-        });
+    if let Some(failure) = session_failure(&text) {
+        return Some(failure);
     }
     if text.contains("VALIDATION_REQUIRED") {
         let msg = match validation_url(&text) {
             Some(url) => format!(
                 "Google requires account verification before Antigravity can continue: {url}"
             ),
-            None => {
-                "Google requires account verification before Antigravity can continue.".into()
-            }
+            None => "Google requires account verification before Antigravity can continue.".into(),
         };
         return Some(Failure {
             message: msg,
             usage_limit: false,
             reset_at: None,
             broken_session: false,
+            poisoned: false,
             retryable: false,
         });
     }
@@ -1436,6 +1582,7 @@ fn failure_inner(
             usage_limit: true,
             reset_at: reset_at(&text, now_ms),
             broken_session: false,
+            poisoned: false,
             retryable: false,
         });
     }
@@ -1458,6 +1605,7 @@ fn failure_inner(
             usage_limit: false,
             reset_at: None,
             broken_session: false,
+            poisoned: false,
             retryable: false,
         });
     };
@@ -1476,6 +1624,7 @@ fn failure_inner(
             None
         },
         broken_session: false,
+        poisoned: false,
         retryable,
     })
 }
@@ -1518,14 +1667,82 @@ pub fn outcome_for_mark(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cursor_names_a_session_and_a_step() {
+        use super::{cursor, read_cursor};
+        let at = cursor("s-1", "step-12").unwrap();
+        assert_eq!(read_cursor(&at), Some(("s-1", "step-12")));
+        for (session, message) in [
+            ("s", "step-"),
+            ("s", "step-1x"),
+            ("s", "message-1"),
+            ("", "step-1"),
+        ] {
+            assert_eq!(cursor(session, message), None, "{session} {message}");
+        }
+        assert_eq!(read_cursor("pending:1"), None);
+    }
+
     use super::*;
+
+    #[test]
+    fn mcp_tools_are_known_by_their_servers_exact_name() {
+        let servers = ["domovoi".to_owned(), "domovoi_x".to_owned()];
+        let lazy = |server: &str, tool: &str| json!({ "name": "call_mcp_tool", "kind": "execute", "title": "MCP Tool", "rawInput": { "ServerName": server, "ToolName": tool, "Arguments": { "limit": 3 } } });
+        let own = |call: &Value| mcp_call(call, &servers).is_some_and(|c| c.is_own());
+        assert!(own(&lazy("domovoi", "thread_list")));
+        assert!(!own(&lazy("Domovoi", "thread_list")));
+        assert!(!own(&lazy("domovoi_x", "thread_list")));
+        assert!(!own(&lazy("domovoi", "no_such_tool")));
+        assert!(own(&json!({ "name": "mcp_domovoi_thread_list" })));
+        assert!(!own(&json!({ "name": "mcp_domovoi_x_thread_list" })));
+        assert!(!own(&json!({ "name": "run_command" })));
+        assert_eq!(
+            mcp_call(&json!({ "name": "mcp_unknown_tool" }), &servers),
+            None
+        );
+
+        let Work::Tool { name, input, .. } =
+            tool_work(&lazy("domovoi", "thread_list"), None, &servers)
+        else {
+            panic!("not a tool")
+        };
+        assert_eq!(
+            (name.as_str(), input),
+            ("mcp__domovoi__thread_list", json!({ "limit": 3 }))
+        );
+    }
+
+    #[test]
+    fn a_thread_rule_is_for_the_whole_command_or_the_tool() {
+        let long = format!("echo {}", "x".repeat(TEXT_LIMIT * 2));
+        let command = |c: &str| json!({ "name": "run_command", "kind": "execute", "rawInput": { "CommandLine": c } });
+        assert_eq!(
+            permission_subject(&command(&long), None),
+            Some(("run_command".into(), json!({ "command": long })))
+        );
+        assert_eq!(permission_subject(&command(" "), None), None);
+        assert_eq!(
+            permission_subject(&json!({ "title": "Something", "kind": "execute" }), None),
+            None
+        );
+        assert_eq!(
+            permission_subject(&json!({ "name": "send_input", "kind": "execute" }), None),
+            None,
+            "a command under another name"
+        );
+        assert_eq!(
+            permission_subject(&json!({ "name": "edit_file", "kind": "edit" }), None),
+            Some(("edit_file".into(), Value::Null))
+        );
+    }
 
     #[test]
     fn a_command_that_exits_non_zero_failed_though_agy_says_completed() {
         let ended = |code: i64| {
             let call = json!({ "kind": "execute", "title": "false", "status": "completed",
                 "rawInput": { "CommandLine": "false" }, "rawOutput": { "exit_code": code } });
-            work_status(&tool_work(&call, None), TurnItemStatus::Completed)
+            work_status(&tool_work(&call, None, &[]), TurnItemStatus::Completed)
         };
         assert_eq!(ended(1), TurnItemStatus::Failed);
         assert_eq!(ended(0), TurnItemStatus::Completed);
@@ -1565,7 +1782,7 @@ mod tests {
             input,
             output,
             exit_code,
-        } = tool_work(&call, None)
+        } = tool_work(&call, None, &[])
         else {
             panic!("a command")
         };
@@ -1575,11 +1792,11 @@ mod tests {
         );
         let viewed = json!({ "toolCallId": "v", "title": "View", "kind": "other", "rawOutput": { "imagePath": "/w/shot.png" } });
         assert!(
-            matches!(tool_work(&viewed, None), Work::Tool { viewed_image_path: Some(p), .. } if p == "/w/shot.png")
+            matches!(tool_work(&viewed, None, &[]), Work::Tool { viewed_image_path: Some(p), .. } if p == "/w/shot.png")
         );
         let remote = json!({ "toolCallId": "v", "kind": "other", "rawOutput": { "imagePath": "https://x/y.png" } });
         assert!(matches!(
-            tool_work(&remote, None),
+            tool_work(&remote, None, &[]),
             Work::Tool {
                 viewed_image_path: None,
                 ..
@@ -1668,7 +1885,7 @@ mod tests {
             matches!(patch_for(&new_file), Some(EditPatch::Placed(p)) if p.contains("@@ -0,0 +1,1 @@\n+x"))
         );
         assert!(matches!(
-            tool_work(&call, patch_for(&call).as_ref()),
+            tool_work(&call, patch_for(&call).as_ref(), &[]),
             Work::FileChange {
                 patch: Some(_),
                 texts: None,
@@ -1833,14 +2050,22 @@ mod tests {
         // Antigravity 1.5 STATUS (code NNN): message format
         let f = failure(
             Some("end_turn"),
-            Some((17, b"UNAVAILABLE (code 503): Service temporarily unavailable\n")),
+            Some((
+                17,
+                b"UNAVAILABLE (code 503): Service temporarily unavailable\n",
+            )),
             now,
         )
         .unwrap();
         assert_eq!(f.message, "Service temporarily unavailable");
         assert!(f.retryable);
         // HTTP status line fallback (e.g. 502 Bad Gateway)
-        let f = failure(Some("end_turn"), Some((17, b"upstream 502 Bad Gateway")), now).unwrap();
+        let f = failure(
+            Some("end_turn"),
+            Some((17, b"upstream 502 Bad Gateway")),
+            now,
+        )
+        .unwrap();
         assert_eq!(f.message, "502 Bad Gateway");
         assert!(f.retryable);
         // INVALID_THINKING_SIGNATURE marks the session broken
@@ -1850,7 +2075,24 @@ mod tests {
             now,
         )
         .unwrap();
-        assert!(f.broken_session);
+        assert!(f.broken_session && f.poisoned);
+        for (said, poisoned) in [
+            ("agent executor error: Corrupted thought signature", true),
+            ("Failed to rebuild agent for session", true),
+            ("inline media budget exceeded: 40 MB", true),
+            (
+                "generating and executing: unknown model key MODEL_PLACEHOLDER_M534",
+                false,
+            ),
+            (
+                "neither PlanModel nor RequestedModel: plan model not specified",
+                false,
+            ),
+        ] {
+            let f = failure(Some("end_turn"), Some((17, said.as_bytes())), now).unwrap();
+            assert!(f.broken_session && f.poisoned == poisoned, "{said}: {f:?}");
+        }
+        assert!(session_failure("unknown model key gemini-9").is_none());
         // VALIDATION_REQUIRED surfaces verification URL
         let f = failure(
             Some("end_turn"),
@@ -1865,7 +2107,10 @@ mod tests {
         // Quoted JSON QUOTA_EXHAUSTED + "Resets in 2m30s"
         let f = failure(
             Some("end_turn"),
-            Some((17, br#"{"reason": "QUOTA_EXHAUSTED", "message": "Resets in 2m 30s"}"#)),
+            Some((
+                17,
+                br#"{"reason": "QUOTA_EXHAUSTED", "message": "Resets in 2m 30s"}"#,
+            )),
             now,
         )
         .unwrap();
@@ -1899,10 +2144,7 @@ mod tests {
             Some(crate::time_fmt::iso_from_millis(now + 120_000).as_str())
         );
         // Retired turns keep absolute timestamps but drop relative delays.
-        assert_eq!(
-            reset_at("retryDelay:42s", None),
-            None
-        );
+        assert_eq!(reset_at("retryDelay:42s", None), None);
         assert_eq!(
             reset_at("quotaResetTimeStamp:2026-11-09T01:05:00Z", None).as_deref(),
             Some("2026-11-09T01:05:00.000Z")
@@ -1920,9 +2162,17 @@ mod tests {
         assert!(f.retryable, "404 after model replied is retryable");
         // Vertex/Claude thinking signature errors.
         let sig1 = br#"Error 400, Message: {"error":{"message":"messages.1.content.0.thinking.signature: Field required"}}, Status: INVALID_ARGUMENT"#;
-        assert!(failure(Some("end_turn"), Some((17, sig1)), now).unwrap().broken_session);
+        assert!(
+            failure(Some("end_turn"), Some((17, sig1)), now)
+                .unwrap()
+                .broken_session
+        );
         let sig2 = br#"Error 400, Message: {"error":{"message":"messages.3.content.0: Invalid `signature` in `thinking` block"}}, Status: INVALID_ARGUMENT"#;
-        assert!(failure(Some("end_turn"), Some((17, sig2)), now).unwrap().broken_session);
+        assert!(
+            failure(Some("end_turn"), Some((17, sig2)), now)
+                .unwrap()
+                .broken_session
+        );
         // Spoofed validation_url host is rejected.
         let spoof = br#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"cloudcode-pa.googleapis.com","reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com.evil.example/verify"}}]}}"#;
         let f = failure(Some("end_turn"), Some((17, spoof)), now).unwrap();

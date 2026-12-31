@@ -5,9 +5,11 @@
 use super::Never;
 use crate::state::ConnCtx;
 use crate::store::Store;
-use crate::vcs_ops::{self, DiffFileContentsInput, DiffPreviewInput, GitCommandError, sent};
+use crate::vcs_ops::{self, DiffPreviewInput, GitCommandError, sent};
 use crate::worktree_setup::Snapshot;
-use domovoi_model::typed::Run;
+use domovoi_model::typed::{
+    DiffImageSide, DiffImageSideStatus, LfsObjectState, ReviewDiffImagesResult, Run,
+};
 use domovoi_rpc::Router;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -74,6 +76,204 @@ struct RefreshStatusInput {
     cwd: String,
     #[serde(default, deserialize_with = "sent::is_true")]
     local_only: bool,
+}
+
+/// What `review.getDiffImages` is asked with.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiffImagesInput {
+    #[serde(default, deserialize_with = "sent::text")]
+    cwd: String,
+    #[serde(default, deserialize_with = "sent::text_if_any")]
+    source_kind: Option<String>,
+    #[serde(default, deserialize_with = "sent::text_if_any")]
+    base_ref: Option<String>,
+    #[serde(default, deserialize_with = "sent::text_if_any")]
+    commit_sha: Option<String>,
+    #[serde(default, deserialize_with = "sent::text")]
+    path: String,
+    #[serde(default, deserialize_with = "sent::text_if_any")]
+    previous_path: Option<String>,
+}
+
+async fn resolve_image_side(
+    userdata: &Path,
+    root: &str,
+    target: Option<vcs_ops::DiffImageTarget>,
+) -> Option<DiffImageSide> {
+    let target = target?;
+    let max_bytes = crate::file_images::MAX_BYTES as usize;
+    let (read_result, rel_path) = match target {
+        vcs_ops::DiffImageTarget::Revision { spec, path } => (
+            vcs_ops::read_revision_bytes(root, &spec, max_bytes).await,
+            path,
+        ),
+        vcs_ops::DiffImageTarget::WorkingTree { root: wt_root, path } => (
+            vcs_ops::read_working_tree_bytes(&wt_root, &path, max_bytes).await,
+            path,
+        ),
+    };
+    let bytes = match read_result {
+        Ok(vcs_ops::RepoRevisionBytes::Bytes(bytes)) => bytes,
+        Ok(vcs_ops::RepoRevisionBytes::Missing) => {
+            return Some(DiffImageSide {
+                status: DiffImageSideStatus::Missing,
+                url: None,
+                width: None,
+                height: None,
+                byte_length: None,
+                sha256: None,
+                is_svg: false,
+                message: None,
+                lfs: None,
+            });
+        }
+        Ok(vcs_ops::RepoRevisionBytes::TooLarge) => {
+            return Some(DiffImageSide {
+                status: DiffImageSideStatus::TooLarge,
+                url: None,
+                width: None,
+                height: None,
+                byte_length: None,
+                sha256: None,
+                is_svg: false,
+                message: Some("This image exceeds the 20 MiB preview limit.".into()),
+                lfs: None,
+            });
+        }
+        Err(message) => {
+            return Some(DiffImageSide {
+                status: DiffImageSideStatus::Unreadable,
+                url: None,
+                width: None,
+                height: None,
+                byte_length: None,
+                sha256: None,
+                is_svg: false,
+                message: Some(message),
+                lfs: None,
+            });
+        }
+    };
+    let lfs_dir = Path::new(root)
+        .join(&rel_path)
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| Path::new(root).to_path_buf());
+    match crate::file_images::issue_bytes(userdata, bytes, Path::new(&rel_path), Some(&lfs_dir))
+        .await
+    {
+        Ok(Some(published)) => Some(DiffImageSide {
+            status: DiffImageSideStatus::Ready,
+            url: Some(published.url),
+            width: Some(published.width),
+            height: Some(published.height),
+            byte_length: Some(published.byte_length),
+            sha256: Some(published.digest),
+            is_svg: published.is_svg,
+            message: None,
+            lfs: published.lfs,
+        }),
+        Ok(None) => Some(DiffImageSide {
+            status: DiffImageSideStatus::NotImage,
+            url: None,
+            width: None,
+            height: None,
+            byte_length: None,
+            sha256: None,
+            is_svg: false,
+            message: None,
+            lfs: None,
+        }),
+        Err(crate::file_images::ImageError::Lfs(state)) => {
+            let (status, message) = match state {
+                LfsObjectState::Missing => (
+                    DiffImageSideStatus::LfsMissing,
+                    "Git LFS image is not downloaded locally.",
+                ),
+                LfsObjectState::TooLarge => (
+                    DiffImageSideStatus::LfsTooLarge,
+                    "Git LFS image exceeds the 20 MiB preview limit.",
+                ),
+                _ => (
+                    DiffImageSideStatus::LfsUnreadable,
+                    "Could not read the cached Git LFS image.",
+                ),
+            };
+            Some(DiffImageSide {
+                status,
+                url: None,
+                width: None,
+                height: None,
+                byte_length: None,
+                sha256: None,
+                is_svg: false,
+                message: Some(message.into()),
+                lfs: Some(domovoi_model::typed::ProjectFileLfs {
+                    oid: String::new(),
+                    size: 0,
+                    state,
+                }),
+            })
+        }
+        Err(crate::file_images::ImageError::Message(message)) => Some(DiffImageSide {
+            status: DiffImageSideStatus::Unreadable,
+            url: None,
+            width: None,
+            height: None,
+            byte_length: None,
+            sha256: None,
+            is_svg: false,
+            message: Some(message),
+            lfs: None,
+        }),
+    }
+}
+
+async fn diff_images(
+    ctx: Arc<ConnCtx>,
+    input: DiffImagesInput,
+) -> Result<ReviewDiffImagesResult, GitCommandError> {
+    let (root, before_target, after_target) = match vcs_ops::resolve_diff_image_targets(
+        &input.cwd,
+        input.source_kind.as_deref(),
+        input.base_ref.as_deref(),
+        input.commit_sha.as_deref(),
+        &input.path,
+        input.previous_path.as_deref(),
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(message) => {
+            return Ok(ReviewDiffImagesResult {
+                path: input.path,
+                before: None,
+                after: Some(DiffImageSide {
+                    status: DiffImageSideStatus::Unreadable,
+                    url: None,
+                    width: None,
+                    height: None,
+                    byte_length: None,
+                    sha256: None,
+                    is_svg: false,
+                    message: Some(message),
+                    lfs: None,
+                }),
+            });
+        }
+    };
+    let userdata = &ctx.state.paths.userdata;
+    let (before, after) = tokio::join!(
+        resolve_image_side(userdata, &root, before_target),
+        resolve_image_side(userdata, &root, after_target)
+    );
+    Ok(ReviewDiffImagesResult {
+        path: input.path,
+        before,
+        after,
+    })
 }
 
 /// `WorktreeSetupCancelResult`.
@@ -237,19 +437,20 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     })
     .unary(
         "vcs.refreshStatus",
-        |_ctx: Arc<ConnCtx>, i: RefreshStatusInput| async move {
-            Ok::<_, Never>(vcs_ops::refresh_status(&i.cwd, i.local_only).await)
+        |ctx: Arc<ConnCtx>, i: RefreshStatusInput| async move {
+            let status = vcs_ops::refresh_status(&i.cwd, i.local_only).await;
+            // Whoever watches the checkout is told what the caller was.
+            ctx.state.watcher.refresh(&i.cwd).await;
+            Ok::<_, Never>(status)
         },
+    )
+    .unary(
+        "review.getDiffImages",
+        |ctx: Arc<ConnCtx>, i: DiffImagesInput| async move { diff_images(ctx, i).await },
     )
     .unary(
         "review.getDiffPreview",
         |_ctx: Arc<ConnCtx>, i: DiffPreviewInput| async move { vcs_ops::diff_preview(&i).await },
-    )
-    .unary(
-        "review.getDiffFileContents",
-        |_ctx: Arc<ConnCtx>, i: DiffFileContentsInput| async move {
-            vcs_ops::diff_file_contents(&i).await
-        },
     )
     .stream(
         "subscribeWorktreeSetup",

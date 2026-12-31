@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use domovoi_core::companion::CompanionLook;
 use domovoi_core::view::ProjectIconView;
 use domovoi_desktop_host::palette::project_rgb;
 use raven::*;
@@ -174,6 +175,22 @@ impl IconTile {
             size,
             drawn: None,
         }
+    }
+
+    /// Shows a bot's picture in the place of a project's icon.
+    pub fn show_bot(&mut self, look: &CompanionLook, paused: bool, dark: bool) {
+        let texture = super::companion::picture(look, paused, dark);
+        self.drawn = None;
+        unsafe {
+            Rborder_set_background(self.root, 0.0, 0.0, 0.0, 0.0);
+            Rimage_set_texture(self.image, texture);
+            Rwidget_set_size(self.image, self.size, self.size);
+            Rimage_set_corner_radius(self.image, 0.0);
+            Rimage_set_tint_color(self.image, 1.0, 1.0, 1.0, 1.0);
+        }
+        visible(self.text, false);
+        visible(self.image, true);
+        visible(self.root, true);
     }
 
     pub fn source(&self) -> Option<&ProjectIconView> {

@@ -20,19 +20,54 @@ private struct FilesToolScreen: View {
     @ObservedObject var core: Core
     let initial: FilesMode
 
-    private var mode: FilesMode { core.view.panel.filesMode }
+    private var mode: FilesMode { core.view.panelChrome.filesMode }
+    private var diff: DiffPanelView { core.view.panelDiff }
+    private var changesEmpty: Bool {
+        diff.loaded && !diff.loading && diff.error == nil && diff.totalFiles == 0 && diff.files.isEmpty
+    }
+    private var changesTitle: String {
+        diff.totalFiles > 0 ? "Changes (\(diff.totalFiles))" : "Changes"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Files view", selection: Binding(
-                get: { mode },
-                set: { core.update(.selectFilesMode(mode: $0)) }
-            )) {
-                Text("Changes").tag(FilesMode.changes)
-                Text("All files").tag(FilesMode.allFiles)
+            HStack(spacing: 2) {
+                Button {
+                    core.update(.selectFilesMode(mode: .changes))
+                } label: {
+                    Text(changesTitle)
+                        .font(.subheadline.weight(mode == .changes ? .semibold : .regular))
+                        .foregroundStyle(changesEmpty ? .tertiary : (mode == .changes ? .primary : .secondary))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background {
+                            if mode == .changes && !changesEmpty {
+                                RoundedRectangle(cornerRadius: Radius.chip - 1, style: .continuous).fill(.background)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .disabled(changesEmpty)
+                .accessibilityAddTraits(mode == .changes ? .isSelected : [])
+                Button {
+                    core.update(.selectFilesMode(mode: .allFiles))
+                } label: {
+                    Text("All files")
+                        .font(.subheadline.weight(mode == .allFiles ? .semibold : .regular))
+                        .foregroundStyle(mode == .allFiles ? .primary : .secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background {
+                            if mode == .allFiles {
+                                RoundedRectangle(cornerRadius: Radius.chip - 1, style: .continuous).fill(.background)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(mode == .allFiles ? .isSelected : [])
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            .padding(2)
+            .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: Radius.chip, style: .continuous))
             .padding(.horizontal, Space.m)
             .padding(.vertical, Space.xs)
             Divider()
@@ -54,7 +89,9 @@ private struct FilesToolScreen: View {
         }
         .refreshable {
             if mode == .changes {
-                await core.refresh(.selectDiffSource(source: core.view.panel.diff.selectedSource)) { core.view.panel.diff.loading }
+                await core.refresh(.refreshDiff) { core.view.panelDiff.refreshing || core.view.panelDiff.loading }
+            } else {
+                await core.refresh(.refreshFiles) { core.view.panelFilesTree.refreshing }
             }
         }
     }
@@ -63,48 +100,145 @@ private struct FilesToolScreen: View {
 struct DiffContent: View {
     @ObservedObject var core: Core
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("diffWraps") private var wraps = false
+    @State private var filter = ""
 
-    private var diff: DiffPanelView { core.view.panel.diff }
+    private var diff: DiffPanelView { core.view.panelDiff }
+    private var root: String { core.view.panelFilesTree.root }
+    private var canExpandContext: Bool { diff.selectedSource == "working" || diff.selectedSource == "branch" }
 
     var body: some View {
         List {
-            if diff.sources.count > 1 {
-                Picker("Show", selection: Binding(
-                    get: { diff.selectedSource },
-                    set: { core.update(.selectDiffSource(source: $0)) }
-                )) {
-                    ForEach(diff.sources, id: \.value) { Text($0.label).tag($0.value) }
+            if diff.sources.count > 1 || !diff.files.isEmpty {
+                Section {
+                    if diff.sources.count > 1 {
+                        Picker("Show", selection: Binding(
+                            get: { diff.selectedSource },
+                            set: { core.update(.selectDiffSource(source: $0)) }
+                        )) {
+                            ForEach(diff.sources, id: \.value) { Text($0.label).tag($0.value) }
+                        }
+                    }
+                    if diff.totalFiles > 0 || !filter.isEmpty {
+                        TextField("Filter files…", text: $filter)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .onChange(of: filter) { _, q in core.update(.setDiffFilter(query: q)) }
+                    }
+                    HStack(spacing: Space.s) {
+                        Text("\(diff.totalFiles) file\(diff.totalFiles == 1 ? "" : "s") · +\(diff.totalAdditions) −\(diff.totalDeletions)")
+                            .font(TypeRole.meta)
+                            .foregroundStyle(.secondary)
+                        if diff.refreshing { ProgressView().controlSize(.small) }
+                        Spacer()
+                        Button {
+                            wraps.toggle()
+                        } label: {
+                            Image(systemName: "arrow.turn.down.left")
+                                .foregroundStyle(wraps ? Color.accentColor : Color.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(wraps ? "Disable line wrap" : "Wrap lines")
+                        Button {
+                            core.update(.toggleDiffIgnoreWhitespace)
+                        } label: {
+                            Image(systemName: diff.ignoreWhitespace ? "eye.slash.fill" : "space")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(diff.ignoreWhitespace ? "Show whitespace" : "Ignore whitespace")
+                        if !diff.files.isEmpty {
+                            let anyCollapsed = diff.files.contains { !$0.expanded }
+                            Button {
+                                core.update(.setAllDiffFilesExpanded(expanded: anyCollapsed))
+                            } label: {
+                                Image(systemName: anyCollapsed ? "chevron.down.square" : "chevron.up.square")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(anyCollapsed ? "Expand all" : "Collapse all")
+                        }
+                    }
                 }
             }
-            if diff.loading {
+            if diff.loading && diff.files.isEmpty {
                 LoadingRow("Loading changes…")
-            } else if let error = diff.error {
+            } else if let error = diff.error, diff.files.isEmpty {
                 ErrorRow(error)
             }
-            ForEach(diff.files, id: \.path) { file in
-                DisclosureGroup {
-                    ScrollView(.horizontal) {
-                        DiffFileBody(file: file, onLine: core.view.thread == nil ? nil : { line in
-                            // Quoted into the thread's message, which opens again.
-                            let number = line.newLine ?? line.oldLine
-                            let place = number.map { "\(file.path):\($0)" } ?? file.path
-                            let marker = line.kind == .add ? "+" : (line.kind == .del ? "-" : " ")
-                            core.update(.appendToDraft(text: "`\(place)`\n```\n\(marker)\(line.text)\n```\n"))
-                            dismiss()
-                        }).fixedSize()
+            ForEach(diff.files, id: \.path) { entry in
+                DisclosureGroup(isExpanded: Binding(
+                    get: { entry.expanded },
+                    set: { core.update(.setDiffFileExpanded(path: entry.path, expanded: $0)) }
+                )) {
+                    if let error = entry.error {
+                        HStack {
+                            Text(error).font(TypeRole.meta).foregroundStyle(Tint.danger)
+                            Spacer()
+                            Button("Retry") { core.update(.reloadDiffFile(path: entry.path)) }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                    } else if entry.loading && entry.file == nil {
+                        LoadingRow("Loading diff…")
+                    } else if let file = entry.file {
+                        DiffFileBody(
+                            file: file,
+                            onLine: core.view.page == nil ? nil : { line in
+                                // Quoted into the thread's message, which opens again.
+                                let number = line.newLine ?? line.oldLine
+                                let place = number.map { "\(entry.path):\($0)" } ?? entry.path
+                                let marker = line.kind == .add ? "+" : (line.kind == .del ? "-" : " ")
+                                core.update(.appendToDraft(text: "`\(place)`\n```\n\(marker)\(line.text)\n```\n"))
+                                dismiss()
+                            },
+                            wraps: wraps,
+                            onFetchLfs: { core.update(.fetchLfsObject(path: entry.path)) },
+                            onOpenInFiles: {
+                                core.update(.selectFilesMode(mode: .allFiles))
+                                core.update(.openFile(path: entry.path))
+                            }
+                        )
+                        .listRowInsets(EdgeInsets())
+                        if canExpandContext && !entry.expandedContext {
+                            Button(entry.expandingContext ? "Expanding context…" : "Expand Full Context", systemImage: "arrow.up.and.down.text.horizontal") {
+                                core.update(.expandDiffFileContext(path: entry.path))
+                            }
+                            .disabled(entry.expandingContext)
+                            .font(TypeRole.meta)
+                        }
                     }
-                    .defaultScrollAnchor(.leading)
-                    .listRowInsets(EdgeInsets())
                 } label: {
-                    FileChangeRow(path: file.path, added: Int(file.additions), removed: Int(file.deletions), oldPath: file.oldPath, change: file.change)
+                    HStack(spacing: Space.xs) {
+                        FileChangeRow(path: entry.path, added: Int(entry.additions), removed: Int(entry.deletions), oldPath: entry.oldPath, change: entry.change)
+                        if entry.loading || entry.expandingContext {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    .contextMenu {
+                        Button("Open in Files", systemImage: "doc.text") {
+                            core.update(.selectFilesMode(mode: .allFiles))
+                            core.update(.openFile(path: entry.path))
+                        }
+                        if core.view.page != nil {
+                            Button("Add to Message", systemImage: "at") {
+                                core.update(.appendToDraft(text: "@\(entry.path) "))
+                            }
+                        }
+                        Button("Copy Path", systemImage: "doc.on.doc") { Platform.copy(entry.path) }
+                        if !root.isEmpty {
+                            Button("Copy Full Path", systemImage: "doc.on.doc.fill") {
+                                Platform.copy((root as NSString).appendingPathComponent(entry.path))
+                            }
+                        }
+                    }
                 }
             }
             if diff.truncated {
                 Text("Large diff: some files are not shown.").font(TypeRole.meta).foregroundStyle(.secondary)
             }
         }
+        .onAppear { if filter != diff.filter { filter = diff.filter } }
         .overlay {
-            if !diff.loading, diff.error == nil, diff.files.isEmpty {
+            if !diff.loading, diff.error == nil, diff.totalFiles == 0, diff.files.isEmpty {
                 ContentUnavailableView("No Changes", systemImage: "checkmark.circle", description: Text("Nothing here differs from the last commit."))
             }
         }
@@ -119,6 +253,7 @@ struct FilesContent: View {
 
     @ObservedObject var core: Core
     @State private var query = ""
+    @State private var debounceTask: Task<Void, Never>?
     @State private var previewing: Selection?
     /// The preview has edits not saved: leaving it asks first.
     @State private var editsUnsaved = false
@@ -126,18 +261,40 @@ struct FilesContent: View {
     @State private var previewEditing = false
     @State private var confirmDiscard = false
 
-    private var files: FilesPanelView { core.view.panel.files }
+    private var tree: FilesTreeView { core.view.panelFilesTree }
+    private var modifiedSet: Set<String> { Set(tree.modifiedPaths) }
 
     private var fileList: some View {
         List {
             // Which folder the tree is of (a worktree's own, say).
-            if !files.root.isEmpty {
-                Label((files.root as NSString).lastPathComponent, systemImage: "folder")
-                    .font(TypeRole.sectionHeader)
-                    .lineLimit(1)
-                    .accessibilityLabel("Files in \(files.root)")
+            if !tree.root.isEmpty {
+                HStack(spacing: Space.xs) {
+                    Label((tree.root as NSString).lastPathComponent, systemImage: "folder")
+                        .font(TypeRole.sectionHeader)
+                        .lineLimit(1)
+                        .accessibilityLabel("Files in \(tree.root)")
+                    Spacer()
+                    if tree.refreshing { ProgressView().controlSize(.small) }
+                    Button { core.update(.collapseAllDirectories) } label: {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Collapse all folders")
+                    Menu {
+                        Toggle("Show Ignored Files", isOn: Binding(
+                            get: { tree.showIgnored },
+                            set: { core.update(.setShowIgnoredFiles(show: $0)) }
+                        ))
+                        Button("Copy Full Path", systemImage: "doc.on.doc") { Platform.copy(tree.root) }
+                        Button("Refresh", systemImage: "arrow.clockwise") { core.update(.refreshFiles) }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("File tree options")
+                }
             }
-            let entries = query.isEmpty ? files.entries : files.results
+            let entries = query.isEmpty ? tree.entries : tree.results
             ForEach(entries, id: \.path) { entry in
                 Button {
                     if entry.directory {
@@ -147,26 +304,22 @@ struct FilesContent: View {
                         previewing = Selection(id: entry.path)
                     }
                 } label: {
-                    HStack(spacing: Space.s) {
-                        // The chevron's column is kept for files too, so names line up.
-                        if entry.directory {
-                            DisclosureChevron(open: entry.expanded)
-                        } else {
-                            Color.clear.frame(width: Size.chevron, height: 1)
+                    HStack(spacing: Space.xs) {
+                        MevFileTreeRow(entry: MevFileEntry(entry), flat: !query.isEmpty)
+                        if modifiedSet.contains(entry.path) {
+                            Circle().fill(Tint.caution).frame(width: 6, height: 6)
+                                .accessibilityLabel("Modified")
                         }
-                        Image(systemName: entry.directory ? "folder.fill" : "doc").foregroundStyle(entry.directory ? Color.accentColor : .secondary)
-                            .iconColumn(Size.rowIcon)
-                        Text(query.isEmpty ? entry.name : entry.path)
-                            .foregroundStyle(entry.ignored ? .secondary : .primary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
                     }
-                    // The same step as the process tree's.
-                    .padding(.leading, query.isEmpty ? CGFloat(entry.depth) * Space.m : 0)
                 }
                 .contextMenu {
                     Button("Copy Path", systemImage: "doc.on.doc") { Platform.copy(entry.path) }
-                    if core.view.thread != nil {
+                    if !tree.root.isEmpty {
+                        Button("Copy Full Path", systemImage: "doc.on.doc.fill") {
+                            Platform.copy((tree.root as NSString).appendingPathComponent(entry.path))
+                        }
+                    }
+                    if core.view.page != nil {
                         Button("Add to Message", systemImage: "at") {
                             core.update(.appendToDraft(text: "@\(entry.path) "))
                         }
@@ -174,17 +327,15 @@ struct FilesContent: View {
                 }
             }
             // More coming into a tree already shown (a folder opening).
-            if files.loading, !entries.isEmpty { LoadingRow("Loading…") }
+            if tree.loading, !entries.isEmpty { LoadingRow("Loading…") }
         }
         .overlay {
-            if (query.isEmpty ? files.entries : files.results).isEmpty {
-                if files.loading {
-                    ProgressView()
-                } else if query.isEmpty {
-                    ContentUnavailableView("No Files", systemImage: "folder", description: Text(core.view.connection.state == "connected" ? "This folder is empty." : "Not connected to the server."))
-                } else {
-                    ContentUnavailableView.search(text: query)
-                }
+            if (query.isEmpty ? tree.entries : tree.results).isEmpty {
+                MevBrowserEmptyState(
+                    loading: tree.loading,
+                    query: query,
+                    emptyMessage: core.view.connection.state == "connected" ? "This folder is empty." : "Not connected to the server."
+                )
             }
         }
         .listStyle(.plain)
@@ -198,7 +349,18 @@ struct FilesContent: View {
                 fileList
             }
         }
-        .onChange(of: query) { _, q in core.update(.setFileQuery(query: q)) }
+        .onChange(of: query) { _, q in
+            debounceTask?.cancel()
+            if q.trimmingCharacters(in: .whitespaces).isEmpty {
+                core.update(.setFileQuery(query: ""))
+            } else {
+                debounceTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled else { return }
+                    core.update(.setFileQuery(query: q))
+                }
+            }
+        }
         .onAppear {
             if let path = FilesScreen.reveal {
                 FilesScreen.reveal = nil
@@ -253,23 +415,49 @@ struct FilePreviewScreen: View {
     /// An image file's bytes once its preview loaded them (Share, Copy, Save).
     @State private var imageFile: ImageFile?
 
+    private var root: String { core.view.panelFilesTree.root }
     private var preview: FilePreviewView? {
-        guard let preview = core.view.panel.files.preview, preview.path == path else { return nil }
+        guard let preview = core.view.panelFilePreview, preview.path == path else { return nil }
         return preview
+    }
+
+    private func renderedText(_ preview: FilePreviewView) -> AttributedString {
+        let key = "\(root)|\(preview.path)|\(preview.version)"
+        if let pre = core.view.previewAttributedCache, pre.key == key,
+           let attr = try? AttributedString(pre.attributed, including: \.uiKit) {
+            return attr + AttributedString(preview.truncated ? "\n…" : "")
+        }
+        return CodeHighlight.cachedText(cacheKey: key, spans: preview.spans, fallback: preview.text)
+            + AttributedString(preview.truncated ? "\n…" : "")
     }
 
     var body: some View {
         Group {
             if let preview, editText != nil {
-                FileEditor(
-                    text: Binding(get: { editText ?? "" }, set: { editText = $0 }),
-                    changed: editText != editOriginal,
-                    save: {
-                        saving = editText
-                        core.update(.saveFile(path: preview.path, text: editText ?? ""))
-                    },
-                    cancel: { if editText != editOriginal { confirmDiscard = true } else { stopEditing() } }
-                )
+                VStack(spacing: 0) {
+                    if preview.saveConflict, saving != nil {
+                        SaveConflictBar(
+                            overwrite: {
+                                saving = editText
+                                core.update(.saveFile(path: preview.path, text: editText ?? "", base: nil))
+                            },
+                            reload: {
+                                stopEditing()
+                                core.update(.openFile(path: preview.path))
+                            }
+                        )
+                        Divider()
+                    }
+                    FileEditor(
+                        text: Binding(get: { editText ?? "" }, set: { editText = $0 }),
+                        changed: editText != editOriginal,
+                        save: {
+                            saving = editText
+                            core.update(.saveFile(path: preview.path, text: editText ?? "", base: editOriginal))
+                        },
+                        cancel: { if editText != editOriginal { confirmDiscard = true } else { stopEditing() } }
+                    )
+                }
             } else if let preview, !preview.loading {
                 if let error = preview.error {
                     ContentUnavailableView(error, systemImage: "doc.questionmark")
@@ -284,7 +472,7 @@ struct FilePreviewScreen: View {
                             FileImagePreview(address: address, path: preview.path, file: $imageFile)
                         } else {
                             ScrollView(wraps ? [.vertical] : [.vertical, .horizontal]) {
-                                Text(CodeHighlight.text(preview.spans, fallback: preview.text) + AttributedString(preview.truncated ? "\n…" : ""))
+                                Text(renderedText(preview))
                                     .font(TypeRole.code)
                                     .textSelection(.enabled)
                                     // The editor's inset, so the text doesn't move on Edit.
@@ -330,6 +518,11 @@ struct FilePreviewScreen: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
                         Button("Copy Path", systemImage: "doc.on.doc") { Platform.copy(preview.path) }
+                        if !root.isEmpty {
+                            Button("Copy Full Path", systemImage: "doc.on.doc.fill") {
+                                Platform.copy((root as NSString).appendingPathComponent(preview.path))
+                            }
+                        }
                         if preview.imageUrl != nil, let imageFile {
                             ImageActionItems(file: imageFile, name: (preview.path as NSString).lastPathComponent, preview: nil)
                         }
@@ -340,6 +533,7 @@ struct FilePreviewScreen: View {
                                 Label("Share", systemImage: "square.and.arrow.up")
                             }
                         }
+                        Button("Refresh", systemImage: "arrow.clockwise") { core.update(.refreshFiles) }
                         if let addToMessage {
                             Button("Ask About This File", systemImage: "at") { addToMessage(preview.path) }
                         }
@@ -360,6 +554,8 @@ struct FilePreviewScreen: View {
 
 struct GitScreen: View {
     @ObservedObject var core: Core
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("diffWraps") private var wraps = false
     var openPullRequest: ((String) -> Void)? = nil
     @State private var newBranch = ""
     @State private var showNewBranch = false
@@ -368,7 +564,7 @@ struct GitScreen: View {
     /// A branch to switch to over uncommitted changes, waiting for a yes.
     @State private var switchingTo: String?
 
-    private var git: GitPanelView { core.view.panel.git }
+    private var git: GitPanelView { core.view.panelGit }
     private var hasChanges: Bool { !git.changedFiles.isEmpty }
     /// Also with a clean tree while there is something to say about the last commit.
     private var showsCommit: Bool { hasChanges || git.commit.commitGenerating != nil || git.commit.commitError != nil }
@@ -428,17 +624,46 @@ struct GitScreen: View {
                         }
                     }
                 }
-                Section(hasChanges ? "\(git.changedFiles.count) changed · +\(git.insertions) −\(git.deletions)" : "Changes") {
+                Section {
                     if !hasChanges {
                         Text("Working tree clean").foregroundStyle(.secondary)
                     }
+                    let diffsByPath = Dictionary(git.fileDiffs.map { ($0.path, $0) }, uniquingKeysWith: { _, last in last })
                     ForEach(git.changedFiles, id: \.path) { file in
                         GitChangedFileRow(
                             file: file,
-                            diff: git.fileDiffs.first { $0.path == file.path },
+                            diff: diffsByPath[file.path],
                             setExpanded: { core.update(.setGitFileExpanded(path: file.path, expanded: $0)) },
-                            retry: { core.update(.reloadGitFileDiff(path: file.path)) }
+                            retry: { core.update(.reloadGitFileDiff(path: file.path)) },
+                            wraps: wraps,
+                            onOpenInFiles: {
+                                core.update(.selectFilesMode(mode: .allFiles))
+                                core.update(.openFile(path: file.path))
+                            },
+                            onAskLine: core.view.page == nil ? nil : { line in
+                                let number = line.newLine ?? line.oldLine
+                                let place = number.map { "\(file.path):\($0)" } ?? file.path
+                                let marker = line.kind == .add ? "+" : (line.kind == .del ? "-" : " ")
+                                core.update(.appendToDraft(text: "`\(place)`\n```\n\(marker)\(line.text)\n```\n"))
+                                dismiss()
+                            },
+                            onFetchLfs: { core.update(.fetchLfsObject(path: file.path)) }
                         )
+                    }
+                } header: {
+                    HStack {
+                        Text(hasChanges ? "\(git.changedFiles.count) changed · +\(git.insertions) −\(git.deletions)" : "Changes")
+                        if hasChanges {
+                            Spacer()
+                            Button {
+                                wraps.toggle()
+                            } label: {
+                                Image(systemName: "arrow.turn.down.left")
+                                    .foregroundStyle(wraps ? Color.accentColor : Color.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(wraps ? "Disable line wrap" : "Wrap lines")
+                        }
                     }
                 }
                 if showsCommit {
@@ -470,7 +695,11 @@ struct GitScreen: View {
                         }
                     }
                 }
-                WorktreesSection(git: git) { core.update($0) }
+                WorktreesSection(
+                    git: git,
+                    projectId: core.view.header?.projectId ?? core.view.sidebar.selectedProjectId,
+                    threadId: core.view.header?.id
+                ) { core.update($0) }
                 if git.busy || !git.progress.isEmpty || git.error != nil {
                     Section {
                         if git.busy { LoadingRow("Working…") }
@@ -531,7 +760,7 @@ struct GitScreen: View {
             core.update(.showPanel(tab: "git"))
             core.update(.refreshGit)
         }
-        .refreshable { await core.refresh(.refreshGit) { core.view.panel.git.loading } }
+        .refreshable { await core.refresh(.refreshGit) { core.view.panelGit.loading } }
     }
 
     private var confirmTitle: String {
@@ -553,8 +782,87 @@ struct GitScreen: View {
     }
 }
 
+struct LimitsScreen: View {
+    @ObservedObject var core: Core
+    var openUsage: (() -> Void)?
+
+    private var limits: LimitsView { core.view.limits }
+
+    var body: some View {
+        List {
+            if limits.overallStatus != "empty" {
+                Section {
+                    VStack(alignment: .leading, spacing: Space.s) {
+                        Text("Current quotas, remaining credits, and rate limits across providers")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        LimitsStatusPill(limits: limits)
+                    }
+                    .listRowInsets(EdgeInsets(top: Space.xs, leading: 0, bottom: Space.xs, trailing: 0))
+                    .listRowBackground(Color.clear)
+                }
+            }
+            if limits.providers.isEmpty && limits.balances.isEmpty {
+                ContentUnavailableView(
+                    "No limits reported",
+                    systemImage: "gauge.with.dots.needle.50percent",
+                    description: Text("Connect a subscription provider or balance-reporting service to track quotas here.")
+                )
+                .listRowBackground(Color.clear)
+            } else {
+                if !limits.balances.isEmpty {
+                    Section("Remaining Credits & Balances") {
+                        ForEach(limits.balances, id: \.serviceId) { balance in
+                            AccountBalanceCard(balance: balance) {
+                                core.update(balance.refreshEvent)
+                            }
+                            .listRowInsets(EdgeInsets(top: Space.xs, leading: 0, bottom: Space.xs, trailing: 0))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                        }
+                    }
+                }
+                if !limits.providers.isEmpty {
+                    Section("Rate Limits & Quota Allowances") {
+                        ForEach(limits.providers, id: \.cardId) { provider in
+                            LimitsCard(limits: provider) {
+                                core.update(.refreshServiceUsage(id: provider.serviceId))
+                            }
+                            .listRowInsets(EdgeInsets(top: Space.xs, leading: 0, bottom: Space.xs, trailing: 0))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                        }
+                    }
+                }
+                Section {
+                    LimitsLegendFooter(providers: limits.providers)
+                        .listRowInsets(EdgeInsets(top: 0, leading: Space.xs, bottom: Space.xs, trailing: Space.xs))
+                        .listRowBackground(Color.clear)
+                }
+            }
+        }
+        .refreshable { core.update(.refreshLimits) }
+        .navigationTitle("Limits & Credits")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let openUsage {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: openUsage) {
+                        Label("Usage", systemImage: "chart.bar")
+                    }
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                RefreshLimitsButton(refreshing: limits.refreshing) { core.update(.refreshLimits) }
+            }
+        }
+        .onAppear { core.update(.loadLimits) }
+    }
+}
+
 struct UsageScreen: View {
     @ObservedObject var core: Core
+    var openLimits: (() -> Void)?
 
     private var usage: UsageView { core.view.usage }
 
@@ -576,18 +884,6 @@ struct UsageScreen: View {
                 Section {
                     if let error = usage.error { ErrorRow(error) }
                     UsageSourceNotices(notices: usage.sourceNotices)
-                }
-            }
-            if !usage.balances.isEmpty {
-                Section("Account balances") {
-                    AccountBalancesSection(balances: usage.balances) { core.update($0.refreshEvent) }
-                        .padding(.vertical, Space.xs)
-                }
-            }
-            if !usage.accountUsage.isEmpty {
-                Section("Account usage") {
-                    AccountUsageSection(usages: usage.accountUsage) { core.update($0.refreshEvent) }
-                        .padding(.vertical, Space.xs)
                 }
             }
             // A row, not a full-screen state: the range and totals stay above it.
@@ -619,19 +915,19 @@ struct UsageScreen: View {
                     ForEach(Array(usage.rows.enumerated()), id: \.offset) { _, row in usageRow(row, byDay: true) }
                 }
             }
-            if !usage.limits.isEmpty {
-                Section("Limits") {
-                    ProviderLimitsSection(limits: usage.limits).padding(.vertical, Space.xs)
-                }
-            }
             // Refreshing rows already there (the first load has its own spinner).
             if usage.loading, !usage.rows.isEmpty { LoadingRow("Refreshing…") }
         }
+        .refreshable { core.update(.loadUsage(days: usage.days == 0 ? 7 : usage.days)) }
         .navigationTitle("Usage")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                RefreshLimitsButton(refreshing: usage.limitsRefreshing) { core.update(.refreshUsageLimits) }
+            if let openLimits {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: openLimits) {
+                        Label("Limits", systemImage: "gauge.with.dots.needle.67percent")
+                    }
+                }
             }
         }
         .onAppear { core.update(.loadUsage(days: usage.days == 0 ? 7 : usage.days)) }
@@ -658,6 +954,7 @@ struct SettingsScreen: View {
     @ObservedObject var core: Core
     @EnvironmentObject private var companion: CompanionBrain
     @AppStorage(AppPreferenceKeys.appearance) private var rawAppearance = AppAppearance.system.rawValue
+    @AppStorage(AppPreferenceKeys.keepWorkOpen) private var keepWorkOpen = false
     @State private var adding = false
     @State private var renaming: EnvironmentView?
     @State private var newName = ""
@@ -785,6 +1082,7 @@ struct SettingsScreen: View {
                         Text(mode.label).tag(mode.rawValue)
                     }
                 }
+                Toggle("Keep Finished Work Open", isOn: $keepWorkOpen)
                 NavigationLink(value: Screen.notificationSettings) {
                     LabeledContent("Notifications & Live Activities", value: notificationsLine)
                 }

@@ -15,7 +15,8 @@ private struct ThreadListQuickNavHeader: View {
             openIssues: { open(.issues) },
             openPullRequests: { open(.pullRequests) },
             openPalette: sizeClass == .regular ? nil : { core.update(.openPalette) },
-            openTerminals: { open(.hostTerminals) }
+            openTerminals: { open(.hostTerminals) },
+            openBots: { open(.bots) }
         )
         .listRowInsets(EdgeInsets(
             top: Space.xs,
@@ -34,19 +35,22 @@ struct ThreadListView: View {
     @ObservedObject var core: Core
     let open: (Screen) -> Void
     let expectProject: () -> Void
-    @State private var search = ""
-    @State private var searchDebounce: Task<Void, Never>?
+    @State private var deletingBot: ThreadBotView?
+    @State private var renamingBot: ThreadBotView?
+    /// A bot's first chat is being made.
+    @State private var startingChat = false
     @State private var askingName = false
     /// Projects whose earlier sessions are shown.
     @State private var showingEarlier: Set<String> = []
-    @State private var needsYouExpanded = true
-    @State private var snoozedExpanded = true
     /// A thread whose snooze time is being picked (presets, then a date).
     @State private var snoozing: ThreadRowView?
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var pickingSnoozeDate: ThreadRowView?
     @State private var deleting: ThreadRowView?
     @State private var iconProject: SidebarProjectView?
+    /// The search suggestion the arrow keys are on.
+    @State private var searchHighlight: Int?
+    @State private var newTag: NewTagTarget?
     @ScaledMetric(relativeTo: .body) private var avatarSize = ThreadListMetrics.avatar
     @ScaledMetric(relativeTo: .subheadline) private var projectSlotSize = ThreadListMetrics.projectStatusSlot
     @ScaledMetric(relativeTo: .subheadline) private var headerTile = ThreadListMetrics.projectHeaderIcon
@@ -91,7 +95,7 @@ struct ThreadListView: View {
             set: { tag in
                 guard let tag else { return }
                 let id = tag.hasPrefix(Self.hitTag) ? String(tag.dropFirst(Self.hitTag.count)) : tag
-                sidebarOpen(.thread(id))
+                openRow(id)
             }
         )
     }
@@ -99,43 +103,32 @@ struct ThreadListView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
+        VStack(spacing: 0) {
+            SearchBarView(core: core, highlight: $searchHighlight)
+            listContent
+        }
+        .modifier(NewTagPrompt(core: core, target: $newTag))
+    }
+
+    private var listContent: some View {
         List(selection: selection) {
-            if search.isEmpty {
-                ThreadListQuickNavHeader(
-                    core: core,
-                    isSidebar: isSidebar,
-                    sizeClass: sizeClass,
-                    open: open
-                )
-            }
-            // Nothing in titles (the list below filters) nor in messages.
-            if !search.isEmpty, !sidebar.searching, sidebar.searchResults.isEmpty, nothingListed {
-                ContentUnavailableView.search(text: search)
-            }
-            if !search.isEmpty, sidebar.searching || !sidebar.searchResults.isEmpty {
-                Section(sidebar.searching ? "Searching…" : "Results") {
-                    let listed = Dictionary(sidebar.listedRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                    ForEach(sidebar.searchResults, id: \.threadId) { hit in
-                        let label = HStack(alignment: .top, spacing: ThreadListMetrics.leadingGap) {
-                            hitAvatar(listed[hit.threadId])
-                                .padding(.top, 2)
-                            VStack(alignment: .leading, spacing: ThreadListMetrics.titleMetaGap) {
-                                Text(hit.title).font(TypeRole.rowTitle).foregroundStyle(.primary).lineLimit(2)
-                                Text("\(hit.projectTitle) · \(hit.snippet)").font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(2)
-                            }
-                            .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
-                        }
-                        Group {
-                            if isSidebar {
-                                label.tag(Self.hitTag + hit.threadId)
-                            } else {
-                                Button { open(.thread(hit.threadId)) } label: {
-                                    label.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                                }
-                                .foregroundStyle(.primary)
-                            }
-                        }
-                        .modifier(ThreadListRowInsets(sidebar: isSidebar))
+            ThreadListQuickNavHeader(
+                core: core,
+                isSidebar: isSidebar,
+                sizeClass: sizeClass,
+                open: open
+            )
+            if sidebar.searchActive || !sidebar.searchSuggestions.isEmpty {
+                SearchResultSections(core: core, highlight: searchHighlight) { thread in
+                    row(thread, showsProject: true)
+                } openHit: { id in
+                    openRow(id)
+                }
+            } else {
+            if !core.view.clones.isEmpty {
+                Section("Cloning") {
+                    ForEach(core.view.clones, id: \.projectId) { row in
+                        CloneRow(row: row) { core.update(.projectClone(action: $0, value: $1)) }
                     }
                 }
             }
@@ -153,49 +146,10 @@ struct ThreadListView: View {
                     }
                 }
             }
-            ForEach(byStatus ? sidebar.sections : [], id: \.kind) { section in
-                // The core leaves a collapsed section's rows out; the header toggles it.
-                Section {
-                    ForEach(section.rows, id: \.id) { row($0, showsProject: true, sectionKind: section.kind) }
-                    if section.hiddenCount > 0 {
-                        utilityRow(
-                            title: "Show \(section.hiddenCount) more",
-                            slotWidth: rowAvatar,
-                            gap: ThreadListMetrics.leadingGap,
-                            icon: { Image(systemName: "ellipsis").font(.caption).foregroundStyle(.tertiary) }
-                        ) {
-                            core.update(.showAllInSection(section: section.kind))
-                        }
-                    }
-                } header: {
-                    collapsibleHeader(
-                        title: section.title,
-                        kind: section.kind,
-                        count: section.count,
-                        expanded: section.expanded
-                    ) {
-                        core.update(.toggleSection(section: section.kind))
-                    }
-                }
-            }
-            // What waits on the user (approvals, questions), wherever it is
-            // (grouped by status, the Inbox lists it first).
-            let waiting = byStatus ? [] : core.view.sidebarWaitingRows
-            if search.isEmpty, !waiting.isEmpty {
-                Section {
-                    if needsYouExpanded {
-                        ForEach(waiting, id: \.id) { row($0, showsProject: true) }
-                    }
-                } header: {
-                    collapsibleHeader(
-                        title: "Needs You",
-                        kind: "needs-you",
-                        count: UInt32(waiting.count),
-                        expanded: needsYouExpanded
-                    ) {
-                        withAnimation(.snappy(duration: 0.2)) { needsYouExpanded.toggle() }
-                    }
-                }
+            // By status: every core section in order. By project: active trays
+            // (Bots, Needs You, Plan Ready, Running) above Projects, Snoozed below.
+            ForEach(sidebar.sections.filter { byStatus || $0.kind != "snoozed" }, id: \.kind) { section in
+                sectionBlock(section)
             }
             ForEach(byStatus ? [] : sidebar.projects, id: \.id) { project in
                 Section {
@@ -221,24 +175,13 @@ struct ThreadListView: View {
                     projectHeader(project)
                 }
             }
-            if !byStatus, !sidebar.snoozed.isEmpty, search.isEmpty {
-                Section {
-                    if snoozedExpanded {
-                        ForEach(sidebar.snoozed, id: \.id) { row($0, showsProject: true) }
-                    }
-                } header: {
-                    collapsibleHeader(
-                        title: "Snoozed",
-                        kind: "snoozed",
-                        count: UInt32(sidebar.snoozed.count),
-                        expanded: snoozedExpanded
-                    ) {
-                        withAnimation(.snappy(duration: 0.2)) { snoozedExpanded.toggle() }
-                    }
+            if !byStatus {
+                ForEach(sidebar.sections.filter { $0.kind == "snoozed" }, id: \.kind) { section in
+                    sectionBlock(section)
                 }
             }
             // Settled threads show under their project ("Earlier sessions").
-            if sidebar.unreadOnly, search.isEmpty, nothingListed {
+            if sidebar.unreadOnly, !sidebar.searchActive, nothingListed {
                 ContentUnavailableView {
                     Label("All caught up", systemImage: "checkmark.circle")
                 } description: {
@@ -246,9 +189,9 @@ struct ThreadListView: View {
                 } actions: {
                     Button("Show All Threads") { core.update(.setUnreadOnly(on: false)) }
                 }
-            } else if sidebar.projects.isEmpty, connection.state == "connected", search.isEmpty {
+            } else if sidebar.projects.isEmpty, connection.state == "connected", !sidebar.searchActive {
                 emptyState
-            } else if sidebar.projects.isEmpty, search.isEmpty {
+            } else if sidebar.projects.isEmpty, !sidebar.searchActive {
                 // Nothing saved from last time and no server yet: say so
                 // rather than showing an empty list.
                 ContentUnavailableView {
@@ -266,6 +209,7 @@ struct ThreadListView: View {
                         }
                     }
                 }
+            }
             }
         }
         // One dialog for the list: a thread that needs you is listed twice
@@ -285,6 +229,7 @@ struct ThreadListView: View {
         } message: { _ in
             Text("Its conversation is gone for good. Files it changed stay as they are.")
         }
+        .modifier(CloneRepositorySheet(core: core))
         .modifier(NewProjectPrompt(isPresented: $askingName) { name in
             expectProject()
             core.update(.createProject(name: name))
@@ -297,26 +242,19 @@ struct ThreadListView: View {
         .sheet(isPresented: Binding(get: { iconProject != nil }, set: { if !$0 { iconProject = nil } })) {
             if let project = iconProject { ProjectIconPicker(project: project, core: core).standardSheet() }
         }
-        .searchable(text: $search, prompt: "Search threads")
-        .onChange(of: search) { _, query in
-            searchDebounce?.cancel()
-            if query.isEmpty {
-                core.update(.setSearch(query: ""))
-                return
-            }
-            searchDebounce = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled else { return }
-                core.update(.setSearch(query: query))
-            }
-        }
         .onChange(of: core.view.sidebarRevision, initial: true) { _, _ in
             let s = core.view.sidebar
             ProjectIconStore.shared.reconcile(projects: s.allProjects, rows: s.listedRows, core: core)
         }
         // Back on the list (or a new one, on iPad): the field shows the
         // search the core still filters by.
-        .onAppear { if search != sidebar.searchQuery { search = sidebar.searchQuery } }
+        .onChange(of: core.view.threadId) { _, thread in
+            guard startingChat, let thread else { return }
+            startingChat = false
+            (sidebarOpen ?? open)(.thread(thread))
+        }
+        .modifier(BotDeletePrompt(core: core, bot: $deletingBot))
+        .modifier(BotRenamePrompt(core: core, bot: $renamingBot))
         // Connected: catch up on anything missed. Disconnected: try now
         // instead of waiting for the next retry.
         .refreshable { await core.refresh(.resync) { core.view.connection.state != "connected" } }
@@ -365,6 +303,16 @@ struct ThreadListView: View {
         }
     }
 
+    /// A bot without a chat gets one first; the core opens it, and then it shows.
+    private func openRow(_ id: String) {
+        if id.hasPrefix("bot:") {
+            startingChat = true
+            core.update(.selectThread(threadId: id))
+        } else {
+            (sidebarOpen ?? open)(.thread(id))
+        }
+    }
+
     @ViewBuilder
     private func link(_ thread: ThreadRowView, @ViewBuilder label: () -> some View) -> some View {
         if isSidebar {
@@ -373,7 +321,7 @@ struct ThreadListView: View {
         } else {
             // iPhone: native List Button preserves press highlight, swipe actions,
             // and context menus while removing the trailing '>' disclosure chevron.
-            Button { open(.thread(thread.id)) } label: {
+            Button { openRow(thread.id) } label: {
                 label()
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
@@ -391,16 +339,22 @@ struct ThreadListView: View {
         dimmed: Bool = false
     ) -> some View {
         let subtitle = thread.subtitle(showsProject: showsProject)
+        // A bot's run stands under the bot's name.
+        let besideBot = thread.bot?.besideChat == true
+        let subtitleStyle = thread.bot?.hasFailed == true ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary)
         return link(thread) {
             HStack(
                 alignment: .top,
-                spacing: showsProject ? ThreadListMetrics.leadingGap : ThreadListMetrics.projectLeadingGap
+                spacing: showsProject && !besideBot ? ThreadListMetrics.leadingGap : ThreadListMetrics.projectLeadingGap
             ) {
-                if showsProject {
+                if showsProject, !besideBot {
                     ThreadAvatar(
                         icon: thread.projectIcon,
+                        bot: thread.bot,
                         status: thread.status,
                         unread: thread.unread,
+                        planReady: thread.planReady,
+                        sectionKind: sectionKind,
                         size: rowAvatar,
                         core: core
                     )
@@ -428,7 +382,7 @@ struct ThreadListView: View {
                         }
                     }
                     if typeSize.isAccessibilitySize {
-                        Text(subtitle).font(TypeRole.meta).foregroundStyle(.secondary).lineLimit(2)
+                        Text(subtitle).font(TypeRole.meta).foregroundStyle(subtitleStyle).lineLimit(2)
                         HStack(spacing: Space.xs) {
                             ThreadRowBadges(thread: thread)
                             if thread.relation == "fork" { Image(systemName: "arrow.branch") }
@@ -436,21 +390,27 @@ struct ThreadListView: View {
                             if thread.pinned { Image(systemName: "pin.fill") }
                         }.font(TypeRole.metaSmall).foregroundStyle(.secondary)
                     } else {
-                        HStack(spacing: Space.xs) {
-                            Text(subtitle.isEmpty ? " " : subtitle)
-                                .font(TypeRole.meta)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: Space.xs)
-                            ThreadRowBadges(thread: thread).font(TypeRole.metaSmall)
-                            if thread.relation == "fork" {
-                                Image(systemName: "arrow.branch").font(TypeRole.metaSmall).foregroundStyle(.secondary)
-                            }
-                            if !thread.source.isEmpty {
-                                ThreadSourceMark(source: thread.source)
-                            }
-                            if thread.pinned {
-                                Image(systemName: "pin.fill").font(TypeRole.metaSmall).foregroundStyle(.secondary)
+                        let hasBadges = thread.secretPending || thread.muted || thread.activeSubagentCount > 0 || thread.waitingChildCount > 0 || thread.scheduledTaskCount > 0 || thread.inWorktree || (thread.planReady && thread.statusLabel != "Plan ready") || thread.issueBadge != nil || !thread.pullRequest.isEmpty || thread.relation == "fork" || !thread.source.isEmpty || thread.pinned || !thread.tags.isEmpty
+                        if !subtitle.isEmpty || hasBadges {
+                            HStack(spacing: Space.xs) {
+                                if !subtitle.isEmpty {
+                                    Text(subtitle)
+                                        .font(TypeRole.meta)
+                                        .foregroundStyle(subtitleStyle)
+                                        .lineLimit(1)
+                                }
+                                TagPills(tags: thread.tags)
+                                Spacer(minLength: Space.xs)
+                                ThreadRowBadges(thread: thread).font(TypeRole.metaSmall)
+                                if thread.relation == "fork" {
+                                    Image(systemName: "arrow.branch").font(TypeRole.metaSmall).foregroundStyle(.secondary)
+                                }
+                                if !thread.source.isEmpty {
+                                    ThreadSourceMark(source: thread.source)
+                                }
+                                if thread.pinned {
+                                    Image(systemName: "pin.fill").font(TypeRole.metaSmall).foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
@@ -458,11 +418,13 @@ struct ThreadListView: View {
                 }
                 .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] }
             }
+            .padding(.leading, besideBot ? rowAvatar + ThreadListMetrics.leadingGap : 0)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel([thread.spokenLabel, thread.spokenBadges].filter { !$0.isEmpty }.joined(separator: ", "))
         }
         .modifier(ThreadListRowInsets(sidebar: isSidebar))
         .swipeActions(edge: .trailing) {
+            if thread.bot == nil {
             Button(thread.archived ? "Unarchive" : "Archive") { core.update(.archiveThread(threadId: thread.id, archived: !thread.archived)) }
                 .tint(.gray)
             if thread.snoozedUntilMs > 0 {
@@ -472,15 +434,28 @@ struct ThreadListView: View {
             }
             Button(settleLabel(thread)) { core.update(.settleThread(threadId: thread.id, settled: !thread.settled)) }
                 .tint(.indigo)
+            }
         }
         .swipeActions(edge: .leading) {
+            if thread.bot == nil {
             Button(thread.pinned ? "Unpin" : "Pin") { core.update(.pinThread(threadId: thread.id, pinned: !thread.pinned)) }
                 .tint(.orange)
             if !thread.unread {
                 Button("Unread") { core.update(.markThreadUnread(threadId: thread.id)) }.tint(.blue)
             }
+            }
         }
-        .contextMenu { rowMenu(thread) }
+        .contextMenu {
+            if let bot = thread.bot {
+                BotMenuItems(core: core, bot: bot, thread: thread.id, openBots: { (sidebarOpen ?? open)(.bots) }, openFiles: {
+                    core.update(.selectThread(threadId: thread.id))
+                    (sidebarOpen ?? open)(.thread(thread.id))
+                    (sidebarOpen ?? open)(.files)
+                }, rename: { renamingBot = bot }, confirm: { deletingBot = bot })
+            } else {
+                rowMenu(thread)
+            }
+        }
     }
 
     /// The avatar, no bigger than a tap target at the largest text sizes.
@@ -494,15 +469,51 @@ struct ThreadListView: View {
 
     /// A search hit's avatar: its thread's when the list has it.
     @ViewBuilder
-    private func hitAvatar(_ row: ThreadRowView?) -> some View {
-        if let row {
+    private func hitAvatar(_ row: ThreadRowView?, look: CompanionLook?) -> some View {
+        if let look {
+            BotPicture(look: look, size: rowAvatar)
+        } else if let row {
             ThreadAvatar(icon: row.projectIcon, status: row.status, unread: row.unread, size: rowAvatar, core: core)
         } else {
             Image(systemName: "text.magnifyingglass").foregroundStyle(.secondary).frame(width: rowAvatar, height: rowAvatar)
         }
     }
 
-    /// Compact, flush-aligned collapsible header for Status sections, Needs You, and Snoozed.
+    private func sectionBlock(_ section: SidebarSectionView) -> some View {
+        Section {
+            ForEach(section.rows, id: \.id) { row($0, showsProject: true, sectionKind: section.kind) }
+            if section.hiddenCount > 0 {
+                utilityRow(
+                    title: "Show \(section.hiddenCount) more",
+                    slotWidth: rowAvatar,
+                    gap: ThreadListMetrics.leadingGap,
+                    icon: { Image(systemName: "ellipsis").font(.caption).foregroundStyle(.tertiary) }
+                ) {
+                    core.update(.showAllInSection(section: section.kind))
+                }
+            }
+        } header: {
+            HStack {
+                collapsibleHeader(
+                    title: section.title,
+                    kind: section.kind,
+                    count: section.count,
+                    expanded: section.expanded
+                ) {
+                    core.update(.toggleSection(section: section.kind))
+                }
+                if section.kind == "bots" {
+                    Button { core.update(.bots(action: .openForm(id: ""))) } label: {
+                        Image(systemName: "plus").tapTarget()
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("New Bot")
+                }
+            }
+        }
+    }
+
+    /// Compact, flush-aligned collapsible header for Status sections and Project trays.
     private func collapsibleHeader(
         title: String,
         kind: String,
@@ -518,7 +529,7 @@ struct ThreadListView: View {
                     .font(TypeRole.sectionHeader)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: Space.xs)
-                if count > 0 { CountCapsule(count: count) }
+                if count > 0 { CountCapsule(count: count, tint: SectionStyle.badgeTint(kind)) }
             }
             .padding(.vertical, Space.xs)
             .contentShape(Rectangle())
@@ -557,6 +568,10 @@ struct ThreadListView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    ForEach(project.tags, id: \.id) { tag in
+                        Circle().fill(tagHexColor(tag.color)).frame(width: 6, height: 6)
+                            .accessibilityLabel("Tag \(tag.name)")
+                    }
                     if project.pinned {
                         Image(systemName: "pin.fill")
                             .font(.caption2)
@@ -619,6 +634,11 @@ struct ThreadListView: View {
             Button(project.hidden ? "Show Project" : "Hide Project", systemImage: project.hidden ? "eye" : "eye.slash") {
                 core.update(.setProjectHidden(projectId: project.id, hidden: !project.hidden))
             }
+            tagsMenu(
+                held: { tag in project.tags.contains { $0.id == tag.id } },
+                set: { tag, on in core.update(.setProjectTag(projectId: project.id, tagId: tag.id, on: on)) },
+                new: { newTag = NewTagTarget(projectId: project.id) }
+            )
         }
     }
 
@@ -654,10 +674,11 @@ struct ThreadListView: View {
     private func rowTime(_ thread: ThreadRowView, sectionKind: String?) -> some View {
         let label = thread.displayStatusLabel(inSection: sectionKind)
         if !label.isEmpty {
+            let isPill = thread.isPlanning || (thread.isPlanReadyLabel && sectionKind != "plan-ready") || thread.isNeedsChildInput
             Text(label)
                 .font(TypeRole.meta).monospacedDigit().lineLimit(1).fixedSize()
-                .foregroundStyle(thread.statusTint).fontWeight(thread.isPlanning ? .medium : nil)
-                .planningPill(thread)
+                .foregroundStyle(thread.statusTint).fontWeight(isPill ? .semibold : (thread.statusLabel.isEmpty ? nil : .medium))
+                .planningPill(thread, sectionKind: sectionKind)
         }
     }
 
@@ -693,6 +714,11 @@ struct ThreadListView: View {
             Button(settleLabel(thread), systemImage: thread.settled ? "tray.and.arrow.up" : "tray.and.arrow.down") {
                 core.update(.settleThread(threadId: thread.id, settled: !thread.settled))
             }
+            tagsMenu(
+                held: { tag in thread.tags.contains { $0.id == tag.id && !$0.inherited } },
+                set: { tag, on in core.update(.setThreadTag(threadId: thread.id, tagId: tag.id, on: on)) },
+                new: { newTag = NewTagTarget(threadId: thread.id) }
+            )
         }
         Section {
             Button("Copy Thread ID", systemImage: "doc.on.doc") { Platform.copy(thread.id) }
@@ -701,6 +727,20 @@ struct ThreadListView: View {
             }
             Button("Delete…", systemImage: "trash", role: .destructive) { deleting = thread }
         }
+    }
+
+    /// Every tag, checked where held, and a new one.
+    private func tagsMenu(
+        held: @escaping (TagRefView) -> Bool,
+        set: @escaping (TagRefView, Bool) -> Void,
+        new: @escaping () -> Void
+    ) -> some View {
+        Menu {
+            ForEach(sidebar.tags, id: \.id) { tag in
+                Toggle(tag.name, isOn: Binding(get: { held(tag) }, set: { set(tag, $0) }))
+            }
+            Button("New Tag…", systemImage: "plus", action: new)
+        } label: { Label("Tags", systemImage: "tag") }
     }
 
     /// Use the status-list action label when grouped by status.
@@ -771,6 +811,12 @@ struct ThreadListView: View {
                     Label("Add Folder on Server", systemImage: "folder.badge.plus").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
+                if actions.canClone {
+                    Button(action: actions.cloneRepository) {
+                        Label("Clone Repository", systemImage: "square.and.arrow.down.on.square").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
                 HStack(spacing: Space.s) {
                     Button(action: actions.newProject) { Text("New Project").frame(maxWidth: .infinity) }
                     Button(action: actions.withoutProject) { Text("No Project").frame(maxWidth: .infinity) }
@@ -817,7 +863,9 @@ struct ServerMenu: View {
             Button { open(.scheduledTasks) } label: {
                 Label(scheduledCount > 0 ? "Scheduled Tasks (\(scheduledCount))" : "Scheduled Tasks", systemImage: "calendar.badge.clock")
             }
+            Button { open(.limits) } label: { Label("Limits", systemImage: "gauge.with.dots.needle.67percent") }
             Button { open(.usage) } label: { Label("Usage", systemImage: "chart.bar") }
+            Button { open(.bots) } label: { Label("Bots", systemImage: "person.2") }
             Button { open(.settings) } label: { Label("Settings", systemImage: "gearshape") }
         } label: {
             CompanionView(look: connection.companion.look, brain: companion, size: Size.avatar, tracksPointer: true)

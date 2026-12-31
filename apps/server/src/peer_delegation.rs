@@ -210,7 +210,7 @@ async fn project_for(
     let mut found = vec![];
     for project in state
         .store
-        .list_projects()
+        .people_projects()
         .map_err(|e| e.to_string())?
         .into_iter()
         .filter(|p| p.archived_at.is_none())

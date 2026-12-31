@@ -303,7 +303,8 @@ impl Remote {
             });
             tokio::select! {
                 () = cancel.cancelled() => return,
-                () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                () = server.addr_changed() => {}
+                () = tokio::time::sleep(Duration::from_secs(30)) => {}
             }
         }
     }
@@ -318,6 +319,14 @@ impl Remote {
             tracing::info!("Remote access off");
         }
         let _ = std::fs::remove_file(self.dir.join("ticket"));
+    }
+
+    /// Stops accepting new iroh connections immediately during shutdown.
+    pub fn stop_accepting(&self) {
+        if let Some((server, cancel)) = locked(&self.server).as_ref() {
+            cancel.cancel();
+            server.stop_accepting();
+        }
     }
 
     pub async fn stop(&self) {

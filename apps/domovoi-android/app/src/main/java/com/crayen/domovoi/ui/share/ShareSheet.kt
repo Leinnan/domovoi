@@ -84,6 +84,7 @@ fun ShareSheetHost(core: Core) {
         ShareSheet(
             share = share,
             projects = sidebar.projects.filter { !it.isScratch },
+            hidden = sidebar.hiddenProjects.filter { !it.isScratch },
             selectedProjectId = sidebar.selectedProjectId,
             ready = ready,
             onEdit = { instructions, projectId -> PendingShares.edit(context, share.id, instructions, projectId) },
@@ -101,6 +102,7 @@ fun ShareSheetHost(core: Core) {
 private fun ShareSheet(
     share: PendingShare,
     projects: List<SidebarProjectView>,
+    hidden: List<SidebarProjectView>,
     selectedProjectId: String?,
     ready: Boolean,
     onEdit: (instructions: String, projectId: String?) -> Unit,
@@ -109,7 +111,7 @@ private fun ShareSheet(
 ) {
     // The field's own text (the store's copy trails it by a frame); a rotation starts again from the store's.
     var instructions by remember { mutableStateOf(share.instructions) }
-    val picked = pickedProject(share.projectId, selectedProjectId, projects.map { it.id })
+    val picked = pickedProject(share.projectId, selectedProjectId, (projects + hidden).map { it.id })
     val previews by produceState(emptyList<ImageBitmap?>(), share.images) {
         value = withContext(Dispatchers.Default) { share.images.map { it.thumbnail(216)?.asImageBitmap() } }
     }
@@ -160,7 +162,7 @@ private fun ShareSheet(
                     Text("Waiting for the server's projects…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 // Only "No project" on the server: nothing to pick, the thread goes there.
-                projects.isNotEmpty() -> ProjectChoice(projects, picked) { onEdit(instructions, it) }
+                projects.isNotEmpty() || hidden.isNotEmpty() -> ProjectChoice(projects, hidden, picked) { onEdit(instructions, it) }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.s, Alignment.End)) {
                 TextButton(onClick = onCancel) { Text("Cancel") }
@@ -177,11 +179,14 @@ private fun ShareSheet(
 /** The project the new thread starts in. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ProjectChoice(projects: List<SidebarProjectView>, selected: String?, pick: (String) -> Unit) {
+private fun ProjectChoice(projects: List<SidebarProjectView>, hidden: List<SidebarProjectView>, selected: String?, pick: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
+    var revealed by remember { mutableStateOf(false) }
+    // Pinned first, then the ones used last.
+    val offered = (if (revealed) projects + hidden else projects).sortedWith(compareByDescending<SidebarProjectView> { it.pinned }.thenByDescending { it.lastActiveMs })
     ExposedDropdownMenuBox(expanded = open, onExpandedChange = { open = it }) {
         OutlinedTextField(
-            value = projects.firstOrNull { it.id == selected }?.title.orEmpty(),
+            value = (projects + hidden).firstOrNull { it.id == selected }?.title.orEmpty(),
             onValueChange = {},
             readOnly = true,
             singleLine = true,
@@ -190,7 +195,16 @@ private fun ProjectChoice(projects: List<SidebarProjectView>, selected: String?,
             modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
         )
         ExposedDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            projects.forEach { project -> DropdownMenuItem(text = { Text(project.title) }, onClick = { open = false; pick(project.id) }) }
+            offered.forEach { project ->
+                DropdownMenuItem(
+                    text = { Text(project.title) },
+                    trailingIcon = { if (project.lastActive.isNotEmpty()) Text(project.lastActive, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                    onClick = { open = false; pick(project.id) },
+                )
+            }
+            if (!revealed && hidden.isNotEmpty()) {
+                DropdownMenuItem(text = { Text("Show hidden projects (${hidden.size})") }, onClick = { revealed = true })
+            }
         }
     }
 }

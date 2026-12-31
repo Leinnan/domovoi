@@ -156,7 +156,7 @@ struct ArtifactPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let file = core.view.panel.files.artifactPreview {
+            if let file = core.view.panelArtifactPreview {
                 WorkspaceArtifactFile(core: core, preview: file, dark: previewDark)
             } else if let active = artifacts.active {
                 activeHeader(active)
@@ -199,7 +199,7 @@ struct ArtifactPane: View {
             TextField("path/to/file.html", text: $savePath)
             Button("Save") {
                 if let active = artifacts.active, !savePath.trimmingCharacters(in: .whitespaces).isEmpty {
-                    core.update(.saveFile(path: savePath.trimmingCharacters(in: .whitespaces), text: active.source))
+                    core.update(.saveFile(path: savePath.trimmingCharacters(in: .whitespaces), text: active.source, base: nil))
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -513,7 +513,7 @@ struct ArtifactPane: View {
                     Text(active.source)
                         .font(.body)
                         .textSelection(.enabled)
-                        .frame(maxWidth: Space.readable, alignment: .leading)
+                        .frame(maxWidth: ChatMetrics.column, alignment: .leading)
                 }
                 .padding(Space.l)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -755,7 +755,7 @@ struct ArtifactGallery: View {
     let jump: (String) -> Void
 
     var body: some View {
-        ArtifactPane(core: core, artifacts: core.view.panel.artifacts, close: close, jumpToMessage: jump)
+        ArtifactPane(core: core, artifacts: core.view.panelArtifacts, close: close, jumpToMessage: jump)
             .task(id: thread.id) { core.update(.loadArtifactGallery) }
             #if os(macOS)
             .frame(minWidth: 680, minHeight: 540)

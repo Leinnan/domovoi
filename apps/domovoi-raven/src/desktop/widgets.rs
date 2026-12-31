@@ -80,6 +80,20 @@ pub fn set_label(widget: Rid, text: &str) {
     unsafe { Rlabel_set_text(widget, string(text).as_ptr()) };
 }
 
+/// Shows `texture` in an icon made by `icon()`, if it shows another. Raven
+/// lays an image out again whenever its texture is set, the same one too, and
+/// with it every widget around it. The icon's user handle remembers what it
+/// shows, so the memory goes with the widget.
+pub fn set_icon(widget: Rid, texture: Rid) {
+    let handle = texture as usize as *mut c_void;
+    unsafe {
+        if Rwidget_get_user_handle(widget) != handle {
+            Rwidget_set_user_handle(widget, handle);
+            Rimage_set_texture(widget, texture);
+        }
+    }
+}
+
 pub fn button(text: &str, style: RButtonStyle, actions: &Actions, intent: Action) -> Rid {
     action_button(text, style, actions, move |_| intent.clone())
 }
@@ -135,6 +149,23 @@ pub fn on_widget_event(
     }
 }
 
+/// A dot in a tag's `#rrggbb` colour.
+pub fn swatch(parent: Rid, color: &str) -> Rid {
+    let dot = add(parent, label("●", 9.0, false));
+    let part = |at: usize| {
+        color
+            .get(at..at + 2)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .map_or(0.55, |value| f32::from(value) / 255.0)
+    };
+    unsafe {
+        Rlabel_set_wrap(dot, 0);
+        Rlabel_set_color(dot, part(1), part(3), part(5), 1.0);
+        Rslot_set_valign(dot, R_VALIGN_CENTER);
+    }
+    dot
+}
+
 pub fn class(widget: Rid, classes: &str) {
     unsafe { Rwidget_set_class(widget, string(classes).as_ptr()) };
 }
@@ -153,9 +184,9 @@ pub fn icon(parent: Rid, name: &'static str, size: f32) -> Rid {
         Rwidget_set_size(widget, size, size);
         Rwidget_set_accessible_hidden(widget, 1);
         Rimage_set_stretch(widget, R_STRETCH_FIT);
-        Rimage_set_texture(widget, icons::texture(name));
         Rimage_set_tint_text(widget, 1);
     }
+    set_icon(widget, icons::texture(name));
     widget
 }
 
@@ -333,9 +364,14 @@ pub fn panel(kind: RWidgetType, gap: f32) -> Rid {
 pub const GAP: f32 = 8.0;
 pub const TIGHT: f32 = 4.0;
 pub const RADIUS: f32 = 14.0;
-pub const SIDEBAR_INSET: f32 = 12.0;
 pub const CHAT_GUTTER: f32 = 16.0;
-pub const CHAT_WIDTH: f32 = 780.0;
+pub const CHAT_WIDTH: f32 = super::chat_metrics::COLUMN;
+/// The column when the wide one is chosen in the settings.
+pub const WIDE_CHAT_WIDTH: f32 = 960.0;
+pub const SCROLLBAR_SIZE: f32 = 6.0;
+/// How far the transcript reaches into the gutter, for its scrollbar to clear
+/// the column. Raven draws the bar a little inside the scroll box.
+pub const SCROLLBAR_GUTTER: f32 = 12.0;
 
 pub struct ComposerControls {
     parent: Rid,
@@ -876,6 +912,68 @@ pub fn wrap_row(parent: Rid) -> Rid {
     let widget = add(parent, unsafe { Rwidget_create(R_WIDGET_WRAP_BOX) });
     unsafe { Rpanel_set_spacing(widget, 6.0) };
     widget
+}
+
+/// A folder with a fork's code, where Claude works without the folder's own
+/// settings until a person trusts it.
+pub fn untrusted_folder(
+    parent: Rid,
+    folder: &domovoi_core::view::UntrustedFolderView,
+    actions: &Actions,
+) {
+    heading(parent, &folder.title);
+    note(parent, &folder.detail, "meta");
+    let row = wrap_row(parent);
+    let trust = chip(
+        row,
+        "Trust this folder…",
+        actions,
+        Action::Confirm {
+            title: "Trust this folder?".into(),
+            detail: folder.confirmation.clone(),
+            event: Box::new(domovoi_core::Event::TrustFolder {
+                path: folder.folder_path.clone(),
+            }),
+        },
+    );
+    name(trust, "trust-folder");
+    if !folder.url.is_empty() {
+        chip(
+            row,
+            "Pull request",
+            actions,
+            Action::OpenUrl(folder.url.clone()),
+        );
+    }
+}
+
+/// Whether a claude.ai plan may pay for Claude's work, asked once.
+pub fn subscription_choice(
+    parent: Rid,
+    choice: &domovoi_core::view::SubscriptionChoiceView,
+    actions: &Actions,
+) {
+    heading(parent, &choice.title);
+    note(parent, &choice.detail, "meta");
+    let row = wrap_row(parent);
+    for option in &choice.choices {
+        let control = chip(
+            row,
+            &option.label,
+            actions,
+            Action::core(domovoi_core::Event::SetSettingText {
+                key: choice.key.clone(),
+                value: option.value.clone(),
+            }),
+        );
+        name(control, &format!("subscription-choice:{}", option.value));
+    }
+    chip(
+        row,
+        "Anthropic's terms",
+        actions,
+        Action::OpenUrl(choice.url.clone()),
+    );
 }
 
 /// A title that opens something: it starts the row and leaves the rest free.

@@ -492,12 +492,7 @@ async fn read_stream_bounded(
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn classify_cli_output(
-    exit_ok: bool,
-    stdout: &str,
-    stderr: &str,
-    requested_ms: i64,
-) -> CliRead {
+fn classify_cli_output(exit_ok: bool, stdout: &str, stderr: &str, requested_ms: i64) -> CliRead {
     if exit_ok {
         return match cli_summary_windows(stdout, requested_ms) {
             Some(windows) if !windows.is_empty() => CliRead::Windows(windows),
@@ -525,10 +520,7 @@ fn usage_cli_command(exe: &std::path::Path) -> tokio::process::Command {
     // the official `agy` CLI reads its own shared OS keychain sign-in.
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy();
-        if super::REMOVED_ENV
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(&name))
-        {
+        if super::removed_env(&name) {
             cmd.env_remove(key);
         }
     }
@@ -619,7 +611,11 @@ async fn read_from_ports(id: &str, ports: &[u16], http: &reqwest::Client) -> Age
         AgentRead::Empty
     } else if saw_failed {
         let delay = record_failure(id);
-        tracing::debug!(instance = id, retry_secs = delay.as_secs(), "Antigravity live-agent quota probe failed");
+        tracing::debug!(
+            instance = id,
+            retry_secs = delay.as_secs(),
+            "Antigravity live-agent quota probe failed"
+        );
         AgentRead::Failed
     } else {
         AgentRead::NoAgent
@@ -907,7 +903,12 @@ mod tests {
     fn the_agent_is_asked_at_most_once_an_interval() {
         let now = std::time::Instant::now();
         assert!(due(None, None, now, AFTER_TURN), "never asked");
-        assert!(!due(Some(now), None, now + Duration::from_secs(59), AFTER_TURN));
+        assert!(!due(
+            Some(now),
+            None,
+            now + Duration::from_secs(59),
+            AFTER_TURN
+        ));
         assert!(due(Some(now), None, now + AFTER_TURN, AFTER_TURN));
         assert!(
             !due(
@@ -919,19 +920,35 @@ mod tests {
             "the periodic read waits five minutes"
         );
         assert!(
-            !due(None, Some(now + FAILED_RETRY), now + Duration::from_secs(5), AFTER_TURN),
+            !due(
+                None,
+                Some(now + FAILED_RETRY),
+                now + Duration::from_secs(5),
+                AFTER_TURN
+            ),
             "short backoff after failed live-port attempt"
         );
         assert!(
-            due(None, Some(now + FAILED_RETRY), now + FAILED_RETRY, AFTER_TURN),
+            due(
+                None,
+                Some(now + FAILED_RETRY),
+                now + FAILED_RETRY,
+                AFTER_TURN
+            ),
             "retries once backoff expires"
         );
-        assert!(due(Some(now), Some(now + FAILED_RETRY), now, Duration::ZERO));
+        assert!(due(
+            Some(now),
+            Some(now + FAILED_RETRY),
+            now,
+            Duration::ZERO
+        ));
     }
 
     #[test]
     fn dead_logs_do_not_hide_a_live_agent_port() {
-        let dir = std::env::temp_dir().join(format!("domovoi-ag-ports-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-ag-ports-{}", crate::util::new_uuid()));
         let logs = dir.join("log");
         std::fs::create_dir_all(&logs).unwrap();
         let write_log = |name: &str, port: u16| {
@@ -947,7 +964,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(10));
         // More than AGENT_LOGS newer dead agent logs
         for i in 0..10u32 {
-            write_log(&format!("acp-server-20261122_0010{i:02}-{}.log", 9000 + i), 52000 + i as u16);
+            write_log(
+                &format!("acp-server-20261122_0010{i:02}-{}.log", 9000 + i),
+                52000 + i as u16,
+            );
         }
         let ports = agent_ports_with(&dir, |pid| pid == 4242 || pid == 4243);
         let _ = std::fs::remove_dir_all(&dir);
@@ -966,7 +986,10 @@ mod tests {
             .into_iter()
             .map(|w| w.label)
             .collect();
-        assert_eq!(labels, ["Gemini \u{b7} 5-hour", "Gemini Neon \u{b7} 5-hour"]);
+        assert_eq!(
+            labels,
+            ["Gemini \u{b7} 5-hour", "Gemini Neon \u{b7} 5-hour"]
+        );
     }
 
     #[tokio::test]
@@ -1080,7 +1103,12 @@ mod tests {
             CliRead::Unsupported
         );
         assert_eq!(
-            classify_cli_output(true, r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#, "", 0),
+            classify_cli_output(
+                true,
+                r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#,
+                "",
+                0
+            ),
             CliRead::Empty
         );
     }
@@ -1099,7 +1127,8 @@ mod tests {
 
     #[test]
     fn log_prefix_read_finds_port_in_large_logs() {
-        let dir = std::env::temp_dir().join(format!("domovoi-ag-biglog-{}", crate::util::new_uuid()));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-ag-biglog-{}", crate::util::new_uuid()));
         let logs = dir.join("log");
         std::fs::create_dir_all(&logs).unwrap();
         let mut content = String::from(

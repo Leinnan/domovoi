@@ -87,7 +87,10 @@ class SecureStore(context: Context) : KeyValueStore {
             val file = cacheFile(key)
             val tmp = File(file.path + ".tmp")
             tmp.writeText(value)
-            tmp.renameTo(file)
+            if (!tmp.renameTo(file)) {
+                Log.w("Domovoi", "could not replace cache file ${file.name}")
+                tmp.delete()
+            }
             return
         }
         prefs.edit().putString(key, seal(value)).apply()

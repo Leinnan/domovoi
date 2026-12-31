@@ -12,7 +12,7 @@ Domovoi has two halves:
   manages projects, threads, SQLite state, PTY terminals, git/PR/issue helpers,
   agent adapters, scheduled tasks/webhooks, the headless preview browser, and
   monitoring endpoints (`/health` and `/ready`).
-- **Native clients** sharing one Rust client core (`apps/domovoi-core`) built on
+- **Native clients** sharing one Rust client core (`crates/domovoi-core`) built on
   [Crux](https://github.com/redbadger/crux):
   - **Apple** (`apps/domovoi-apple`): SwiftUI apps for macOS, iOS, and iPadOS,
     plus widgets, Share extension, and Live Activities (core packaged via
@@ -45,8 +45,9 @@ Networking and integration highlights:
 
 | Path | What it is |
 | --- | --- |
-| `apps/server` | `domovoi-server`, the Rust execution server |
-| `apps/domovoi-core` | Shared Crux client core (connection, RPC, projects, threads, approvals) |
+| `apps/server` | `domovoi-server`, the Rust execution server: RPC and HTTP, orchestration, the agent adapters and the wiring |
+| `crates/domovoi-core` | Shared Crux client core (connection, RPC, projects, threads, approvals) |
+| `crates/domovoi-ffi` | The core's `boltffi` exports: the library the Apple and Android apps are built with |
 | `apps/domovoi-apple` | macOS and iOS apps, share extension, widgets and Live Activities |
 | `apps/domovoi-android` | Android app (Kotlin) |
 | `apps/domovoi-raven` | `domovoi-raven`, the cross-platform desktop app for macOS, Windows, and Linux (Raven) |
@@ -58,6 +59,12 @@ Networking and integration highlights:
 | `crates/domovoi-remote` | HTTP/1.1 over iroh streams, plus a loopback bridge for clients |
 | `crates/domovoi-local` | How a client finds and signs in to the server on the same machine: the descriptor the server writes and the request files a client proves itself with |
 | `crates/domovoi-desktop-host` | Runs the client core's effects on Tokio, with secure storage and `domovoi://` link hand-off, for the Rust desktop clients |
+| `crates/domovoi-sys` | What the server stands on: processes, files, time, the database, JSON-RPC over pipes |
+| `crates/domovoi-vcs` | Git, `gh` and `glab` as the server drives them, Git LFS, and trust of a fork's folders |
+| `crates/domovoi-forge` | GitHub, GitLab and Linear: pull requests and issues (their request handlers are the server's) |
+| `crates/domovoi-media` | Blobs, diagrams, file images and document text, and their signed URLs |
+| `crates/domovoi-terminal` | The server's terminals |
+| `crates/domovoi-indexer` | The code index |
 | `apps/server/tests/cases/` | The RPC test cases: every method called for the answers and failures it can give |
 | `fixtures/` | A recorded session of the server (`native/`) and of provider CLIs (`provider/`), for tests and benchmarks |
 | `tools/` | Icon generator, binary size report, performance comparison (`perf.py`), parity checker (`parity.py`), cross-build and Linux deployment scripts |

@@ -24,6 +24,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+/// What the bundled extension adds to pi's system prompt.
+pub const INSTRUCTIONS_ENV: &str = "DOMOVOI_MCP_INSTRUCTIONS";
 pub const PI_TOOL: crate::providers::Tool = crate::providers::Tool {
     program: "pi",
     label: "Pi",
@@ -401,7 +403,7 @@ pub fn environment(
         ));
         // What the tools are for, for the extension to add to pi's system prompt.
         env.push((
-            "DOMOVOI_MCP_INSTRUCTIONS".into(),
+            INSTRUCTIONS_ENV.into(),
             Some(crate::agent_instructions::system_prompt()),
         ));
     }

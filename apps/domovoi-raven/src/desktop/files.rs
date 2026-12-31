@@ -1,7 +1,7 @@
 //! The Files pane of a conversation: the workspace's tree or a search in it,
 //! with the open file under it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use domovoi_core::Event;
 use domovoi_core::view::{FileEntryView, FilePreviewView, FilesPanelView};
@@ -16,6 +16,10 @@ pub enum FileOp {
     Edit,
     Cancel,
     Save,
+    /// Drops the edit of a refused save and shows the file as it is now.
+    Reload,
+    /// Saves over a file that changed under the edit.
+    Overwrite,
     Changed,
 }
 
@@ -50,6 +54,8 @@ pub struct FilesPane {
     edits: HashMap<(String, String), Edit>,
     /// The editor shows the open file's edit, not its saved text.
     editing: bool,
+    same_device: bool,
+    header_actions: Rid,
     last: Option<FilesPanelView>,
 }
 
@@ -80,6 +86,7 @@ impl FilesPane {
             Rlabel_set_wrap(title, 0);
             Rslot_set_valign(title, R_VALIGN_CENTER);
         }
+        let header_actions = row(header, 4.0);
         let search = add(root, input("Search files", ""));
         name(search, "files-search");
         on_text(search, actions, |query| {
@@ -141,14 +148,17 @@ impl FilesPane {
             save,
             edits: HashMap::new(),
             editing: false,
+            same_device: false,
+            header_actions,
             last: None,
         }
     }
 
-    pub fn update(&mut self, view: &FilesPanelView, actions: &Actions) {
-        if self.last.as_ref() == Some(view) {
+    pub fn update(&mut self, view: &FilesPanelView, same_device: bool, actions: &Actions) {
+        if self.last.as_ref() == Some(view) && self.same_device == same_device {
             return;
         }
+        self.same_device = same_device;
         let last = self.last.replace(view.clone());
         let folder = view
             .root
@@ -157,6 +167,51 @@ impl FilesPane {
             .filter(|name| !name.is_empty());
         set_label(self.title, folder.unwrap_or("Files"));
         unsafe { Rwidget_set_tooltip(self.title, string(&view.root).as_ptr()) };
+        unsafe { Rwidget_clear_children(self.header_actions) };
+        chip(
+            self.header_actions,
+            "Collapse",
+            actions,
+            Action::core(Event::CollapseAllDirectories),
+        );
+        chip(
+            self.header_actions,
+            if view.refreshing {
+                "Refreshing…"
+            } else {
+                "Refresh"
+            },
+            actions,
+            Action::core(Event::RefreshFiles),
+        );
+        let mut root_menu = vec![(
+            if view.show_ignored {
+                "Hide ignored files".to_owned()
+            } else {
+                "Show ignored files".to_owned()
+            },
+            Action::core(Event::SetShowIgnoredFiles {
+                show: !view.show_ignored,
+            }),
+        )];
+        if !view.root.is_empty() {
+            let root_path = std::path::PathBuf::from(&view.root);
+            root_menu.push((
+                "Copy full path".to_owned(),
+                Action::CopyText(view.root.clone()),
+            ));
+            if super::local_files::can_reveal(same_device, &root_path) {
+                root_menu.push((
+                    "Reveal in file manager".to_owned(),
+                    Action::LocalReveal(root_path.clone()),
+                ));
+                root_menu.push((
+                    "Open in terminal".to_owned(),
+                    Action::LocalTerminal(root_path),
+                ));
+            }
+        }
+        more_button(self.header_actions, "File tree actions", actions, root_menu);
         if last.as_ref().is_none_or(|last| last.root != view.root)
             && input_text(self.search) != view.query
         {
@@ -174,6 +229,7 @@ impl FilesPane {
         };
         set_label(self.status, &status);
         visible(self.status, !status.is_empty());
+        let modified: HashSet<&str> = view.modified_paths.iter().map(String::as_str).collect();
         redraw(self.list, self.scroll, || {
             let entries = if searching {
                 &view.results
@@ -181,7 +237,15 @@ impl FilesPane {
                 &view.entries
             };
             for entry in entries {
-                file_row(self.list, entry, searching, actions);
+                file_row(
+                    self.list,
+                    entry,
+                    searching,
+                    &view.root,
+                    same_device,
+                    modified.contains(entry.path.as_str()),
+                    actions,
+                );
             }
         });
         if last.is_none_or(|last| last.preview != view.preview || last.root != view.root) {
@@ -276,10 +340,42 @@ impl FilesPane {
             actions,
             Action::CopyText(copied.clone()),
         );
+        let root = self
+            .last
+            .as_ref()
+            .map(|v| v.root.as_str())
+            .unwrap_or_default();
+        let full = super::local_files::resolve(root, &file.path);
+        let mut menu = vec![("Copy path".to_owned(), Action::CopyText(file.path.clone()))];
+        if !root.is_empty() {
+            menu.push((
+                "Copy full path".to_owned(),
+                Action::CopyText(full.to_string_lossy().into_owned()),
+            ));
+        }
+        if super::local_files::can_reveal(self.same_device, &full) {
+            menu.push((
+                "Reveal in file manager".to_owned(),
+                Action::LocalReveal(full.clone()),
+            ));
+            menu.push(("Open in default app".to_owned(), Action::LocalOpen(full)));
+        }
+        more_button(self.header, "File actions", actions, menu);
     }
 
     fn draw_notes(&self, file: &FilePreviewView, actions: &Actions) {
         unsafe { Rwidget_clear_children(self.extra) };
+        // Only after a save from this edit; an older refusal says nothing about it.
+        if file.save_conflict
+            && self
+                .editing_edit()
+                .is_some_and(|edit| edit.saving.is_some())
+        {
+            let line = row(self.extra, 8.0);
+            wide(line, "Changed on disk. Not saved.", 12.5, "usage-warn-text");
+            chip(line, "Reload", actions, Action::File(FileOp::Reload));
+            chip(line, "Overwrite", actions, Action::File(FileOp::Overwrite));
+        }
         if file.loading {
             note(self.extra, "Loading…", "muted");
         } else if let Some(error) = &file.error {
@@ -324,15 +420,24 @@ impl FilesPane {
         }
     }
 
-    fn show_footer(&self) {
-        visible(self.footer, self.editing);
-        let edit = self
-            .last
+    /// The open file's edit.
+    fn editing_edit(&self) -> Option<&Edit> {
+        self.last
             .as_ref()
             .and_then(key)
-            .and_then(|key| self.edits.get(&key));
+            .and_then(|key| self.edits.get(&key))
+    }
+
+    fn show_footer(&self) {
+        visible(self.footer, self.editing);
+        let refused = self
+            .last
+            .as_ref()
+            .and_then(|view| view.preview.as_ref())
+            .is_some_and(|file| file.save_conflict);
+        let edit = self.editing_edit();
         let dirty = edit.is_some_and(|edit| edit.text != edit.original);
-        let saving = edit.is_some_and(|edit| edit.saving.as_ref() == Some(&edit.text));
+        let saving = !refused && edit.is_some_and(|edit| edit.saving.as_ref() == Some(&edit.text));
         set_label(
             self.edited,
             match (saving, dirty) {
@@ -346,10 +451,7 @@ impl FilesPane {
 
     /// The open file's edit would lose changes when cancelled.
     pub fn dirty(&self) -> bool {
-        self.last
-            .as_ref()
-            .and_then(key)
-            .and_then(|key| self.edits.get(&key))
+        self.editing_edit()
             .is_some_and(|edit| edit.text != edit.original)
     }
 
@@ -372,6 +474,12 @@ impl FilesPane {
             FileOp::Cancel => {
                 self.edits.remove(&key);
             }
+            FileOp::Reload => {
+                self.edits.remove(&key);
+                event = Some(Event::OpenFile {
+                    path: file.path.clone(),
+                });
+            }
             FileOp::Changed => {
                 if self.editing
                     && let Some(edit) = self.edits.get_mut(&key)
@@ -381,13 +489,14 @@ impl FilesPane {
                 self.show_footer();
                 return None;
             }
-            FileOp::Save => {
+            FileOp::Save | FileOp::Overwrite => {
                 let edit = self.edits.get_mut(&key)?;
                 edit.text = editor_text(self.text);
                 edit.saving = Some(edit.text.clone());
                 event = Some(Event::SaveFile {
                     path: file.path.clone(),
                     text: edit.text.clone(),
+                    base: (op == FileOp::Save).then(|| edit.original.clone()),
                 });
             }
         }
@@ -424,15 +533,24 @@ impl FilesPane {
     }
 }
 
-fn file_row(list: Rid, entry: &FileEntryView, whole_path: bool, actions: &Actions) {
+fn file_row(
+    list: Rid,
+    entry: &FileEntryView,
+    whole_path: bool,
+    workspace_root: &str,
+    same_device: bool,
+    modified: bool,
+    actions: &Actions,
+) {
+    let row_wrap = add(list, panel(R_WIDGET_HBOX, 4.0));
     let path = entry.path.clone();
     let event = if entry.directory {
         Event::ToggleDirectory { path }
     } else {
         Event::OpenFile { path }
     };
-    let button = add(
-        list,
+    let button = fill(
+        row_wrap,
         empty_button(R_BUTTON_FLAT, actions, move |_| Action::core(event.clone())),
     );
     class(button, "row-hit");
@@ -460,9 +578,40 @@ fn file_row(list: Rid, entry: &FileEntryView, whole_path: bool, actions: &Action
         ),
     );
     class(text, if entry.ignored { "muted" } else { "row-title" });
+    if modified {
+        let dot = add(line, label("•", 14.0, true));
+        class(dot, "usage-warn-text");
+        unsafe { Rslot_set_valign(dot, R_VALIGN_CENTER) };
+    }
     unsafe {
         Rlabel_set_wrap(text, 0);
         Rslot_set_valign(glyph, R_VALIGN_CENTER);
         Rslot_set_valign(text, R_VALIGN_CENTER);
     }
+    let full = super::local_files::resolve(workspace_root, &entry.path);
+    let mut menu = vec![
+        ("Copy path".to_owned(), Action::CopyText(entry.path.clone())),
+        (
+            "Add to message".to_owned(),
+            Action::MentionFile(entry.path.clone()),
+        ),
+    ];
+    if !workspace_root.is_empty() {
+        menu.push((
+            "Copy full path".to_owned(),
+            Action::CopyText(full.to_string_lossy().into_owned()),
+        ));
+    }
+    if super::local_files::can_reveal(same_device, &full) {
+        menu.push((
+            "Reveal in file manager".to_owned(),
+            Action::LocalReveal(full.clone()),
+        ));
+        if entry.directory {
+            menu.push(("Open in terminal".to_owned(), Action::LocalTerminal(full)));
+        } else {
+            menu.push(("Open in default app".to_owned(), Action::LocalOpen(full)));
+        }
+    }
+    more_button(row_wrap, "Entry actions", actions, menu);
 }

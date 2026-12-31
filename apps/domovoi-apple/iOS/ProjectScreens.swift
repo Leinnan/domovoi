@@ -14,6 +14,8 @@ struct AddProjectActions {
     func importSessions() { open(.importSessions) }
     func browse() { open(.browseFolders) }
     func newProject() { askName() }
+    var canClone: Bool { core.view.cloneSheet.supported }
+    func cloneRepository() { core.update(.projectClone(action: "open", value: "")) }
 
     func withoutProject() {
         // An existing "No project" project is used as is.
@@ -34,6 +36,9 @@ struct AddProjectActions {
         }
         Button(action: browse) { Label("Add Folder on Server", systemImage: "folder.badge.plus") }
         Button(action: newProject) { Label("New Project", systemImage: "plus.rectangle.on.folder") }
+        if canClone {
+            Button(action: cloneRepository) { Label("Clone Repository", systemImage: "square.and.arrow.down.on.square") }
+        }
         Button(action: withoutProject) { Label("Thread Without a Project", systemImage: "bubble.left") }
     }
 }

@@ -19,28 +19,11 @@ struct TerminalPane: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: Space.xs) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: Space.xs) {
-                        ForEach(terminal.tabs, id: \.id) { tab in
-                            HStack(spacing: Space.xs) {
-                                Circle().fill(tab.running ? Tint.success : Color.secondary).frame(width: 6, height: 6)
-                                Text(tab.label)
-                                Button { core.update(.closeTerminal(terminalId: tab.id)) } label: { Image(systemName: "xmark") }
-                                    .buttonStyle(.iconCompact)
-                                    // Reaches into the tab's padding instead of making it taller.
-                                    .padding(.vertical, -Space.xs)
-                                    .padding(.trailing, -Space.xs)
-                                    .help("Close terminal")
-                                    .accessibilityLabel("Close \(tab.label)")
-                            }
-                            .font(.caption)
-                            .padding(.horizontal, Space.s)
-                            .padding(.vertical, Space.xs)
-                            .background(tab.active ? Color.accentColor.opacity(0.2) : Color.clear, in: RoundedRectangle(cornerRadius: Radius.chip))
-                            .onTapGesture { core.update(.selectTerminal(terminalId: tab.id)) }
-                        }
-                    }
-                }
+                MevTerminalTabBar(
+                    tabs: terminal.tabs.map { MevTerminalTab(id: $0.id, label: $0.label, running: $0.running, active: $0.active) },
+                    onSelect: { core.update(.selectTerminal(terminalId: $0)) },
+                    onClose: { core.update(.closeTerminal(terminalId: $0)) }
+                )
                 if let screen = terminal.active, !screen.exited {
                     Button(screen.watching ? "Interact" : "Watch") {
                         core.update(.setTerminalWatch(watching: !screen.watching))
@@ -77,7 +60,7 @@ struct TerminalPane: View {
                 .iconMenu()
                 .help("Split the terminal")
                 .accessibilityLabel("Terminal layout")
-                .disabled(core.view.thread == nil)
+                .disabled(core.view.page == nil)
                 Button { core.update(.clearTerminal) } label: { Image(systemName: "eraser") }
                     .buttonStyle(.icon)
                     .help("Clear the terminal and its scrollback")
@@ -100,7 +83,7 @@ struct TerminalPane: View {
             } else if let screen = terminal.active {
                 TerminalScreen(screen: screen, input: .thread(core))
             } else {
-                ContentUnavailableView("No terminal", systemImage: "terminal", description: Text(core.view.thread == nil ? "Open a thread to use terminals." : "Press + to open one in the thread's folder."))
+                ContentUnavailableView("No terminal", systemImage: "terminal", description: Text(core.view.page == nil ? "Open a thread to use terminals." : "Press + to open one in the thread's folder."))
             }
         }
     }
@@ -140,23 +123,16 @@ struct TerminalSplitPanes: View {
     @ObservedObject var core: Core
     let split: TerminalSplitView
     let activeId: String?
-    /// Where the divider is while it is dragged, before the core has it.
-    @State private var dragging: Double?
-
-    private static let divider: CGFloat = 6
-
     var body: some View {
-        GeometryReader { geo in
-            let total = split.stacked ? geo.size.height : geo.size.width
-            let first = max(0, total * (dragging ?? Double(split.percent)) / 100 - Self.divider / 2)
-            let layout = split.stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
-            layout {
-                pane(split.left)
-                    .frame(width: split.stacked ? nil : first, height: split.stacked ? first : nil)
-                handle(total: total)
-                pane(split.right)
-            }
-            .coordinateSpace(name: "terminal-split")
+        MevSplitPane(
+            stacked: split.stacked,
+            // The pane holds the position while it drags; the core gets the end.
+            percent: Binding(get: { Double(split.percent) }, set: { _ in }),
+            onCommit: { core.update(.resizeTerminalSplit(percent: UInt32($0.rounded()))) }
+        ) {
+            pane(split.left)
+        } second: {
+            pane(split.right)
         }
     }
 
@@ -165,29 +141,6 @@ struct TerminalSplitPanes: View {
             .overlay {
                 Rectangle().strokeBorder(Color.accentColor.opacity(screen.id == activeId ? 0.5 : 0), lineWidth: 1)
             }
-    }
-
-    private func handle(total: CGFloat) -> some View {
-        Rectangle()
-            .fill(Color(nsColor: .separatorColor))
-            .frame(width: split.stacked ? nil : Self.divider, height: split.stacked ? Self.divider : nil)
-            .contentShape(Rectangle())
-            .onHover { inside in
-                if inside { (split.stacked ? NSCursor.resizeUpDown : NSCursor.resizeLeftRight).push() } else { NSCursor.pop() }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .named("terminal-split"))
-                    .onChanged { drag in
-                        guard total > 0 else { return }
-                        let at = split.stacked ? drag.location.y : drag.location.x
-                        dragging = min(85, max(15, at / total * 100))
-                    }
-                    .onEnded { _ in
-                        if let percent = dragging { core.update(.resizeTerminalSplit(percent: UInt32(percent.rounded()))) }
-                        dragging = nil
-                    }
-            )
-            .accessibilityLabel("Terminal divider")
     }
 }
 
@@ -247,31 +200,18 @@ struct TerminalScreen: View {
     var selected = true
     @State private var focused = false
 
-    private static let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-    private static let cell: CGSize = {
-        let size = ("M" as NSString).size(withAttributes: [.font: font])
-        return CGSize(width: ceil(size.width * 100) / 100, height: ceil(font.ascender - font.descender + font.leading) + 1)
-    }()
+    private static let fontSize: CGFloat = 12
+    fileprivate static let cell = MevTerminalFont.cellSize(for: MevTerminalFont.font(size: fontSize))
 
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .topLeading) {
-                Color(nsColor: .textBackgroundColor)
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(screen.lines.enumerated()), id: \.offset) { _, line in
-                        Text(attributed(line))
-                            .font(Font(Self.font))
-                            .frame(height: Self.cell.height, alignment: .leading)
-                            .fixedSize()
-                    }
+                MevTerminalGridView(model: MevTerminalGridModel(screen), fontSize: Self.fontSize, focused: focused, inset: Space.tight) { rows, cols in
+                    resize(rows, cols)
                 }
-                .padding(Space.tight)
-                if screen.cursorVisible {
-                    Rectangle()
-                        .fill(Color.accentColor.opacity(focused ? 0.7 : 0.3))
-                        .frame(width: Self.cell.width, height: Self.cell.height)
-                        .offset(x: 6 + CGFloat(screen.cursorCol) * Self.cell.width, y: 6 + CGFloat(screen.cursorRow) * Self.cell.height)
-                }
+                // The grid measures when it appears: again for another
+                // terminal, or one taken over from watching.
+                .id("\(screen.id) \(screen.watching)")
                 KeyCatcher(focused: $focused, onKey: handle, menu: menu) { rows in
                     input.scroll(Int32(rows))
                 }
@@ -293,40 +233,14 @@ struct TerminalScreen: View {
                 }
             }
             .clipped()
-            .onAppear { resize(geo.size) }
-            .onChange(of: geo.size) { _, size in resize(size) }
-            .onChange(of: screen.id) { _, _ in resize(geo.size) }
-            .onChange(of: screen.watching) { _, _ in resize(geo.size) }
             .onChange(of: focused) { _, now in
                 if now, !selected { input.select?() }
             }
         }
     }
 
-    private func resize(_ size: CGSize) {
-        // A size mid-layout can be infinite or NaN, which a UInt32 can't hold.
-        guard size.width.isFinite, size.height.isFinite else { return }
-        let cols = UInt32(min(max(10, (size.width - 12) / Self.cell.width), 1000))
-        let rows = UInt32(min(max(2, (size.height - 12) / Self.cell.height), 500))
-        guard cols != screen.cols || rows != screen.rows else { return }
-        input.resize(rows, cols)
-    }
-
-    private func attributed(_ line: TerminalLineView) -> AttributedString {
-        var out = AttributedString()
-        for span in line.spans {
-            var piece = AttributedString(span.text)
-            var fg = color(span.fg, foreground: true)
-            var bg = color(span.bg, foreground: false)
-            if span.inverse { swap(&fg, &bg) }
-            piece.foregroundColor = fg ?? Color.primary
-            if let bg { piece.backgroundColor = bg }
-            if span.bold { piece.font = Font(NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)) }
-            if span.underline { piece.underlineStyle = .single }
-            if span.italic { piece.font = Font(NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)).italic() }
-            out.append(piece)
-        }
-        return out
+    private func resize(_ rows: Int, _ cols: Int) {
+        input.resize(UInt32(rows), UInt32(cols))
     }
 
     private var screenText: String { screen.plainText }
@@ -445,7 +359,7 @@ struct KeyCatcher: NSViewRepresentable {
 
         /// The wheel or a trackpad looks back through the history.
         override func scrollWheel(with event: NSEvent) {
-            let rowHeight: CGFloat = 15
+            let rowHeight = TerminalScreen.cell.height
             pending += event.hasPreciseScrollingDeltas ? event.scrollingDeltaY / rowHeight : event.scrollingDeltaY * 3
             let rows = Int(pending.rounded(.towardZero))
             guard rows != 0 else { return }

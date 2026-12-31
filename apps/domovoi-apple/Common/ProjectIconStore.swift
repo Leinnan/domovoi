@@ -26,7 +26,10 @@ final class ProjectIconStore {
     @ObservationIgnored private var activeEnvironmentId = ""
     @ObservationIgnored private var manifest: [String: String] = [:]
     @ObservationIgnored private var manifestLoaded = false
-    @ObservationIgnored private var manifestSavePending = false
+    /// A burst of new icons writes the manifest once.
+    @ObservationIgnored private lazy var manifestSave = RefreshCoalescer(window: .milliseconds(500)) { [weak self] in
+        self?.saveManifest()
+    }
     @ObservationIgnored private var requestedResolutions: Set<String> = []
     @ObservationIgnored private var inFlightKeys: Set<String> = []
     @ObservationIgnored private var failedURLs: Set<String> = []
@@ -62,18 +65,14 @@ final class ProjectIconStore {
     }
 
     private func scheduleManifestSave() {
-        guard !manifestSavePending else { return }
-        manifestSavePending = true
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.manifestSavePending = false
-                guard let url = Self.manifestURL,
-                      let data = try? JSONEncoder().encode(self.manifest) else { return }
-                try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? data.write(to: url, options: .atomic)
-            }
-        }
+        manifestSave.schedule()
+    }
+
+    private func saveManifest() {
+        guard let url = Self.manifestURL,
+              let data = try? JSONEncoder().encode(manifest) else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
     }
 
     private func stableKey(projectId: String) -> String {

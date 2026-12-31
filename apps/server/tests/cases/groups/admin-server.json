@@ -7,9 +7,9 @@
 
     { "tag": "server.getDatabaseStorage", "payload": {}, "expect": "chunk" },
     { "tag": "server.reclaimDatabaseSpace", "payload": {} },
-    { "sh": "{ (printf 'BEGIN IMMEDIATE;\\n'; sleep 7) | sqlite3 home/userdata/domovoi.sqlite; } >/dev/null 2>&1 &\nsleep 0.5", "tag": "server.reclaimDatabaseSpace", "payload": {}, "expect": "failure", "error": "DatabaseReclaimError", "note": "another process holds the database" },
+    { "sh": "{ (printf 'BEGIN IMMEDIATE;\\n'; while [ ! -f lock-release ]; do sleep 0.1; done) | sqlite3 home/userdata/domovoi.sqlite; } >/dev/null 2>&1 &\nsleep 0.5", "tag": "server.reclaimDatabaseSpace", "payload": {}, "expect": "failure", "error": "DatabaseReclaimError", "note": "another process holds the database until the next case releases it" },
 
-    { "tag": "server.checkSecretSource", "payload": { "source": { "provider": "missing", "reference": "op://vault/item/ok" } }, "note": "no such provider: failed, named by its id" },
+    { "sh": "touch lock-release", "tag": "server.checkSecretSource", "payload": { "source": { "provider": "missing", "reference": "op://vault/item/ok" } }, "note": "no such provider: failed, named by its id" },
     { "tag": "server.checkSecretSource", "payload": { "source": { "provider": "env", "reference": "TOKEN" } }, "note": "a provider Domovoi cannot read: failed, named by its label" },
     { "tag": "server.checkSecretSource", "payload": { "source": { "provider": "op-main", "reference": "op://vault/item/ok" } } },
     { "tag": "server.checkSecretSource", "payload": { "source": { "provider": "op-main", "reference": "op://vault/item/account" } }, "note": "resolved only with the provider's account passed on" },

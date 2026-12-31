@@ -117,20 +117,27 @@ pub fn authenticate_media(
     }
 }
 
-/// How often a long-lived media socket checks that its session still stands.
-const SESSION_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+/// Slow fallback check for expiry without renewing the session or taking the writer lock.
+const SESSION_FALLBACK_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Completes once the session of `token_hash` is gone (revoked, signed out,
-/// expired) or the server stops, like t3code's `awaitInvalidation`. It does
-/// not register a socket, so a tunnel does not make an app count as open.
+/// expired) or the server stops. Reacts immediately to revocation broadcasts
+/// instead of polling SQLite every two seconds, and never renews idle sessions.
 pub async fn session_ended(state: SharedState, token_hash: String) {
+    let mut revoked = state.connections.subscribe_revoked();
     loop {
+        if !matches!(state.auth.session_exists_no_renew(&token_hash), Ok(true)) {
+            return;
+        }
         tokio::select! {
             () = state.shutdown.cancelled() => return,
-            () = tokio::time::sleep(SESSION_CHECK) => {}
-        }
-        if !matches!(state.auth.session_for_hash(&token_hash), Ok(Some(_))) {
-            return;
+            msg = revoked.recv() => match msg {
+                Ok(hash) if hash == token_hash => return,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            },
+            () = tokio::time::sleep(SESSION_FALLBACK_CHECK) => {}
         }
     }
 }

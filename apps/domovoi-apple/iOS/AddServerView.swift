@@ -245,7 +245,7 @@ private extension View {
             .multilineTextAlignment(.center)
             .padding(.horizontal, Space.l)
             .padding(.vertical, Space.s)
-            .glassPanel(in: Capsule())
+            .mevGlassPill(interactive: false)
             .padding(.horizontal, Space.l)
     }
 }

@@ -1,0 +1,35 @@
+[package]
+name = "domovoi-ffi"
+description = "domovoi-core as the native shells link it: the boltffi exports for Swift and Kotlin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Kept apart from domovoi-core so that Rust users of the core (the desktop
+# client, the tests) do not build a static and a dynamic library of it.
+[lib]
+crate-type = ["cdylib", "lib", "staticlib"]
+
+[features]
+default = ["remote"]
+# The iroh bridge for remote servers, exported to the shells (`TunnelFfi`).
+remote = ["domovoi_core/remote", "dep:domovoi-remote", "dep:domovoi-rpc", "dep:serde_json", "dep:tokio", "dep:tokio-util"]
+
+[dependencies]
+boltffi = "=0.33.2"
+crux_core.workspace = true
+domovoi_core.workspace = true
+domovoi-local.workspace = true
+mev_crux.workspace = true
+domovoi-remote = { workspace = true, features = ["bridge"], optional = true }
+domovoi-rpc = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+
+[dev-dependencies]
+domovoi_core = { workspace = true, features = ["test-hooks"] }
+domovoi-remote = { workspace = true, features = ["server", "bridge"] }
+axum.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

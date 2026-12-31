@@ -50,7 +50,7 @@ struct ThreadRowBadges: View {
         if thread.inWorktree {
             Image(systemName: "square.stack.3d.up")
                 .foregroundStyle(selected ? AnyShapeStyle(Color.white.opacity(0.85)) : AnyShapeStyle(.secondary))
-                .help("In its own worktree")
+                .help(thread.worktreeTooltip ?? "In its own worktree")
         }
         if thread.planReady, thread.statusLabel != "Plan ready" {
             Image(systemName: "list.bullet.clipboard")
@@ -153,6 +153,12 @@ extension ThreadRowView {
     /// A run in plan mode ("Planning 6m").
     var isPlanning: Bool { self.planMode && status == "working" }
 
+    /// A completed turn with an actionable proposed plan.
+    var isPlanReadyLabel: Bool { planReady && statusLabel == "Plan ready" }
+
+    /// A child/subagent waits on human input while this thread itself is not asking.
+    var isNeedsChildInput: Bool { waitingChildCount > 0 && status != "approval" && statusLabel == "Input needed" }
+
     /// The colour of the row's status or age: plan, caution, danger, or quiet.
     var statusTint: Color { statusTint(selected: false) }
 
@@ -161,7 +167,8 @@ extension ThreadRowView {
             return statusLabel.isEmpty ? Color.white.opacity(0.75) : .white
         }
         if statusLabel.isEmpty { return Color.secondary.opacity(0.7) }
-        if isPlanning { return Tint.plan }
+        if isPlanning || isPlanReadyLabel { return Tint.plan }
+        if isNeedsChildInput { return Tint.caution }
         return status == "failed" ? Tint.danger : status == "approval" ? Tint.caution : .secondary
     }
 
@@ -175,7 +182,7 @@ extension ThreadRowView {
          waitingChildCount > 0 ? (waitingChildCount == 1 ? "1 child waiting" : "\(waitingChildCount) children waiting") : "",
          scheduledTaskCount > 0 ? (scheduledTaskCount == 1 ? (scheduledActive ? "scheduled" : "scheduled, paused") : "\(scheduledTaskCount) scheduled tasks") : "",
          planReady && statusLabel != "Plan ready" ? "Plan ready" : "",
-         inWorktree ? "in its own worktree" : "",
+         inWorktree ? (worktreeTooltip ?? "in its own worktree") : "",
          !source.isEmpty ? "from \(source)" : "",
          pullRequest.isEmpty ? "" : "pull request \(pullRequest)\(pullRequestState.isEmpty ? "" : " \(pullRequestState)")"]
             .filter { !$0.isEmpty }.joined(separator: ", ")
@@ -183,14 +190,22 @@ extension ThreadRowView {
 }
 
 extension View {
-    /// A run in plan mode: its status ("Planning 6m") as a plan-coloured pill.
+    /// A run in plan mode, an actionable plan ready, or child waiting on input:
+    /// rendered as a tinted capsule pill (unless suppressed by section context).
     @ViewBuilder
-    func planningPill(_ thread: ThreadRowView, selected: Bool = false) -> some View {
-        if thread.isPlanning {
+    func planningPill(_ thread: ThreadRowView, sectionKind: String? = nil, selected: Bool = false) -> some View {
+        let showPlanPill = thread.isPlanning || (thread.isPlanReadyLabel && sectionKind != "plan-ready")
+        let showCautionPill = thread.isNeedsChildInput
+        if showPlanPill {
             font(TypeRole.badge)
                 .padding(.horizontal, Space.tight)
                 .padding(.vertical, 1.5)
                 .background(selected ? AnyShapeStyle(Color.white.opacity(0.22)) : AnyShapeStyle(Tint.plan.opacity(0.15)), in: Capsule())
+        } else if showCautionPill {
+            font(TypeRole.badge)
+                .padding(.horizontal, Space.tight)
+                .padding(.vertical, 1.5)
+                .background(selected ? AnyShapeStyle(Color.white.opacity(0.22)) : AnyShapeStyle(Tint.caution.opacity(0.15)), in: Capsule())
         } else {
             self
         }

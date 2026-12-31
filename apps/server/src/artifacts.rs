@@ -198,6 +198,19 @@ pub fn upsert(store: &Store, input: UpsertInput<'_>) -> Result<(ArtifactSummary,
         .map_err(|e| format!("Could not store artifact: {e}"))
 }
 
+pub(crate) fn has_stored_artifact(store: &Store, thread_id: &str) -> Result<bool, String> {
+    store
+        .db()
+        .read(|conn| {
+            let exists: Option<i64> = conn
+                .prepare_cached("SELECT 1 FROM artifacts WHERE thread_id = ?1 LIMIT 1")?
+                .query_row(params![thread_id], |row| row.get(0))
+                .optional()?;
+            Ok(exists.is_some())
+        })
+        .map_err(|e| format!("Could not check stored artifacts: {e}"))
+}
+
 pub fn list_for_thread(store: &Store, thread_id: &str) -> Result<Vec<ArtifactSummary>, String> {
     list_thread_artifacts(store, thread_id, artifact_summary)
 }

@@ -1198,6 +1198,9 @@ pub struct ServerConfigOf<S> {
     /// Keeps the MCP servers and skill switches every agent gets (`tools.*`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_tools: Option<bool>,
+    /// Signs in to MCP servers that ask for OAuth (`tools.signIn`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_sign_in: Option<bool>,
     pub observability: ServerObservability,
     pub settings: S,
     /// Present when an administrator's policy manages the server.

@@ -41,16 +41,16 @@ pub struct InlineGallery {
 }
 
 fn placeholder(picture: Rid) {
+    set_icon(picture, icons::texture("image"));
     unsafe {
-        Rimage_set_texture(picture, icons::texture("image"));
         Rimage_set_tint_text(picture, 1);
         Rimage_set_tint_color(picture, 1.0, 1.0, 1.0, 1.0);
     }
 }
 
 fn show_texture(picture: Rid, texture: Rid) {
+    set_icon(picture, texture);
     unsafe {
-        Rimage_set_texture(picture, texture);
         Rimage_set_tint_text(picture, 0);
         Rimage_set_tint_color(picture, 1.0, 1.0, 1.0, 1.0);
     }

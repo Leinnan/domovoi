@@ -1,0 +1,28 @@
+[package]
+name = "domovoi-terminal"
+description = "The server's terminals: shells on PTYs, their output, saved history and activity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# The doc comments' code blocks are examples to read, not tests.
+doctest = false
+
+[dependencies]
+domovoi-sys.workspace = true
+domovoi-model.workspace = true
+portable-pty = "0.9.0"
+vt100.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid = { workspace = true, features = ["v4", "v5"] }
+url.workspace = true
+
+[dev-dependencies]
+domovoi-sys = { workspace = true, features = ["test-util"] }
+serde_json.workspace = true
+rusqlite = { workspace = true, features = ["hooks", "trace"] }

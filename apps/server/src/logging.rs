@@ -27,9 +27,19 @@ impl Drop for Guard {
 /// above of Domovoi's own crates, whatever `RUST_LOG` says (t3code's
 /// `T3CODE_TRACE_MIN_LEVEL` defaults to `Info`).
 fn trace_filter() -> tracing_subscriber::filter::Targets {
+    let ours = [
+        "domovoi_server",
+        "domovoi_rpc",
+        // The server's own code in the crates it is split into.
+        "domovoi_sys",
+        "domovoi_vcs",
+        "domovoi_media",
+        "domovoi_terminal",
+        "domovoi_indexer",
+        "domovoi_forge",
+    ];
     tracing_subscriber::filter::Targets::new()
-        .with_target("domovoi_server", tracing::Level::INFO)
-        .with_target("domovoi_rpc", tracing::Level::INFO)
+        .with_targets(ours.map(|target| (target, tracing::Level::INFO)))
 }
 
 fn filter() -> EnvFilter {

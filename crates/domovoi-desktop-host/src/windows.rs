@@ -10,7 +10,7 @@
 //!   links are the installed copy's. The MSI removes it (with what the app
 //!   wrote) on uninstall.
 //!
-//! It also reads the light or dark setting, and opens web pages.
+//! It also reads the light or dark setting, and opens web pages and files.
 
 use std::sync::OnceLock;
 
@@ -124,15 +124,40 @@ pub fn system_dark() -> bool {
 /// Opens a web page in the default browser. The address goes to the shell as
 /// it is: through `cmd /C start` a `&` in it would begin another command.
 pub fn open_url(url: &str) -> bool {
+    shell_open(&wide(url))
+}
+
+/// Opens a file or folder with the program Windows has for it. As
+/// [`open_url`], no command line reads the name.
+pub fn open_path(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    // The shell wants backslashes.
+    let path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| {
+            if unit == u16::from(b'/') {
+                u16::from(b'\\')
+            } else {
+                unit
+            }
+        })
+        .chain(std::iter::once(0))
+        .collect();
+    shell_open(&path)
+}
+
+/// `target` is NUL-terminated.
+fn shell_open(target: &[u16]) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let (open, url) = (wide("open"), wide(url));
+    let open = wide("open");
     // SAFETY: NUL-terminated strings that outlive the call; no owner window.
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             open.as_ptr(),
-            url.as_ptr(),
+            target.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
             SW_SHOWNORMAL,

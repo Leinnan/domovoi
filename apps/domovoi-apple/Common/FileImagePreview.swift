@@ -70,7 +70,7 @@ struct FileImagePreview: View {
                 Button(action: openFull) {
                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                         .frame(width: Size.chip, height: Size.chip)
-                        .glassPanel(in: Circle())
+                        .mevGlassCircle(interactive: false)
                 }
                 .buttonStyle(.plain)
                 .padding(Space.s)

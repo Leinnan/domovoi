@@ -175,17 +175,18 @@ pub(crate) fn initial_items(snap: ShellSnapshot) -> Vec<ShellStreamItem> {
 
 /// What the shell stream sends for the event `sequence`, which changed the
 /// `aggregate_kind` record `aggregate_id`: that record as it is now.
+/// Transient DB errors are propagated instead of fabricating deletions.
 fn item_for_event(
     state: &AppState,
     sequence: u64,
     aggregate_kind: &str,
     aggregate_id: &str,
     event_type: &str,
-) -> Option<ShellStreamItem> {
+) -> Result<Option<ShellStreamItem>, crate::store::StoreError> {
     match aggregate_kind {
         "thread" => {
-            let shell = state.store.thread_shell(aggregate_id).ok().flatten();
-            Some(match shell {
+            let shell = state.store.thread_shell(aggregate_id)?;
+            Ok(Some(match shell {
                 Some(thread) if thread.deleted_at.is_none() => {
                     let location = if thread.archived_at.is_none() {
                         "active"
@@ -203,9 +204,9 @@ fn item_for_event(
                     location: "active".into(),
                     thread_id: aggregate_id.to_owned(),
                 },
-            })
+            }))
         }
-        "project" => Some(match state.store.get_project(aggregate_id).ok().flatten() {
+        "project" => Ok(Some(match state.store.get_project(aggregate_id)? {
             Some(project) if event_type != "project.deleted" => ShellStreamItem::ProjectUpdated {
                 sequence,
                 project: Box::new(project),
@@ -214,9 +215,24 @@ fn item_for_event(
                 sequence,
                 project_id: aggregate_id.to_owned(),
             },
-        }),
-        _ => None,
+        })),
+        _ => Ok(None),
     }
+}
+
+/// Deduplicates shell replay heads by `(aggregate_kind, aggregate_id)`,
+/// keeping only the latest event for each aggregate while preserving order.
+fn dedup_replay_heads(events: Vec<crate::store::EventHead>) -> Vec<crate::store::EventHead> {
+    let mut latest = std::collections::HashMap::<(&str, &str), usize>::new();
+    for (idx, e) in events.iter().enumerate() {
+        latest.insert((e.aggregate_kind.as_str(), e.aggregate_id.as_str()), idx);
+    }
+    let keep: std::collections::HashSet<usize> = latest.into_values().collect();
+    events
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, e)| keep.contains(&idx).then_some(e))
+        .collect()
 }
 
 /// Whether two shells of a thread say the same apart from `updatedAt`.
@@ -231,14 +247,14 @@ fn same_apart_from_updated_at(a: &ThreadShell, b: &ThreadShell) -> bool {
     }
     same!(
         created_by, creation_source, id, project_id, title, provider_instance_id, model_selection, runtime_mode, interaction_mode,
-        branch, worktree_path, linked_pull_request, pull_requests, issues, branch_pull_request, lineage, forked_from,
+        branch, worktree_path, worktree_adopted, detected_workspace, linked_pull_request, pull_requests, issues, branch_pull_request, lineage, forked_from,
         active_provider_thread_id, history_origin, machine_handoff, link_origin, delegated_from, latest_run_id, latest_run_requested_at,
         latest_run_started_at, latest_run_completed_at, latest_run_stop_requested, latest_run_background_wake, active_run_id,
         activity_run_started_at, activity_run_status, blocked_on_thread_wait, status, last_error, last_error_class, last_error_code,
         usage_limit_reset_at, pending_runtime_request, pending_secret_request, active_subagent_count, pending_guest_message_count, latest_visible_message, latest_user_message_at,
         latest_user_authored_message_at, has_actionable_proposed_plan, pending_background_tasks, provider_instance_history, goal,
         item_count, visible_item_count, created_at, archived_at, settled_override, settled_at, unsettled_at, snoozed_until,
-        snoozed_at, limit_recovery, pinned_at, auto_settle_disabled_at, pin_order_key, active_order_key, tags, last_visited_at,
+        snoozed_at, limit_recovery, pinned_at, auto_settle_disabled_at, pin_order_key, active_order_key, tags, tag_ids, last_visited_at,
         opens, title_regeneration, last_title_regeneration, deleted_at;
         ignoring updated_at
     )
@@ -251,26 +267,53 @@ fn shell_stream(
     let state = ctx.state.clone();
     async_stream::stream! {
         let mut live = state.store.subscribe();
-        let high_water = match state.store.latest_sequence() { Ok(s) => s, Err(e) => { yield Err(failure(e)); return; } };
         let mut last_sent;
-        match input.after_sequence {
-            Some(after) if after <= high_water && state.store.replays_from(after).unwrap_or(false) => {
-                // The log still reaches back to where the client was.
+        let resumed = match input.after_sequence {
+            Some(after) => {
+                let s = state.clone();
+                match tokio::task::spawn_blocking(move || s.store.shell_resume(after)).await {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(e)) => { yield Err(failure(e)); return; }
+                    Err(e) => { yield Err(failure(e)); return; }
+                }
+            }
+            None => None,
+        };
+        match (input.after_sequence, resumed) {
+            (Some(_), Some((high_water, events))) => {
+                state.diagnostics.inc(&state.diagnostics.shell_resumes);
+                // Single-transaction resume: deduplicate per aggregate so a busy
+                // history replays at most one item per changed thread/project.
                 let snap = match projects_snapshot_off_runtime(state.clone()).await { Ok(s) => s, Err(e) => { yield Err(failure(e)); return; } };
                 if let Some(item) = identity_item(snap) { yield Ok(item); }
-                match state.store.events_after(after, high_water) {
-                    Ok(events) => for e in &events {
-                        if let Some(item) = item_for_event(&state, e.sequence, &e.aggregate_kind, &e.aggregate_id, &e.event_type) { yield Ok(item); }
-                    },
+                let deduped = dedup_replay_heads(events);
+                let s = state.clone();
+                let items = match tokio::task::spawn_blocking(move || {
+                    let mut out = Vec::with_capacity(deduped.len());
+                    for e in &deduped {
+                        if let Some(item) = item_for_event(&s, e.sequence, &e.aggregate_kind, &e.aggregate_id, &e.event_type)? {
+                            out.push(item);
+                        }
+                    }
+                    Ok::<_, crate::store::StoreError>(out)
+                }).await {
+                    Ok(Ok(items)) => items,
+                    Ok(Err(e)) => { yield Err(failure(e)); return; }
                     Err(e) => { yield Err(failure(e)); return; }
+                };
+                for item in items {
+                    yield Ok(item);
                 }
                 last_sent = high_water;
             }
-            Some(_) if input.http_snapshot_fallback => {
+            (Some(_), None) if input.http_snapshot_fallback => {
                 yield Ok(ShellStreamItem::SnapshotRequired);
                 return;
             }
             _ => {
+                state
+                    .diagnostics
+                    .inc(&state.diagnostics.shell_full_snapshots);
                 let snap = match snapshot_off_runtime(state.clone()).await { Ok(s) => s, Err(e) => { yield Err(failure(e)); return; } };
                 last_sent = snap.snapshot_sequence;
                 for item in initial_items(snap) { yield Ok(item); }
@@ -286,7 +329,30 @@ fn shell_stream(
                 Ok(e) if e.sequence <= last_sent => {}
                 Ok(e) => {
                     last_sent = e.sequence;
-                    if let Some(item) = item_for_event(&state, e.sequence, &e.aggregate_kind, &e.aggregate_id, &e.event_type) {
+                    let s = state.clone();
+                    let event = e.clone();
+                    let item = match tokio::task::spawn_blocking(move || {
+                        item_for_event(&s, event.sequence, &event.aggregate_kind, &event.aggregate_id, &event.event_type)
+                    }).await {
+                        Ok(Ok(item)) => item,
+                        Ok(Err(err)) => {
+                            tracing::warn!(%err, sequence = e.sequence, "shell stream read failed; resyncing");
+                            match snapshot_off_runtime(state.clone()).await {
+                                Ok(snap) => {
+                                    last_sent = snap.snapshot_sequence;
+                                    sent.clear();
+                                    for item in initial_items(snap) { yield Ok(item); }
+                                }
+                                Err(snap_err) => {
+                                    yield Err(failure(snap_err));
+                                    return;
+                                }
+                            }
+                            continue;
+                        }
+                        Err(_) => continue,
+                    };
+                    if let Some(item) = item {
                         if let ShellStreamItem::ThreadUpdated { thread, .. } = &item {
                             // skipUnchangedThreadShells: drop identical shells (ignoring updatedAt) for 5s.
                             if let Some((previous, at)) = sent.get(&e.aggregate_id) {
@@ -298,10 +364,19 @@ fn shell_stream(
                     }
                 }
                 Err(RecvError::Lagged(_)) => {
-                    // Too slow to keep up: hand the client a fresh snapshot.
-                    if let Ok(snap) = snapshot_off_runtime(state.clone()).await {
-                        last_sent = snap.snapshot_sequence;
-                        for item in initial_items(snap) { yield Ok(item); }
+                    state.diagnostics.inc(&state.diagnostics.shell_lag_resyncs);
+                    state.diagnostics.record("shell", "lag_resync");
+                    // Too slow to keep up: hand the client a fresh snapshot and reset dedup state.
+                    match snapshot_off_runtime(state.clone()).await {
+                        Ok(snap) => {
+                            last_sent = snap.snapshot_sequence;
+                            sent.clear();
+                            for item in initial_items(snap) { yield Ok(item); }
+                        }
+                        Err(e) => {
+                            yield Err(failure(e));
+                            return;
+                        }
                     }
                 }
                 Err(RecvError::Closed) => return,
@@ -328,6 +403,10 @@ struct TurnDiffInput {
     from_turn_count: u64,
     #[serde(default, deserialize_with = "count_or_zero")]
     to_turn_count: u64,
+    #[serde(default)]
+    metadata_only: bool,
+    #[serde(default)]
+    file: Option<String>,
 }
 
 /// What a field that may hold anything was sent as: a `T`, or something else.
@@ -568,7 +647,37 @@ pub struct ProjectChanges {
     pinned: Option<bool>,
     #[serde(default, deserialize_with = "if_fits")]
     archived: Option<bool>,
+    /// Replaces the project's user tag ids (`TagDefinition.id`).
+    #[serde(default, deserialize_with = "list_if_list")]
+    tag_ids: Option<Vec<String>>,
 }
+
+/// Trims, validates and dedupes tag ids; empty when none remain.
+fn clean_tag_ids(ids: Vec<String>) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in ids {
+        let id = raw.trim();
+        if id.is_empty() || id.chars().count() > 64 || id.chars().any(char::is_control) {
+            continue;
+        }
+        if !out.iter().any(|held| held == id) {
+            out.push(id.to_owned());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+impl ProjectChanges {
+    /// Whether it changes what a bot's workspace takes from its bot.
+    fn moves_or_hides(&self) -> bool {
+        self.title.is_some()
+            || self.workspace_root.is_some()
+            || self.pinned.is_some()
+            || self.archived.is_some()
+    }
+}
+
+const BOTS_OWN: &str = "This is a bot's own folder. Change the bot instead.";
 
 /// Why `projects.mutate` changed nothing, as the client is told.
 #[derive(Debug, thiserror::Error, Serialize)]
@@ -633,6 +742,9 @@ pub fn apply_project_update(p: &mut ProjectShell, c: ProjectChanges) -> Result<(
             None
         };
     }
+    if let Some(ids) = c.tag_ids {
+        p.tag_ids = clean_tag_ids(ids);
+    }
     Ok(())
 }
 
@@ -666,6 +778,7 @@ async fn mutate(ctx: Arc<ConnCtx>, m: ProjectMutation) -> Result<ProjectRecord, 
             }
             let now = crate::time_fmt::iso_now();
             let shell = ProjectShell {
+                tag_ids: None,
                 id: project_id,
                 title,
                 has_custom_title: false,
@@ -679,6 +792,7 @@ async fn mutate(ctx: Arc<ConnCtx>, m: ProjectMutation) -> Result<ProjectRecord, 
                 scripts: vec![],
                 pinned_at: None,
                 archived_at: None,
+                bot_id: None,
                 created_at: now.clone(),
                 updated_at: now,
             };
@@ -699,6 +813,9 @@ async fn mutate(ctx: Arc<ConnCtx>, m: ProjectMutation) -> Result<ProjectRecord, 
                     let mut project = store.get_project(&project_id)?.ok_or_else(|| {
                         crate::store::StoreError::Invalid("Unknown project.".into())
                     })?;
+                    if project.bot_id.is_some() && changes.moves_or_hides() {
+                        return Err(crate::store::StoreError::Invalid(BOTS_OWN.into()));
+                    }
                     let reset_icon =
                         changes.project_icon == Some(None) && changes.favicon_path == Some(None);
                     apply_project_update(&mut project, changes)
@@ -720,9 +837,13 @@ async fn mutate(ctx: Arc<ConnCtx>, m: ProjectMutation) -> Result<ProjectRecord, 
                 .get_project(&project_id)
                 .map_err(|e| mutation_error(&command_id, e.to_string()))?
                 .ok_or_else(|| mutation_error(&command_id, "Unknown project."))?;
+            if project.bot_id.is_some() {
+                return Err(mutation_error(&command_id, BOTS_OWN));
+            }
             store
                 .delete_project(&project_id, Some(&command_id))
                 .map_err(|e| mutation_error(&command_id, e.to_string()))?;
+            crate::rpc::source_control::forget_clone(&project_id);
             if let Some(state) = crate::state::STATE.get() {
                 crate::agent_tools::forget_project(
                     &state.paths.userdata,
@@ -817,6 +938,8 @@ fn as_a_client_sent(mut input: Value) -> Value {
     if let Some(fields) = input.as_object_mut() {
         fields.remove("attended");
         fields.remove("startedByAgent");
+        fields.remove("planAllowed");
+        fields.remove("runOn");
         if attended
             && fields
                 .get("type")
@@ -928,12 +1051,14 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     .unary(
         "orchestration.getTurnDiff",
         |ctx: Arc<ConnCtx>, input: TurnDiffInput| async move {
-            crate::orchestration::checkpoints::turn_diff(
+            crate::orchestration::checkpoints::turn_diff_opts(
                 &ctx.state.store,
                 &input.thread_id,
                 input.from_turn_count,
                 input.to_turn_count,
                 DiffCall::TurnDiff,
+                input.metadata_only,
+                input.file.as_deref(),
             )
             .await
         },
@@ -941,12 +1066,14 @@ pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {
     .unary(
         "orchestration.getFullThreadDiff",
         |ctx: Arc<ConnCtx>, input: TurnDiffInput| async move {
-            crate::orchestration::checkpoints::turn_diff(
+            crate::orchestration::checkpoints::turn_diff_opts(
                 &ctx.state.store,
                 &input.thread_id,
                 0,
                 input.to_turn_count,
                 DiffCall::FullThreadDiff,
+                input.metadata_only,
+                input.file.as_deref(),
             )
             .await
         },
@@ -995,6 +1122,18 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+    #[test]
+    fn a_client_says_neither_what_a_plan_pays_for_nor_whose_account_does() {
+        let sent = serde_json::json!({ "type": "message.dispatch", "creationSource": "web",
+            "planAllowed": true, "runOn": { "instanceId": "other", "model": "m" }, "text": "hi" });
+        let kept = as_a_client_sent(sent);
+        assert_eq!(kept["text"], "hi");
+        assert!(
+            kept.get("planAllowed").is_none() && kept.get("runOn").is_none(),
+            "{kept}"
+        );
+    }
+
     #[test]
     fn only_the_server_says_whether_someone_attends_a_message() {
         let sent = |fields: Value| {
@@ -1220,7 +1359,7 @@ mod tests {
         apply_project_update(&mut p, changes(update(serde_json::json!({}))).unwrap()).unwrap();
         assert_eq!(p, project());
         // Not of their types: passed over, but a favicon path and an env mode that are no text are cleared.
-        let odd = serde_json::json!({ "title": 5, "workspaceRoot": 6, "autoPull": "yes", "faviconPath": 7, "defaultThreadEnvMode": 8, "scripts": "none", "pinned": null, "archived": 1 });
+        let odd = serde_json::json!({ "title": 5, "workspaceRoot": 6, "autoPull": "yes", "faviconPath": 7, "defaultThreadEnvMode": 8, "scripts": "none", "pinned": null, "archived": 1, "tagIds": "none" });
         apply_project_update(&mut p, changes(update(odd)).unwrap()).unwrap();
         let mut cleared = project();
         (cleared.favicon_path, cleared.default_thread_env_mode) = (None, None);
@@ -1233,7 +1372,8 @@ mod tests {
             { "id": "t", "name": "T", "command": "t", "icon": "a-new-icon", "runOnWorktreeCreate": true },
         ]);
         let named = serde_json::json!({ "title": "Calc", "workspaceRoot": "/x", "defaultModelSelection": selection, "autoPull": true, "projectIcon": icon,
-            "faviconPath": "b.png", "defaultThreadEnvMode": "local", "scripts": scripts, "pinned": true, "archived": true });
+            "faviconPath": "b.png", "defaultThreadEnvMode": "local", "scripts": scripts, "pinned": true, "archived": true,
+            "tagIds": [" tag-a ", "tag-b", "tag-a", ""] });
         apply_project_update(&mut p, changes(update(named)).unwrap()).unwrap();
         assert_eq!(
             (
@@ -1260,6 +1400,11 @@ mod tests {
         );
         assert_eq!(serde_json::json!(p.scripts), scripts);
         assert!(p.pinned_at.is_some() && p.archived_at.is_some());
+        assert_eq!(
+            p.tag_ids,
+            Some(vec!["tag-a".to_owned(), "tag-b".to_owned()]),
+            "tag ids are trimmed and deduplicated"
+        );
         // An icon of a kind this build does not know is kept whole; `null` clears.
         let unknown = serde_json::json!({ "kind": "sticker", "pack": "cats", "index": 3 });
         apply_project_update(&mut p, changes(update(serde_json::json!({ "projectIcon": unknown, "defaultModelSelection": null, "scripts": [], "pinned": false }))).unwrap()).unwrap();
@@ -1394,5 +1539,24 @@ mod tests {
             (read.text.as_str(), read.names, read.count),
             ("", vec!["x".to_owned(), "z".to_owned()], 2)
         );
+    }
+
+    #[test]
+    fn shell_replay_deduplicates_per_aggregate() {
+        let head = |seq: u64, kind: &str, id: &str| crate::store::EventHead {
+            sequence: seq,
+            aggregate_kind: kind.to_owned(),
+            aggregate_id: id.to_owned(),
+            event_type: format!("{kind}.updated"),
+        };
+        let deduped = dedup_replay_heads(vec![
+            head(1, "thread", "t1"),
+            head(2, "project", "p1"),
+            head(3, "thread", "t1"),
+            head(4, "thread", "t2"),
+            head(5, "project", "p1"),
+        ]);
+        let seqs: Vec<u64> = deduped.iter().map(|e| e.sequence).collect();
+        assert_eq!(seqs, vec![3, 4, 5]);
     }
 }

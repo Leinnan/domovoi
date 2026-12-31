@@ -220,6 +220,27 @@ async fn bring_back(orch: &Orchestrator, userdata: &Path, thread_id: &str) {
             tracing::warn!(%thread_id, "what was said in Claude Code was not brought back: {e}");
         }
     }
+    // Check the transcript tail for worktree changes made while in the terminal.
+    let transcript_path = held.transcript.clone();
+    if let Ok(Some(loc)) = tokio::task::spawn_blocking(move || {
+        agent_sessions::read_location_from_path(&transcript_path, agent_sessions::Source::Claude)
+    })
+    .await
+    {
+        let signal = if loc.explicit_state {
+            crate::workspace_identity::Signal::TranscriptState
+        } else {
+            crate::workspace_identity::Signal::TranscriptCwd
+        };
+        let _ = crate::workspace_identity::observe(
+            orch,
+            thread_id,
+            Path::new(&loc.cwd),
+            signal,
+            false,
+        )
+        .await;
+    }
     crate::util::locked(&HELD).remove(thread_id);
     save(userdata);
 }

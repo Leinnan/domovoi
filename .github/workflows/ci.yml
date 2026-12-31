@@ -45,7 +45,8 @@ jobs:
       - name: Tests (server, remote, model, domovoi-rpc)
         run: |
           cargo test --no-fail-fast \
-            -p domovoi-server -p domovoi-remote -p domovoi-model -p domovoi-rpc
+            -p domovoi-server -p domovoi-remote -p domovoi-model -p domovoi-rpc \
+            -p domovoi-sys -p domovoi-vcs -p domovoi-media -p domovoi-terminal -p domovoi-indexer -p domovoi-forge
       - name: Raven desktop client tests
         run: bash tools/raven/build.sh test
 
@@ -70,7 +71,7 @@ jobs:
       - name: Swift transcript delta conformance
         run: |
           brew install xcodegen
-          cargo install boltffi_cli --version 0.32.1 --locked
+          cargo install boltffi_cli --version 0.33.2 --locked
           just mac-transcript-test
 
   windows:
@@ -133,9 +134,9 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "ndk;$ANDROID_NDK_VERSION"
-      # The version the core's `boltffi` dependency is pinned to (apps/domovoi-core/Cargo.toml).
+      # The version the core's `boltffi` dependency is pinned to (crates/domovoi-ffi/Cargo.toml).
       - name: boltffi
-        run: cargo install boltffi_cli --version 0.32.1 --locked
+        run: cargo install boltffi_cli --version 0.33.2 --locked
       - name: Build (the core for x86_64, then the debug APK)
         run: just android-build x86_64
       # The screens are drawn from the core's views and compared with the

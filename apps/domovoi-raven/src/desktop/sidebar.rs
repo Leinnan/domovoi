@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use domovoi_core::Event;
-use domovoi_core::view::{ProjectIconView, SidebarView, ThreadRowView};
+use domovoi_core::companion::CompanionLook;
+use domovoi_core::view::{ProjectCloneRowView, ProjectIconView, SidebarView, ThreadRowView};
 use raven::*;
 
+use super::dialog::{Field, Prompt};
 use super::icons;
 use super::project_icons::{IconRequest, IconTile, ProjectIcons};
 use super::shortcuts;
@@ -21,7 +23,14 @@ enum Key {
     Heading(&'static str),
     Terminal(String),
     Status,
+    Suggestion(String, String, String),
+    SuggestHeading(String),
 }
+
+/// How far a row stands in from its heading.
+const INDENT: f32 = 10.0;
+/// Under its bot's name, past the picture.
+const BESIDE_BOT: f32 = 38.0;
 
 /// A small mark of a conversation's row: a glyph, a short text, or both.
 #[derive(Clone, PartialEq)]
@@ -42,6 +51,14 @@ fn marks(row: &ThreadRowView) -> Vec<Mark> {
             tip,
         })
     };
+    if let Some(from) = &row.from_bot {
+        marks.push(Mark {
+            glyph: Some("bot"),
+            text: from.origin_bot_name.clone(),
+            classes: "row-status",
+            tip: format!("From {}", from.origin_bot_name),
+        });
+    }
     if row.secret_pending {
         glyph(&mut marks, "key", "Needs a secret".into());
     }
@@ -79,11 +96,28 @@ fn marks(row: &ThreadRowView) -> Vec<Mark> {
     match (row.scheduled_task_count, row.scheduled_active) {
         (0, _) => {}
         (1, true) => glyph(&mut marks, "calendar-clock", "Scheduled task".into()),
-        (1, false) => glyph(&mut marks, "calendar-clock", "Scheduled task, paused".into()),
-        (count, _) => glyph(&mut marks, "calendar-clock", format!("{count} scheduled tasks")),
+        (1, false) => glyph(
+            &mut marks,
+            "calendar-clock",
+            "Scheduled task, paused".into(),
+        ),
+        (count, _) => glyph(
+            &mut marks,
+            "calendar-clock",
+            format!("{count} scheduled tasks"),
+        ),
     }
     if row.in_worktree {
-        glyph(&mut marks, "list-tree", "In its own worktree".into());
+        glyph(
+            &mut marks,
+            "list-tree",
+            row.worktree_tooltip
+                .clone()
+                .unwrap_or_else(|| "In its own worktree".into()),
+        );
+    }
+    if row.plan_ready && row.status_label != "Plan ready" {
+        glyph(&mut marks, "clipboard-list", "Plan ready".into());
     }
     if let Some(issue) = &row.issue_badge {
         marks.push(Mark {
@@ -91,6 +125,18 @@ fn marks(row: &ThreadRowView) -> Vec<Mark> {
             text: issue.clone(),
             classes: "row-status",
             tip: format!("Issue {issue}"),
+        });
+    }
+    for tag in &row.tags {
+        marks.push(Mark {
+            glyph: None,
+            text: tag.name.clone(),
+            classes: "row-status",
+            tip: if tag.inherited {
+                format!("#{} (from the project)", tag.name)
+            } else {
+                format!("#{}", tag.name)
+            },
         });
     }
     if !row.pull_request.is_empty() {
@@ -135,7 +181,66 @@ fn place(path: &str) -> String {
     }
 }
 
+/// What a row was last given. The same again leaves its widgets alone.
+struct Given {
+    title: String,
+    detail: String,
+    trailing: String,
+    semantic: Option<&'static str>,
+    has_icon: bool,
+    paused: bool,
+    count_badge: bool,
+    selected: bool,
+    expanded: Option<bool>,
+    unread: bool,
+    pinned: bool,
+    running: bool,
+    marks: Vec<Mark>,
+    tone: &'static str,
+}
+
+impl Given {
+    fn is(&self, row: &Row<'_>) -> bool {
+        self.title == row.title
+            && self.detail == row.detail
+            && self.trailing == row.trailing
+            && self.semantic == row.semantic
+            && self.has_icon == row.icon.is_some()
+            && self.paused == row.look.is_some_and(|(_, paused)| paused)
+            && self.count_badge == row.count_badge
+            && self.selected == row.selected
+            && self.expanded == row.expanded
+            && self.unread == row.unread
+            && self.pinned == row.pinned
+            && self.running == row.running
+            && self.marks == row.marks
+            && self.tone == row.tone
+    }
+
+    fn of(row: &Row<'_>) -> Self {
+        Self {
+            title: row.title.into(),
+            detail: row.detail.into(),
+            trailing: row.trailing.into(),
+            semantic: row.semantic,
+            has_icon: row.icon.is_some(),
+            paused: row.look.is_some_and(|(_, paused)| paused),
+            count_badge: row.count_badge,
+            selected: row.selected,
+            expanded: row.expanded,
+            unread: row.unread,
+            pinned: row.pinned,
+            running: row.running,
+            marks: row.marks.clone(),
+            tone: row.tone,
+        }
+    }
+}
+
 struct Entry {
+    given: Option<Given>,
+    /// The widths its title and detail were last shortened to.
+    fitted: Option<(f32, f32)>,
     root: Rid,
     button: Rid,
     title: Rid,
@@ -166,11 +271,14 @@ struct Row<'a> {
     detail: &'a str,
     semantic: Option<&'static str>,
     icon: Option<&'a ProjectIconView>,
+    /// A bot's picture and whether it is paused, in the icon's place.
+    look: Option<(&'a CompanionLook, bool)>,
     trailing: &'a str,
     count_badge: bool,
     selected: bool,
     expanded: Option<bool>,
-    indent: bool,
+    indent: f32,
+    top_gap: bool,
     action: Option<Action>,
     unread: bool,
     pinned: bool,
@@ -186,11 +294,13 @@ impl<'a> Row<'a> {
             detail: "",
             semantic: None,
             icon: None,
+            look: None,
             trailing: "",
             count_badge: false,
             selected: false,
             expanded: None,
-            indent: false,
+            indent: 0.0,
+            top_gap: false,
             action: None,
             unread: false,
             pinned: false,
@@ -209,6 +319,8 @@ pub struct Sidebar {
     list: Rid,
     empty: Rid,
     attention: Rid,
+    clones: Rid,
+    shown_clones: Vec<ProjectCloneRowView>,
     pub connection_panel: Rid,
     pub connection_status: Rid,
     entries: HashMap<Key, Entry>,
@@ -217,6 +329,20 @@ pub struct Sidebar {
     width: f32,
     dark: bool,
     searching: bool,
+    chips: Rid,
+    chip_signature: String,
+    /// Sort and Save, shown while searching.
+    tools: Rid,
+    tools_signature: String,
+    /// Visible while there are suggestions: the window's keys look for it.
+    suggesting: Rid,
+    /// The suggestion the arrow keys are on.
+    highlight: Option<usize>,
+    suggestions: Vec<(Action, String)>,
+    /// The `search_text_revision` the field last took.
+    text_revision: u32,
+    /// There is something for the clear button to clear besides the text.
+    clearable: bool,
 }
 
 impl Sidebar {
@@ -229,36 +355,13 @@ impl Sidebar {
         class(root, "sidebar");
         let stack = add(root, panel(R_WIDGET_VBOX, GAP));
 
-        // Primary New Thread action, full width at the top of the sidebar.
-        let new_thread = add(
-            stack,
-            empty_button(R_BUTTON_DEFAULT, actions, |_| Action::NewConversation),
-        );
-        class(new_thread, "btn-primary");
-        let shortcut = shortcuts::keys("⌘N");
+        // Search field with compact inline New thread action, reclaiming top chrome height.
+        let search_bar = add(stack, panel(R_WIDGET_HBOX, 6.0));
+        let search_field = card(search_bar, "search-field", 9.0, 4.0);
         unsafe {
-            let tip = string(&format!("New thread ({shortcut})"));
-            Rwidget_set_name(new_thread, c"sidebar-new".as_ptr());
-            Rwidget_set_tooltip(new_thread, tip.as_ptr());
-            Rwidget_set_accessible_name(new_thread, tip.as_ptr());
-        }
-        let inner = add(new_thread, panel(R_WIDGET_HBOX, 8.0));
-        let compose = icon(inner, "square-pen", 15.0);
-        let title = add(inner, label("New thread", 13.0, true));
-        let hint = add(inner, label(&shortcut, 11.0, false));
-        class(hint, "btn-primary-hint");
-        unsafe {
-            Rlabel_set_wrap(title, 0);
-            Rslot_set_fill(title, 1.0);
-            Rlabel_set_wrap(hint, 0);
-            Rslot_set_valign(compose, R_VALIGN_CENTER);
-            Rslot_set_valign(title, R_VALIGN_CENTER);
-            Rslot_set_valign(hint, R_VALIGN_CENTER);
-        }
-
-        // Rounded search field spanning the sidebar width below the button.
-        let search_field = card(stack, "search-field", 9.0, 4.0);
-        unsafe { Rslot_set_valign(search_field, R_VALIGN_CENTER) };
+            Rslot_set_fill(search_field, 1.0);
+            Rslot_set_valign(search_field, R_VALIGN_CENTER);
+        };
         let search_row = add(search_field, panel(R_WIDGET_HBOX, 6.0));
         let leading = icon(search_row, "search", 14.0);
         unsafe {
@@ -288,6 +391,30 @@ impl Sidebar {
             Rslot_set_valign(clear, R_VALIGN_CENTER);
         }
         visible(clear, false);
+        // Chips of the active search query (default query chips, committed filters).
+        let chips = add(stack, unsafe { Rwidget_create(R_WIDGET_WRAP_BOX) });
+        unsafe { Rpanel_set_spacing(chips, 4.0) };
+        name(chips, "sidebar-search-chips");
+        visible(chips, false);
+        let tools = add(stack, panel(R_WIDGET_HBOX, 6.0));
+        name(tools, "sidebar-search-tools");
+        visible(tools, false);
+        let suggesting = add(stack, panel(R_WIDGET_HBOX, 0.0));
+        name(suggesting, "sidebar-suggesting");
+        visible(suggesting, false);
+        let shortcut = shortcuts::keys("⌘N");
+        let new_tip = format!("New thread ({shortcut})");
+        icon_button(
+            search_bar,
+            "sidebar-new",
+            "square-pen",
+            30.0,
+            30.0,
+            actions,
+            Action::NewConversation,
+            &new_tip,
+            "btn-primary",
+        );
 
         // Quick navigation strip (Issues & Pull Requests) matching macOS.
         let nav_row = add(stack, panel(R_WIDGET_HBOX, 6.0));
@@ -328,6 +455,30 @@ impl Sidebar {
 
         icon_button(
             nav_row,
+            "sidebar-nav-bots",
+            "bot",
+            28.0,
+            28.0,
+            actions,
+            Action::OpenPane(super::workspace::Pane::Bots),
+            "Bots",
+            "icon-btn",
+        );
+
+        icon_button(
+            nav_row,
+            "sidebar-nav-limits",
+            "clock",
+            28.0,
+            28.0,
+            actions,
+            Action::OpenPane(super::workspace::Pane::Limits),
+            "Limits",
+            "icon-btn",
+        );
+
+        icon_button(
+            nav_row,
             "sidebar-nav-usage",
             "bar-chart",
             28.0,
@@ -348,13 +499,17 @@ impl Sidebar {
         visible(attention, false);
 
         let scroll = fill(stack, unsafe { Rwidget_create(R_WIDGET_SCROLL_BOX) });
-        let content = add(scroll, panel(R_WIDGET_VBOX, 6.0));
-        let list = add(content, panel(R_WIDGET_VBOX, 6.0));
+        let content = add(scroll, panel(R_WIDGET_VBOX, 2.0));
+        let list = add(content, panel(R_WIDGET_VBOX, 2.0));
         let empty = add(content, label("No conversations", 13.0, false));
         class(empty, "muted");
         unsafe { Rwidget_set_name(empty, c"sidebar-empty".as_ptr()) };
         padding(empty, GAP, GAP);
         visible(empty, false);
+
+        let clones = add(stack, panel(R_WIDGET_VBOX, 6.0));
+        unsafe { Rwidget_set_name(clones, c"sidebar-clones".as_ptr()) };
+        visible(clones, false);
 
         let connection_panel = add(stack, panel(R_WIDGET_VBOX, 6.0));
         unsafe { Rwidget_set_name(connection_panel, c"sidebar-connection-panel".as_ptr()) };
@@ -416,6 +571,8 @@ impl Sidebar {
             list,
             empty,
             attention,
+            clones,
+            shown_clones: Vec::new(),
             connection_panel,
             connection_status,
             entries: HashMap::new(),
@@ -424,6 +581,15 @@ impl Sidebar {
             width: 0.0,
             dark: false,
             searching: false,
+            chips,
+            chip_signature: String::new(),
+            tools,
+            tools_signature: String::new(),
+            suggesting,
+            highlight: None,
+            suggestions: Vec::new(),
+            text_revision: 0,
+            clearable: false,
         }
     }
 
@@ -446,18 +612,16 @@ impl Sidebar {
         // change invalidates Raven's layout for the list.
         let widths: Vec<_> = self
             .entries
-            .iter()
-            .map(|(key, entry)| {
-                (
-                    key,
-                    entry,
-                    width(entry.title),
-                    width(entry.detail),
-                    width(entry.trailing),
-                )
+            .iter_mut()
+            .filter_map(|(key, entry)| {
+                let widths = (width(entry.title), width(entry.detail));
+                (entry.fitted != Some(widths)).then(|| {
+                    entry.fitted = Some(widths);
+                    (key, entry, widths.0, widths.1)
+                })
             })
             .collect();
-        for (key, entry, title, detail, trailing) in widths {
+        for (key, entry, title, detail) in widths {
             let heading = is_heading(key);
             fit_label(
                 entry.title,
@@ -467,12 +631,35 @@ impl Sidebar {
                 title,
             );
             fit_label(entry.detail, &entry.full_detail, 11.0, false, detail);
-            let _ = trailing;
         }
     }
 
     pub fn refresh_clear(&self) {
-        visible(self.clear, !input_text(self.search).is_empty());
+        visible(
+            self.clear,
+            self.clearable || !input_text(self.search).is_empty(),
+        );
+    }
+
+    /// Moves the highlight through the suggestions; true when it moved.
+    pub fn move_highlight(&mut self, delta: i32) -> bool {
+        let count = self.suggestions.len() as i32;
+        if count == 0 {
+            return false;
+        }
+        let next = match self.highlight {
+            Some(at) => (at as i32 + delta).rem_euclid(count),
+            None if delta > 0 => 0,
+            None => count - 1,
+        };
+        self.highlight = Some(next as usize);
+        true
+    }
+
+    /// What Enter (or Tab, which takes the first) does to the suggestions.
+    pub fn highlighted(&self, first: bool) -> Option<Action> {
+        let at = self.highlight.or_else(|| first.then_some(0))?;
+        self.suggestions.get(at).map(|(action, _)| action.clone())
     }
 
     pub fn prefetch_icons(&mut self, send: impl FnMut(IconRequest<'_>) -> bool) {
@@ -498,11 +685,215 @@ impl Sidebar {
         self.icons.reconcile(sources.iter());
     }
 
+    /// The repositories still being cloned, and those that did not finish.
+    pub fn show_clones(&mut self, clones: &[ProjectCloneRowView], actions: &Actions) {
+        if clones == self.shown_clones {
+            return;
+        }
+        self.shown_clones = clones.to_vec();
+        unsafe { Rwidget_clear_children(self.clones) };
+        visible(self.clones, !clones.is_empty());
+        for clone in clones {
+            let rows = add(self.clones, panel(R_WIDGET_VBOX, 2.0));
+            class(add(rows, label(&clone.name, 13.0, false)), "row-title");
+            note(rows, &clone.status, "row-detail");
+            if !clone.detail.is_empty() {
+                note(rows, &clone.detail, "row-detail");
+            }
+            if !clone.error.is_empty() {
+                note(rows, &clone.error, "muted");
+            }
+            let buttons = add(rows, panel(R_WIDGET_HBOX, 6.0));
+            let offered: &[(&str, &str)] = if clone.running {
+                &[("Cancel", "cancel")]
+            } else {
+                &[("Retry", "retry"), ("Remove", "remove")]
+            };
+            for (text, action) in offered {
+                let intent = Action::core(Event::ProjectClone {
+                    action: (*action).into(),
+                    value: clone.project_id.clone(),
+                });
+                class(
+                    add(buttons, button(text, R_BUTTON_DEFAULT, actions, intent)),
+                    "btn-secondary",
+                );
+            }
+        }
+    }
+
+    /// The search chips: click one to remove it, right-click to exclude it.
+    fn sync_chips(&mut self, view: &SidebarView, actions: &Actions) {
+        let signature: String = view
+            .search_chips
+            .iter()
+            .map(|chip| {
+                format!(
+                    "{}|{}|{}|{}|{}",
+                    chip.token, chip.label, chip.color, chip.is_default as u8, chip.detail
+                )
+            })
+            .chain([view.default_modified.to_string()])
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
+        if signature == self.chip_signature {
+            return;
+        }
+        self.chip_signature = signature;
+        unsafe { Rwidget_clear_children(self.chips) };
+        visible(
+            self.chips,
+            !view.search_chips.is_empty() || view.default_modified,
+        );
+        for (index, chip) in view.search_chips.iter().enumerate() {
+            let text = if chip.label.is_empty() {
+                &chip.token
+            } else {
+                &chip.label
+            };
+            let line = add(self.chips, panel(R_WIDGET_HBOX, 2.0));
+            name(line, &format!("search-chip:{index}"));
+            if !chip.color.is_empty() {
+                swatch(line, &chip.color);
+            }
+            let button = add(
+                line,
+                button(
+                    text,
+                    R_BUTTON_FLAT,
+                    actions,
+                    Action::core(Event::RemoveSearchChip {
+                        index: index as u32,
+                    }),
+                ),
+            );
+            class(
+                button,
+                if chip.is_default {
+                    "chip chip-quiet"
+                } else {
+                    "chip"
+                },
+            );
+            let tip = if chip.detail.is_empty() {
+                format!("{} · click to remove", chip.token)
+            } else {
+                format!("{} · {} · click to remove", chip.token, chip.detail)
+            };
+            unsafe { Rwidget_set_tooltip(button, string(&tip).as_ptr()) };
+        }
+        if view.default_modified {
+            let restore = add(
+                self.chips,
+                button(
+                    "Restore default",
+                    R_BUTTON_FLAT,
+                    actions,
+                    Action::core(Event::RestoreSearchDefault),
+                ),
+            );
+            class(restore, "chip chip-quiet");
+        }
+    }
+
+    fn sync_tools(&mut self, view: &SidebarView, actions: &Actions) {
+        let signature = format!("{} {}", view.search_active, view.search_sort);
+        if signature == self.tools_signature {
+            return;
+        }
+        self.tools_signature = signature;
+        unsafe { Rwidget_clear_children(self.tools) };
+        visible(self.tools, view.search_active);
+        if !view.search_active {
+            return;
+        }
+        let sorts = [
+            ("recent", "Recent activity"),
+            ("created", "Created"),
+            ("title", "Title"),
+            ("status", "Status"),
+        ];
+        let current = sorts
+            .iter()
+            .find(|(value, _)| *value == view.search_sort)
+            .map_or("Recent activity", |(_, label)| label);
+        let entries = sorts
+            .iter()
+            .map(|(value, label)| {
+                (
+                    (*label).to_owned(),
+                    Action::core(Event::SetSearchSort {
+                        sort: (*value).into(),
+                    }),
+                )
+            })
+            .collect();
+        menu_chip(self.tools, &format!("Sort: {current}"), actions, entries);
+        let save = add(
+            self.tools,
+            button(
+                "Save search…",
+                R_BUTTON_FLAT,
+                actions,
+                Action::Prompt(Box::new(Prompt::new(
+                    "Save search",
+                    "Save",
+                    vec![Field::text("Name (optional)", "")],
+                    |answers| {
+                        Some(Event::SaveSearch {
+                            name: answers[0].trim().to_owned(),
+                        })
+                    },
+                ))),
+            ),
+        );
+        class(save, "chip");
+    }
+
     pub fn update(&mut self, view: &SidebarView, switched: bool, dark: bool, actions: &Actions) {
-        let query = view.search_query.trim().to_lowercase();
-        let searching = !query.is_empty();
+        let searching = view.search_active;
         let reset_scroll = switched || searching != self.searching;
         self.searching = searching;
+        // The search layout also shows the quick switcher of an empty field.
+        let searching_or_asking = searching || !view.search_suggestions.is_empty();
+        self.sync_chips(view, actions);
+        self.sync_tools(view, actions);
+        self.clearable = view.default_modified
+            || !view.search_text.is_empty()
+            || view.search_chips.iter().any(|chip| !chip.is_default);
+        visible(self.suggesting, !view.search_suggestions.is_empty());
+        let offered: Vec<(Action, String)> = view
+            .search_suggestions
+            .iter()
+            .map(|suggestion| {
+                let action = match suggestion.kind.as_str() {
+                    "recent" => Action::core(Event::RunRecentSearch {
+                        query: suggestion.value.clone(),
+                    }),
+                    "saved" => Action::core(Event::RunSavedSearch {
+                        id: suggestion.value.clone(),
+                    }),
+                    _ => Action::core(Event::AcceptSearchSuggestion {
+                        token: suggestion.token.clone(),
+                    }),
+                };
+                (
+                    action,
+                    format!(
+                        "{}\u{1f}{}\u{1f}{}",
+                        suggestion.kind, suggestion.value, suggestion.label
+                    ),
+                )
+            })
+            .collect();
+        if !offered
+            .iter()
+            .map(|(_, key)| key)
+            .eq(self.suggestions.iter().map(|(_, key)| key))
+        {
+            self.highlight = None;
+        }
+        self.suggestions = offered;
         let old_offset = offset(self.scroll);
         let top = rect(self.scroll).0;
         let anchor = self.order.iter().find_map(|key| {
@@ -513,13 +904,11 @@ impl Sidebar {
             unsafe { Rwidget_clear_children(self.list) };
             self.entries.clear();
             self.order.clear();
-            set_input(self.search, &view.search_query);
-        } else if unsafe { Rwindow_get_focused_widget(Rwidget_get_window(self.search)) }
-            != self.search
-            && input_text(self.search) != view.search_query
-        {
-            set_input(self.search, &view.search_query);
+            set_input(self.search, &view.search_text);
+        } else if self.text_revision != view.search_text_revision {
+            set_input(self.search, &view.search_text);
         }
+        self.text_revision = view.search_text_revision;
         self.refresh_clear();
         unsafe {
             Rbutton_set_text(
@@ -537,12 +926,13 @@ impl Sidebar {
         let mut dirty = false;
         let mut put = |key: Key, row: Row<'_>| {
             let heading = is_heading(&key);
+            let top_gap = row.top_gap && !order.is_empty();
             let entry = self.entries.entry(key.clone()).or_insert_with(|| {
                 dirty = true;
                 let root = unsafe { Rwidget_create(R_WIDGET_BORDER) };
                 class(root, "sidebar-row");
                 unsafe {
-                    Rslot_set_padding(root, if row.indent { 10.0 } else { 0.0 }, 0.0, 0.0, 0.0);
+                    Rslot_set_padding(root, row.indent, if top_gap { 8.0 } else { 0.0 }, 0.0, 0.0);
                     match &key {
                         Key::Thread(_, id) => {
                             Rwidget_set_name(root, string(&format!("thread-menu:{id}")).as_ptr())
@@ -554,6 +944,14 @@ impl Sidebar {
                             Rwidget_set_name(root, string(&format!("terminal-menu:{id}")).as_ptr())
                         }
                         Key::Status => Rwidget_set_name(root, c"sidebar-search-pending".as_ptr()),
+                        Key::Suggestion(kind, value, _) if kind == "saved" => Rwidget_set_name(
+                            root,
+                            string(&format!("search-saved:{value}")).as_ptr(),
+                        ),
+                        Key::Suggestion(kind, value, _) if kind == "recent" => Rwidget_set_name(
+                            root,
+                            string(&format!("search-recent:{value}")).as_ptr(),
+                        ),
                         _ => {}
                     }
                 }
@@ -575,7 +973,7 @@ impl Sidebar {
                     }
                     add(hit, panel(R_WIDGET_HBOX, 8.0))
                 } else {
-                    unsafe { Rborder_set_padding(root, 8.0, 4.0, 8.0, 4.0) };
+                    unsafe { Rborder_set_padding(root, 8.0, 5.0, 8.0, 5.0) };
                     add(root, panel(R_WIDGET_HBOX, 8.0))
                 };
                 let left = fill(controls, panel(R_WIDGET_HBOX, 4.0));
@@ -663,6 +1061,8 @@ impl Sidebar {
                 visible(badge, false);
                 visible(right, false);
                 Entry {
+                    given: None,
+                    fitted: None,
                     root,
                     button,
                     title,
@@ -688,6 +1088,18 @@ impl Sidebar {
                     trailing_classes: "row-status".into(),
                 }
             });
+            match row.look {
+                Some((look, paused)) => entry.icon.show_bot(look, paused, dark),
+                None => entry.icon.update(row.icon, dark, &mut self.icons),
+            }
+            if entry.given.as_ref().is_some_and(|given| given.is(&row)) {
+                order.push(key);
+                return;
+            }
+            entry.given = Some(Given::of(&row));
+            // The full texts go back in below, to be shortened by `layout`.
+            entry.fitted = None;
+            dirty = true;
             unsafe {
                 let description = [
                     row.selected.then_some("Selected"),
@@ -738,6 +1150,8 @@ impl Sidebar {
                 "row-status row-status-failed".to_owned()
             } else if row.tone == "plan" {
                 "row-status row-status-plan".to_owned()
+            } else if row.tone == "caution" {
+                "row-status row-status-caution".to_owned()
             } else {
                 "row-status".to_owned()
             };
@@ -757,38 +1171,38 @@ impl Sidebar {
                 dirty = true;
             }
             if let Some(expanded) = row.expanded {
-                unsafe {
-                    Rimage_set_texture(
-                        entry.chevron,
-                        icons::texture(if expanded {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        }),
-                    );
-                }
+                set_icon(
+                    entry.chevron,
+                    icons::texture(if expanded {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    }),
+                );
                 visible(entry.chevron, true);
             } else {
                 visible(entry.chevron, false);
             }
             if let Some(name) = row.semantic {
-                unsafe { Rimage_set_texture(entry.semantic, icons::texture(name)) };
+                set_icon(entry.semantic, icons::texture(name));
                 visible(entry.semantic, true);
             } else {
                 visible(entry.semantic, false);
             }
-            if entry.icon.source().is_some() != row.icon.is_some() {
-                dirty = true;
-            }
-            entry.icon.update(row.icon, dark, &mut self.icons);
             set_label(entry.title, row.title);
             set_label(entry.detail, row.detail);
             visible(entry.detail, !row.detail.is_empty() && !row.count_badge);
             if row.count_badge {
                 set_label(entry.badge_label, row.trailing);
                 visible(entry.badge, !row.trailing.is_empty());
-                visible(entry.right, false);
+                // A project header carries only its pin beside the count.
+                visible(entry.right, row.pinned);
+                visible(entry.trailing, false);
+                visible(entry.pin, row.pinned);
+                visible(entry.unread, false);
+                visible(entry.running, false);
             } else {
+                visible(entry.right, true);
                 visible(entry.badge, false);
                 set_label(entry.trailing, row.trailing);
                 visible(entry.trailing, !row.trailing.is_empty());
@@ -830,13 +1244,14 @@ impl Sidebar {
         macro_rules! thread {
             ($group:expr, $row:expr, $project:expr) => {{
                 let row: &ThreadRowView = $row;
+                let group_kind: &str = $group;
                 let mut spec = Row::new(if row.title.is_empty() {
                     "Untitled conversation"
                 } else {
                     &row.title
                 });
                 let mut parts: Vec<&str> = Vec::new();
-                if !row.project_title.is_empty() {
+                if $project && !row.project_title.is_empty() {
                     parts.push(&row.project_title);
                 }
                 if !row.model_label.is_empty() {
@@ -849,7 +1264,15 @@ impl Sidebar {
                 }
                 let detail = parts.join(" · ");
                 spec.detail = &detail;
-                let badge = if row.plan_ready {
+                let badge = if group_kind == "plan-ready" && row.status_label == "Plan ready" {
+                    &row.age
+                } else if group_kind == "running"
+                    && row.status == "working"
+                    && !row.plan_mode
+                    && let Some(elapsed) = row.status_label.strip_prefix("Working ")
+                {
+                    elapsed
+                } else if row.plan_ready && row.status_label == "Plan ready" {
                     "Plan ready"
                 } else if !row.status_label.is_empty() {
                     &row.status_label
@@ -858,7 +1281,18 @@ impl Sidebar {
                 };
                 spec.trailing = badge;
                 spec.marks = marks(row);
-                spec.tone = if row.plan_ready || (row.plan_mode && row.status == "working") {
+                spec.tone = if row.waiting_child_count > 0
+                    && row.status != "approval"
+                    && row.status_label == "Input needed"
+                {
+                    "caution"
+                } else if row.status == "approval" {
+                    "caution"
+                } else if (row.plan_ready
+                    && row.status_label == "Plan ready"
+                    && group_kind != "plan-ready")
+                    || (row.plan_mode && row.status == "working")
+                {
                     "plan"
                 } else if row.status == "failed"
                     || row.status_label.eq_ignore_ascii_case("failed")
@@ -869,10 +1303,30 @@ impl Sidebar {
                     ""
                 };
                 spec.icon = $project.then_some(&row.project_icon);
+                spec.indent = INDENT;
+                if let Some(bot) = &row.bot {
+                    spec.icon = None;
+                    if bot.beside_chat {
+                        spec.indent = BESIDE_BOT;
+                    } else {
+                        spec.look = Some((&bot.bot_look, bot.bot_paused));
+                    }
+                    spec.detail = &bot.live_line;
+                    spec.trailing = &row.age;
+                    spec.marks.clear();
+                    spec.tone = if bot.live_tone == "failed" {
+                        "failed"
+                    } else {
+                        ""
+                    };
+                }
                 spec.selected = view.selected_thread_id.as_deref() == Some(&row.id);
-                spec.indent = true;
                 spec.pinned = row.pinned;
-                spec.unread = row.unread;
+                spec.unread = row.unread
+                    || row
+                        .bot
+                        .as_ref()
+                        .is_some_and(|bot| bot.live_tone == "needs_you");
                 spec.running = row.status == "working";
                 spec.action = Some(Action::core(Event::SelectThread {
                     thread_id: row.id.clone(),
@@ -897,7 +1351,7 @@ impl Sidebar {
                 let mut row = Row::new(terminal.title.as_deref().unwrap_or(&terminal.label));
                 row.detail = &place;
                 row.trailing = status;
-                row.indent = true;
+                row.indent = INDENT;
                 row.action = Some(Action::OpenTerminal {
                     thread_id: terminal.thread_id.clone(),
                     terminal_id: terminal.terminal_id.clone(),
@@ -953,49 +1407,139 @@ impl Sidebar {
                 &hit.title
             });
             row.detail = &detail;
-            row.icon = Some(
-                listed_icons
-                    .get(hit.thread_id.as_str())
-                    .copied()
-                    .unwrap_or(&message_icon),
-            );
-            row.indent = true;
+            match &hit.hit_look {
+                Some(look) => row.look = Some((look, false)),
+                None => {
+                    row.icon = Some(
+                        listed_icons
+                            .get(hit.thread_id.as_str())
+                            .copied()
+                            .unwrap_or(&message_icon),
+                    );
+                }
+            }
+            row.indent = INDENT;
             row.action = Some(Action::core(Event::SelectThread {
                 thread_id: hit.thread_id.clone(),
             }));
             put(Key::Search(index, hit.thread_id.clone()), row);
         }
-        if searching {
-            let mut seen = HashSet::new();
-            let rows = if view.grouping == "project" {
-                view.projects
-                    .iter()
-                    .flat_map(|project| project.threads.iter().chain(&project.earlier))
-                    .chain(&view.settled)
-                    .chain(&view.snoozed)
-                    .collect::<Vec<_>>()
-            } else {
-                view.sections
-                    .iter()
-                    .flat_map(|section| &section.rows)
-                    .collect::<Vec<_>>()
-            };
-            for row in rows
-                .into_iter()
-                .filter(|row| row.title.to_lowercase().contains(&query) && seen.insert(&row.id))
-            {
-                if conversations == 0 {
-                    let mut heading = Row::new("Conversations");
-                    heading.semantic = Some("message-square");
-                    put(Key::Heading("conversations"), heading);
+        if searching_or_asking {
+            let mut section_name: Option<&str> = None;
+            for (index, suggestion) in view.search_suggestions.iter().enumerate() {
+                if section_name != Some(suggestion.section.as_str()) {
+                    section_name = Some(suggestion.section.as_str());
+                    let mut heading = Row::new(&suggestion.section);
+                    heading.semantic = Some("search");
+                    put(Key::SuggestHeading(suggestion.section.clone()), heading);
                 }
-                thread!("search", row, true);
+                let mut row = Row::new(&suggestion.label);
+                row.detail = &suggestion.detail;
+                row.semantic = Some(match suggestion.kind.as_str() {
+                    "tag" => "tag",
+                    "saved" => "star",
+                    "recent" => "clock",
+                    "key" => "command",
+                    _ => "search",
+                });
+                row.indent = INDENT;
+                row.selected = self.highlight == Some(index);
+                row.action = self
+                    .suggestions
+                    .get(index)
+                    .map(|(action, _)| action.clone());
+                put(
+                    Key::Suggestion(
+                        suggestion.kind.clone(),
+                        suggestion.value.clone(),
+                        suggestion.label.clone(),
+                    ),
+                    row,
+                );
             }
-        } else if view.grouping == "project" {
-            for project in &view.projects {
+            if view
+                .search_suggestions
+                .iter()
+                .any(|suggestion| suggestion.kind == "recent")
+            {
+                let mut row = Row::new("Clear recent searches");
+                row.semantic = Some("x");
+                row.indent = INDENT;
+                row.action = Some(Action::core(Event::ClearRecentSearches));
+                put(Key::Heading("clear-recents"), row);
+            }
+            if !view.search_rows.is_empty() {
+                let mut heading = Row::new("Results");
+                heading.semantic = Some("message-square");
+                put(Key::Heading("search-results"), heading);
+                for row in &view.search_rows {
+                    thread!("search", row, true);
+                }
+            }
+            let more = format!("Show all ({} more)", view.search_hidden_count);
+            if view.search_hidden_count > 0 {
+                let mut row = Row::new(&more);
+                row.indent = INDENT;
+                row.action = Some(Action::core(Event::ShowAllSearchResults));
+                put(Key::Heading("search-more"), row);
+            }
+            if !view.search_notice.is_empty() {
+                let mut row = Row::new(&view.search_notice);
+                row.semantic = Some("search");
+                put(Key::Heading("search-notice"), row);
+            }
+        } else {
+            // By status: every core section in order. By project: active trays
+            // (Bots, Needs You, Plan Ready, Running) above Projects, Snoozed below.
+            for section in view
+                .sections
+                .iter()
+                .filter(|section| view.grouping != "project" || section.kind != "snoozed")
+            {
+                let count = format_count(section.count);
+                let mut row = Row::new(&section.title);
+                row.semantic = Some(section_icon(&section.kind, &section.title));
+                row.expanded = Some(section.expanded);
+                row.top_gap = true;
+                row.trailing = &count;
+                row.count_badge = true;
+                row.action = Some(Action::core(Event::ToggleSection {
+                    section: section.kind.clone(),
+                }));
+                put(Key::Section(section.kind.clone()), row);
+                for thread in &section.rows {
+                    thread!(section.kind.as_str(), thread, true);
+                }
+                if section.expanded && section.kind == "bots" {
+                    let mut row = Row::new("New bot…");
+                    row.semantic = Some("plus");
+                    row.indent = INDENT;
+                    row.action = Some(Action::core(Event::Bots {
+                        action: domovoi_core::bots::BotAction::OpenForm { id: String::new() },
+                    }));
+                    put(Key::Heading("new-bot"), row);
+                }
+                if section.expanded && section.hidden_count > 0 {
+                    let mut row = Row::new("Show more");
+                    row.indent = INDENT;
+                    row.action = Some(Action::core(Event::ShowAllInSection {
+                        section: section.kind.clone(),
+                    }));
+                    put(Key::MoreSection(section.kind.clone()), row);
+                }
+            }
+            for project in view.projects.iter().filter(|_| view.grouping == "project") {
                 let expanded = project.expanded;
-                let mut row = Row::new(&project.title);
+                let hidden_title;
+                let mut row = Row::new(if project.hidden {
+                    hidden_title = format!("{} (hidden)", project.title);
+                    &hidden_title
+                } else {
+                    &project.title
+                });
+                row.pinned = project.pinned;
                 row.expanded = Some(expanded);
+                row.top_gap = true;
                 row.icon = Some(&project.icon);
                 let count = format_count(
                     project.threads.len() as u32 + project.hidden_count + project.earlier_count,
@@ -1014,7 +1558,7 @@ impl Sidebar {
                         || project.earlier_count > project.earlier.len() as u32
                     {
                         let mut row = Row::new("Show more");
-                        row.indent = true;
+                        row.indent = INDENT;
                         row.action = Some(Action::core(Event::ShowAllThreads {
                             project_id: project.id.clone(),
                         }));
@@ -1022,47 +1566,41 @@ impl Sidebar {
                     }
                 }
             }
-            for (key, title, semantic, rows) in [
-                ("settled", "Settled", "circle-check", &view.settled),
-                ("snoozed", "Snoozed", "clock", &view.snoozed),
-            ] {
-                if !rows.is_empty() {
-                    let mut heading = Row::new(title);
-                    heading.semantic = Some(semantic);
-                    put(Key::Section(key.into()), heading);
-                    for row in rows {
-                        thread!(key, row, true);
+            if view.grouping == "project" {
+                for section in view.sections.iter().filter(|s| s.kind == "snoozed") {
+                    let count = format_count(section.count);
+                    let mut row = Row::new(&section.title);
+                    row.semantic = Some(section_icon(&section.kind, &section.title));
+                    row.expanded = Some(section.expanded);
+                    row.top_gap = true;
+                    row.trailing = &count;
+                    row.count_badge = true;
+                    row.action = Some(Action::core(Event::ToggleSection {
+                        section: section.kind.clone(),
+                    }));
+                    put(Key::Section(section.kind.clone()), row);
+                    for thread in &section.rows {
+                        thread!(section.kind.as_str(), thread, true);
+                    }
+                    if section.expanded && section.hidden_count > 0 {
+                        let mut row = Row::new("Show more");
+                        row.indent = INDENT;
+                        row.action = Some(Action::core(Event::ShowAllInSection {
+                            section: section.kind.clone(),
+                        }));
+                        put(Key::MoreSection(section.kind.clone()), row);
                     }
                 }
             }
-        } else {
-            for section in &view.sections {
-                let count = format_count(section.count);
-                let mut row = Row::new(&section.title);
-                row.semantic = Some(section_icon(&section.kind, &section.title));
-                row.expanded = Some(section.expanded);
-                row.trailing = &count;
-                row.count_badge = true;
-                row.action = Some(Action::core(Event::ToggleSection {
-                    section: section.kind.clone(),
-                }));
-                put(Key::Section(section.kind.clone()), row);
-                for thread in &section.rows {
-                    thread!(section.kind.as_str(), thread, true);
-                }
-                if section.expanded && section.hidden_count > 0 {
-                    let mut row = Row::new("Show more");
-                    row.indent = true;
-                    row.action = Some(Action::core(Event::ShowAllInSection {
-                        section: section.kind.clone(),
-                    }));
-                    put(Key::MoreSection(section.kind.clone()), row);
-                }
-            }
         }
+        let by_default = view.search_chips.iter().any(|chip| chip.is_default);
         set_label(
             self.empty,
-            if searching {
+            if searching && view.searching {
+                "Searching…"
+            } else if searching && by_default {
+                "No matches. The default query may hide some."
+            } else if searching {
                 "No matches"
             } else {
                 "No conversations"
@@ -1071,7 +1609,7 @@ impl Sidebar {
         visible(
             self.empty,
             if searching {
-                !show_messages && conversations == 0
+                !show_messages && conversations == 0 && view.search_suggestions.is_empty()
             } else {
                 order.is_empty()
             },
@@ -1135,12 +1673,18 @@ fn is_heading(key: &Key) -> bool {
 
 fn section_icon(kind: &str, title: &str) -> &'static str {
     match kind.to_ascii_lowercase().as_str() {
+        "bots" => "bot",
         "inbox" => "inbox",
+        "needs-you" => "bell",
+        "plan-ready" => "clipboard-list",
         "running" => "loader",
+        "snoozed" => "clock",
         "inactive" => "archive",
         "archived" => "archive",
         _ => match title.to_ascii_lowercase().as_str() {
             "inbox" => "inbox",
+            "needs you" => "bell",
+            "plan ready" => "clipboard-list",
             "running" => "loader",
             "inactive" | "archived" => "archive",
             "settled" => "circle-check",

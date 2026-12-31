@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 # Stand-in for the GitHub CLI in the `issues-*` RPC groups: answers the commands
-# domovoi-server's issue tracker runs (`apps/server/src/rpc/issues/github.rs`) from
+# domovoi-server's issue tracker runs (`crates/domovoi-forge/src/issues/github.rs`) from
 # the repositories described in `$DIR/gh-data/repos/<owner>_<name>.json`, in the
 # shapes GitHub's GraphQL and REST APIs answer with.
 #

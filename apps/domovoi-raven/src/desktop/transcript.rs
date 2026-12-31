@@ -4,19 +4,23 @@ use std::sync::Arc;
 use std::{cell::RefCell, rc::Rc};
 
 use domovoi_core::Event;
+use domovoi_core::companion::CompanionLook;
 use domovoi_core::view::{
     DiagramView, DiffFileView, ImageView, ItemView, MarkdownBlock, MarkdownRun, ThreadPageView,
 };
 use domovoi_raven::{Changes, markdown, transcript_text};
-use jiff::{Timestamp, tz::TimeZone};
+use jiff::Timestamp;
 use raven::*;
 
+use super::chat_metrics as metrics;
 use super::dialog::{Field, Prompt};
 use super::gallery::Density;
 use super::icons;
 use super::inline_gallery::InlineGallery;
 use super::media::{self, FetchImage};
+use super::turn_end::{AskedLine, FoldHeader, MarkLine, TurnEnd};
 use super::ui::Action;
+use super::virtual_list::VirtualList;
 use super::widgets::*;
 
 fn linkify(text: &str) -> String {
@@ -44,7 +48,102 @@ fn linkify(text: &str) -> String {
     out
 }
 
+/// The room above and below a row's own widgets.
+const ROW_PADDING: f32 = 2.0;
+/// The least the transcript is taken to be tall, before it is laid out.
+const LEAST_VIEW: f32 = 600.0;
+
+/// What the transcript shows one below the other.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Line {
+    /// The line a finished turn's work folds under, by the fold's id.
+    Fold(String),
+    /// The heading of a group of steps, by the group's id.
+    Group(String),
+    Row(String),
+    /// The line that closes a turn, by the id of the row above it.
+    End(String),
+    /// The day a row starts and the bot that speaks in it, by the row's id.
+    Mark(String),
+    /// Who asked what no person typed, by the row's id.
+    Asked(String),
+}
+
+/// Where the transcript is to be scrolled.
+#[derive(Clone)]
+enum Position {
+    End,
+    /// A line keeps its distance from the top of the view.
+    Kept(Line, f32),
+    /// A line is brought into view.
+    Shown(Line),
+}
+
+/// About how tall a row is before it is drawn. Lines that turn out otherwise
+/// move what is out of sight, never what is being read.
+fn estimated_height(item: &ItemView, open: bool, width: f32) -> f32 {
+    let columns = (width.max(320.0) / 7.5).max(20.0);
+    let wrapped = |text: &str| {
+        text.split('\n')
+            .map(|line| (line.len() as f32 / columns).ceil().max(1.0))
+            .sum::<f32>()
+    };
+    match item.kind.as_str() {
+        "user" => 50.0 + 20.0 * wrapped(&item.text),
+        "assistant" | "plan" => {
+            let blocks: f32 = item
+                .blocks
+                .iter()
+                .map(|block| {
+                    let runs: usize = block.runs.iter().map(|run| run.text.len()).sum();
+                    let lines = if runs == 0 {
+                        wrapped(&block.text)
+                    } else {
+                        (runs as f32 / columns).ceil()
+                    };
+                    21.0 * lines + 10.0
+                })
+                .sum();
+            8.0 + blocks
+        }
+        _ if open => 160.0,
+        _ => 26.0,
+    }
+}
+
+/// What a row was last shown with. A row whose inputs are these again is left
+/// alone: an update costs what changed, not what the conversation holds.
+struct Applied {
+    item: Arc<ItemView>,
+    /// The row's details, or the group's steps, are open.
+    open: bool,
+    gallery_open: bool,
+    width: f32,
+    has_media: bool,
+    /// `Transcript::media_epoch` then: it matters to a row with pictures or
+    /// diagrams.
+    media: u64,
+}
+
+impl Applied {
+    fn is(
+        &self,
+        item: &Arc<ItemView>,
+        open: bool,
+        gallery_open: bool,
+        width: f32,
+        media: u64,
+    ) -> bool {
+        Arc::ptr_eq(&self.item, item)
+            && self.open == open
+            && self.gallery_open == gallery_open
+            && self.width == width
+            && (self.media == media || !self.has_media)
+    }
+}
+
 struct Row {
+    applied: Option<Applied>,
     root: Rid,
     heading: Rid,
     notice_header: Rid,
@@ -65,17 +164,10 @@ struct Row {
     retry: Rid,
     edit: Rid,
     copy: Rid,
-    ask: Rid,
-    fork: Rid,
+    lead: f32,
     implement: Rid,
     disclosure: Rid,
     disclosure_icon: Rid,
-    diff_bar: Rid,
-    diff_title: Rid,
-    diff_add: Rid,
-    diff_del: Rid,
-    diff_view: Rid,
-    diff_revert: Rid,
     diff_loading: Rid,
     diff_code: Rid,
     diff_content: Rid,
@@ -124,33 +216,15 @@ fn summary_icon(summary: &str) -> &'static str {
     }
 }
 
-fn format_duration(ms: i64) -> String {
+pub fn format_duration(ms: i64) -> String {
     let secs = (ms.max(0) + 500) / 1000;
     if secs < 60 {
         format!("{secs}s")
     } else if secs < 3600 {
-        format!("{}m {}s", secs / 60, secs % 60)
+        format!("{}m {:02}s", secs / 60, secs % 60)
     } else {
-        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
     }
-}
-
-fn timing_text(item: &ItemView) -> String {
-    let mut parts = Vec::new();
-    if item.run_started_ms > 0 {
-        if let Ok(timestamp) = Timestamp::from_millisecond(item.run_started_ms) {
-            parts.push(
-                timestamp
-                    .to_zoned(TimeZone::system())
-                    .strftime("%H:%M")
-                    .to_string(),
-            );
-        }
-    }
-    if item.run_duration_ms > 0 {
-        parts.push(format_duration(item.run_duration_ms));
-    }
-    parts.join(" · ")
 }
 
 /// The buttons under a row: (text, what it is for, action).
@@ -329,66 +403,7 @@ impl Row {
                 )
             };
         }
-        padding(root, 0.0, 2.0);
-
-        // Diff summary bar (checkpoints).
-        let diff_bar = card(root, "diff-summary", 11.0, 8.0);
-        unsafe { Rwidget_set_name(diff_bar, c"diff-summary-bar".as_ptr()) };
-        let diff_row = add(diff_bar, panel(R_WIDGET_HBOX, 8.0));
-        let diff_icon = icon(diff_row, "diff", 14.0);
-        let diff_title = add(diff_row, label("", 13.0, true));
-        let diff_add = add(diff_row, label("", 12.0, false));
-        class(diff_add, "diff-add");
-        let diff_del = add(diff_row, label("", 12.0, false));
-        class(diff_del, "diff-del");
-        fill(diff_row, unsafe { Rwidget_create(R_WIDGET_SPACER) });
-        let view_intent = item
-            .checkpoint
-            .as_deref()
-            .map(|checkpoint| {
-                Action::OpenDiffSource(if checkpoint.diff_source.is_empty() {
-                    format!("turn:{}", checkpoint.turn_count)
-                } else {
-                    checkpoint.diff_source.clone()
-                })
-            })
-            .unwrap_or(Action::ToggleActivity {
-                id: item.id.clone(),
-                side,
-            });
-        let revert_intent = item
-            .checkpoint
-            .as_deref()
-            .map(|checkpoint| Action::Confirm {
-                title: "Revert to here?".into(),
-                detail: checkpoint.label.clone(),
-                event: Box::new(Event::Revert {
-                    checkpoint_id: checkpoint.id.clone(),
-                }),
-            })
-            .unwrap_or(Action::ToggleActivity {
-                id: item.id.clone(),
-                side,
-            });
-        let diff_view = add(
-            diff_row,
-            button("View Diff", R_BUTTON_FLAT, actions, view_intent),
-        );
-        class(diff_view, "link-action");
-        let diff_revert = add(
-            diff_row,
-            button("Revert to Here", R_BUTTON_FLAT, actions, revert_intent),
-        );
-        class(diff_revert, "link-action");
-        unsafe {
-            Rlabel_set_wrap(diff_title, 0);
-            Rlabel_set_wrap(diff_add, 0);
-            Rlabel_set_wrap(diff_del, 0);
-            for widget in [diff_icon, diff_title, diff_add, diff_del] {
-                Rslot_set_valign(widget, R_VALIGN_CENTER);
-            }
-        }
-        visible(diff_bar, false);
+        padding(root, 0.0, ROW_PADDING);
 
         // Tool / activity heading: borderless, compact, full-width clickable row.
         let disclosure = add(
@@ -404,13 +419,13 @@ impl Row {
         class(disclosure, "row-hit");
         let heading = add(disclosure, panel(R_WIDGET_HBOX, 6.0));
         let disclosure_icon = icon(heading, "chevron-right", 12.0);
-        let tool_icon = icon(heading, "wrench", 13.0);
-        let verb = add(heading, label("", 12.5, false));
+        let tool_icon = icon(heading, "wrench", metrics::STEP_ICON);
+        let verb = add(heading, label("", metrics::STEP, false));
         class(verb, "meta");
-        let title = add(heading, label("", 12.5, false));
+        let title = add(heading, label("", metrics::STEP, false));
         class(title, "meta");
         unsafe { Rslot_set_fill(title, 1.0) };
-        let badge = add(heading, label("", 11.0, false));
+        let badge = add(heading, label("", metrics::META, false));
         class(badge, "muted");
         unsafe {
             Rlabel_set_wrap(verb, 0);
@@ -430,11 +445,23 @@ impl Row {
         let is_tool_output = !is_notice
             && !matches!(
                 item.kind.as_str(),
-                "user" | "assistant" | "plan" | "error" | "reasoning" | "checkpoint"
+                "user" | "assistant" | "plan" | "error" | "reasoning"
             );
         let is_file_change = item.kind == "file_change";
-        let body = if is_user {
-            let border = card(root, "user-message", 12.0, 10.0);
+        let asked = item
+            .mark
+            .as_ref()
+            .is_some_and(|mark| !mark.origin_kind.is_empty());
+        let body = if asked {
+            // Not the person's words: no bubble on their side.
+            card(root, "notice-card", 14.0, 12.0)
+        } else if is_user {
+            let border = card(
+                root,
+                "user-message",
+                metrics::BUBBLE_PAD_X,
+                metrics::BUBBLE_PAD_Y,
+            );
             unsafe { Rslot_set_halign(border, R_HALIGN_RIGHT) };
             border
         } else if is_notice {
@@ -495,14 +522,11 @@ impl Row {
         let images = gallery.root();
         let artifacts = wrap_row(media);
         visible(media, false);
-        if !matches!(
-            item.kind.as_str(),
-            "user" | "assistant" | "plan" | "checkpoint"
-        ) {
+        if !matches!(item.kind.as_str(), "user" | "assistant" | "plan") {
             // Tool media sits directly under the summary line, before any output.
             unsafe {
                 Rwidget_remove_child(root, media);
-                Rwidget_insert_child(root, media, 2);
+                Rwidget_insert_child(root, media, 1);
             }
         }
         if is_user {
@@ -533,15 +557,11 @@ impl Row {
         }
         visible(error_icon, is_error);
         let text_size = if is_tool_output {
-            12.5
+            metrics::META
         } else if is_reasoning {
-            13.5
-        } else if is_notice {
-            14.0
-        } else if is_user {
-            14.5
+            metrics::STEP
         } else {
-            15.0
+            metrics::BODY
         };
         let text = fill(text_row, label("", text_size, false));
         if is_tool_output {
@@ -641,7 +661,29 @@ impl Row {
             "Retry",
             "icon-btn",
         );
-        let edit = if item.kind == "user" && !side {
+        // A line about a bot's tidied memory takes it back in place.
+        let undo = item
+            .mark
+            .as_ref()
+            .filter(|mark| !mark.undo_revision.is_empty());
+        let edit = if let Some(mark) = undo {
+            icon_button(
+                actions_row,
+                "undo-tidy",
+                "rotate-ccw",
+                24.0,
+                24.0,
+                actions,
+                Action::core(Event::Bots {
+                    action: domovoi_core::bots::BotAction::UndoMemory {
+                        id: mark.undo_bot.clone(),
+                        revision: mark.undo_revision.clone(),
+                    },
+                }),
+                "Undo the tidied memory",
+                "icon-btn",
+            )
+        } else if item.kind == "user" && !side {
             icon_button(
                 actions_row,
                 "",
@@ -671,22 +713,7 @@ impl Row {
             visible(widget, false);
             widget
         };
-        let copy = if item.kind == "assistant" {
-            icon_button(
-                actions_row,
-                "",
-                "copy",
-                24.0,
-                24.0,
-                actions,
-                Action::CopyMessage {
-                    id: item.id.clone(),
-                    side,
-                },
-                "Copy",
-                "icon-btn",
-            )
-        } else if changed_lines(item) {
+        let copy = if changed_lines(item) {
             // The core builds the text from the row's record on demand: a
             // folded row keeps no hunks.
             name(
@@ -718,71 +745,6 @@ impl Row {
                     side,
                 },
                 "Copy",
-                "icon-btn",
-            );
-            visible(widget, false);
-            widget
-        };
-        let ask = if item.kind == "assistant" && !side {
-            icon_button(
-                actions_row,
-                "",
-                "message-square",
-                24.0,
-                24.0,
-                actions,
-                Action::AskSideChat {
-                    id: item.id.clone(),
-                    quote: None,
-                },
-                "Ask in side chat",
-                "icon-btn",
-            )
-        } else {
-            let widget = icon_button(
-                actions_row,
-                "",
-                "message-square",
-                24.0,
-                24.0,
-                actions,
-                Action::ToggleActivity {
-                    id: item.id.clone(),
-                    side,
-                },
-                "Ask in side chat",
-                "icon-btn",
-            );
-            visible(widget, false);
-            widget
-        };
-        let fork = if item.kind == "assistant" && !side {
-            icon_button(
-                actions_row,
-                "",
-                "git-branch",
-                24.0,
-                24.0,
-                actions,
-                Action::core(Event::ForkFromItem {
-                    item_id: item.id.clone(),
-                }),
-                "Fork here",
-                "icon-btn",
-            )
-        } else {
-            let widget = icon_button(
-                actions_row,
-                "",
-                "git-branch",
-                24.0,
-                24.0,
-                actions,
-                Action::ToggleActivity {
-                    id: item.id.clone(),
-                    side,
-                },
-                "Fork here",
                 "icon-btn",
             );
             visible(widget, false);
@@ -821,12 +783,28 @@ impl Row {
             widget
         };
         visible(actions_row, false);
+        if is_user {
+            // The buttons stand beside the bubble, so that hiding them leaves
+            // no hole under it.
+            let line = unsafe { Rwidget_create(R_WIDGET_HBOX) };
+            unsafe {
+                Rpanel_set_spacing(line, TIGHT);
+                Rwidget_remove_child(root, body);
+                Rwidget_remove_child(root, actions_row);
+                Rwidget_insert_child(root, line, 1);
+                Rslot_set_halign(line, R_HALIGN_RIGHT);
+            }
+            add(line, actions_row);
+            add(line, body);
+            unsafe { Rslot_set_valign(actions_row, R_VALIGN_CENTER) };
+        }
 
         let timing = add(root, label("", 11.0, false));
         class(timing, "muted");
         visible(timing, false);
 
         Self {
+            applied: None,
             root,
             heading: disclosure,
             notice_header,
@@ -847,17 +825,10 @@ impl Row {
             retry,
             edit,
             copy,
-            ask,
-            fork,
+            lead: 0.0,
             implement,
             disclosure,
             disclosure_icon,
-            diff_bar,
-            diff_title,
-            diff_add,
-            diff_del,
-            diff_view,
-            diff_revert,
             diff_loading,
             diff_code,
             diff_content,
@@ -886,29 +857,7 @@ impl Row {
         self.presentation = Some(item.clone());
         self.kind = item.kind.as_str().to_owned();
 
-        if let Some(checkpoint) = item.checkpoint.as_deref() {
-            let title = if item.title.is_empty() {
-                format!("{} files changed", checkpoint.files_changed)
-            } else {
-                item.title.to_string()
-            };
-            set_label(self.diff_title, &title);
-            set_label(self.diff_add, &format!("+{}", checkpoint.additions));
-            set_label(self.diff_del, &format!("-{}", checkpoint.deletions));
-            visible(
-                self.diff_add,
-                checkpoint.additions > 0 || checkpoint.deletions > 0,
-            );
-            visible(self.diff_del, checkpoint.deletions > 0);
-            visible(self.diff_view, true);
-            visible(self.diff_revert, checkpoint.can_revert);
-            visible(self.diff_bar, true);
-            visible(self.heading, false);
-            visible(self.body, false);
-            visible(self.media, false);
-            visible(self.actions, false);
-        } else {
-            visible(self.diff_bar, false);
+        {
             let is_user = item.kind == "user";
             let is_assistant = item.kind == "assistant";
             let is_error = item.kind == "error";
@@ -919,7 +868,7 @@ impl Row {
                 set_label(self.notice_title, &item.title);
                 let warning = notice.tone == "warning";
                 unsafe {
-                    Rimage_set_texture(
+                    set_icon(
                         self.notice_icon,
                         icons::texture(if warning { "triangle-alert" } else { "info" }),
                     );
@@ -1011,7 +960,7 @@ impl Row {
                         "todo" => "list-todo",
                         _ => tool_icon_name(&item.icon),
                     };
-                    Rimage_set_texture(self.tool_icon, icons::texture(glyph_name));
+                    set_icon(self.tool_icon, icons::texture(glyph_name));
                     Rlabel_set_color(
                         self.badge,
                         if item.badge_tone == "failed" {
@@ -1161,20 +1110,15 @@ impl Row {
             }
             visible(self.expand, item.truncated);
             visible(self.retry, item.can_retry);
-            visible(self.edit, item.kind == "user" && !self.side);
-            visible(self.copy, item.kind == "assistant" || changed_lines(item));
-            visible(
-                self.ask,
-                item.kind == "assistant" && !item.streaming && !self.side,
-            );
-            visible(
-                self.fork,
-                item.kind == "assistant" && !self.side && item.can_fork_here,
-            );
+            let undo = item
+                .mark
+                .as_ref()
+                .is_some_and(|mark| !mark.undo_revision.is_empty());
+            visible(self.edit, undo || item.kind == "user" && !self.side);
+            visible(self.copy, changed_lines(item));
             visible(self.implement, false);
-            let visible_actions = item.truncated
-                || item.can_retry
-                || matches!(item.kind.as_str(), "user" | "assistant");
+            let visible_actions =
+                undo || item.truncated || item.can_retry || (item.kind == "user" && !self.side);
             visible(self.actions, visible_actions);
 
             let chips = row_chips(item, self.side);
@@ -1196,7 +1140,7 @@ impl Row {
             visible(self.media, false);
         }
         self.update_diff(item);
-        let mut meta = timing_text(item);
+        let mut meta = String::new();
         let matches = if item.find_matches > 0 {
             match item.find_matches {
                 1 => "1 match".to_owned(),
@@ -1277,12 +1221,8 @@ impl Row {
         width: f32,
         expanded: bool,
     ) {
-        if item.checkpoint.is_some() {
-            visible(self.media, false);
-            return;
-        }
         let available = if item.kind == "user" {
-            (width * 0.72).clamp(220.0, 520.0)
+            (width * metrics::BUBBLE_SHARE - 2.0 * metrics::BUBBLE_PAD_X).clamp(220.0, 520.0)
         } else {
             width.max(240.0)
         };
@@ -1298,7 +1238,8 @@ impl Row {
     }
 
     fn set_expanded(&self, item: &ItemView, open: bool) {
-        visible(self.body, open);
+        // An approval is its heading alone: the request's card asks for it.
+        visible(self.body, open && self.kind != "approval");
         if changed_lines(item) {
             visible(self.actions, open);
         }
@@ -1310,7 +1251,7 @@ impl Row {
         unsafe {
             Rwidget_set_tooltip(self.disclosure, string(name).as_ptr());
             Rwidget_set_accessible_name(self.disclosure, string(name).as_ptr());
-            Rimage_set_texture(
+            set_icon(
                 self.disclosure_icon,
                 icons::texture(if open {
                     "chevron-down"
@@ -1324,6 +1265,7 @@ impl Row {
 }
 
 struct GroupHeader {
+    applied: Option<Applied>,
     root: Rid,
     summary: Rid,
     chevron: Rid,
@@ -1333,8 +1275,8 @@ struct GroupHeader {
 }
 
 impl GroupHeader {
-    fn new(parent: Rid, id: &str, summary: &str, actions: &Actions, side: bool) -> Self {
-        let root = add(parent, panel(R_WIDGET_VBOX, 4.0));
+    fn new(id: &str, summary: &str, actions: &Actions, side: bool) -> Self {
+        let root = panel(R_WIDGET_VBOX, 4.0);
         #[cfg(debug_assertions)]
         if !side {
             unsafe { Rwidget_set_name(root, string(&format!("group-{id}")).as_ptr()) };
@@ -1352,8 +1294,8 @@ impl GroupHeader {
         class(button, "tool-summary");
         let row = add(button, panel(R_WIDGET_HBOX, 6.0));
         let chevron = icon(row, "chevron-right", 12.0);
-        let icon_widget = icon(row, "wrench", 13.0);
-        let label = fill(row, label(summary, 12.5, false));
+        let icon_widget = icon(row, "wrench", metrics::STEP_ICON);
+        let label = fill(row, label(summary, metrics::STEP, false));
         class(label, "meta");
         unsafe {
             Rlabel_set_wrap(label, 0);
@@ -1369,6 +1311,7 @@ impl GroupHeader {
             Density::Compact,
         );
         Self {
+            applied: None,
             root,
             summary: button,
             chevron,
@@ -1390,7 +1333,7 @@ impl GroupHeader {
     ) {
         set_label(self.label, summary);
         unsafe {
-            Rimage_set_texture(
+            set_icon(
                 self.chevron,
                 icons::texture(if expanded {
                     "chevron-down"
@@ -1398,7 +1341,7 @@ impl GroupHeader {
                     "chevron-right"
                 }),
             );
-            Rimage_set_texture(self.icon, icons::texture(summary_icon(summary)));
+            set_icon(self.icon, icons::texture(summary_icon(summary)));
             Rwidget_set_accessible_name(self.summary, string(summary).as_ptr());
             Rwidget_set_tooltip(self.summary, string(summary).as_ptr());
         }
@@ -1417,20 +1360,50 @@ pub struct Transcript {
     parent_state: Option<(String, String, String)>,
     message: Rid,
     rows: HashMap<String, Row>,
-    visible_rows: Vec<Rid>,
+    actions: Actions,
+    /// The page's rows, shown or not.
+    items: Vec<Arc<ItemView>>,
+    /// Where each is in `items`.
+    places: HashMap<String, usize>,
+    /// The groups with a heading, and the row that gives it.
+    headed: HashMap<String, usize>,
+    /// Every line shown, with widgets or without. Only the lines near the
+    /// view have some (`live`, in order); spacers stand in for the others.
+    lines: VirtualList<Line>,
+    live: Vec<Line>,
+    spacers: Vec<(Rid, f32)>,
     thread: Option<String>,
     jump: Rid,
     expanded: HashMap<String, bool>,
     detail_requested: HashSet<String>,
     active_match: Option<(String, u32)>,
     refresh: bool,
+    /// Counts the changes to pictures and diagrams (loaded, failed, redrawn).
+    media_epoch: u64,
+    /// The fold and the group kept open for the active search match.
+    found: Option<(String, String)>,
     side: bool,
     groups: HashMap<String, GroupHeader>,
+    /// The folds with a line, and the row that gives it.
+    folded: HashMap<String, usize>,
+    folds: HashMap<String, FoldHeader>,
+    ends: HashMap<String, TurnEnd>,
+    marks: HashMap<String, MarkLine>,
+    asked: HashMap<String, AskedLine>,
+    /// Whose chat this is: the name and picture at the head of a reply.
+    bot: Option<(String, CompanionLook)>,
+    /// The turns whose files are listed, by their last row.
+    open_files: HashSet<String>,
+    /// The groups and folds opened (or, where they start open, closed).
     open_groups: HashSet<String>,
+    /// Finished work starts open: the person asked for it.
+    keep_work_open: bool,
     expanded_galleries: HashSet<String>,
     viewport: (f32, f32),
+    /// The column's width left free where the scrollbar would stand.
+    scrollbar_room: f32,
     following: bool,
-    anchor: Option<(Rid, f32)>,
+    anchor: Option<(Line, f32)>,
     last_offset: f32,
     textures: HashMap<String, Rid>,
     pending: HashSet<String>,
@@ -1457,6 +1430,9 @@ impl Transcript {
     pub fn new(parent: Rid, actions: &Actions, side: bool) -> Self {
         let overlay = fill(parent, unsafe { Rwidget_create(R_WIDGET_OVERLAY) });
         let scroll = add(overlay, unsafe { Rwidget_create(R_WIDGET_SCROLL_BOX) });
+        if !side {
+            unsafe { Rslot_set_padding(scroll, 0.0, 0.0, -SCROLLBAR_GUTTER, 0.0) };
+        }
         let content = add(scroll, panel(R_WIDGET_VBOX, GAP));
         if !side {
             unsafe {
@@ -1470,7 +1446,11 @@ impl Transcript {
                 "Load earlier messages",
                 R_BUTTON_DEFAULT,
                 actions,
-                Action::core(Event::LoadEarlier),
+                Action::core(if side {
+                    Event::LoadEarlierSideChat
+                } else {
+                    Event::LoadEarlier
+                }),
             ),
         );
         class(older, "btn-secondary btn-pill");
@@ -1479,15 +1459,17 @@ impl Transcript {
         visible(parent_banner, false);
         let message = add(content, label("", 13.0, false));
         class(message, "muted");
-        let list = add(content, panel(R_WIDGET_VBOX, SIDEBAR_INSET));
-        let working_row = card(content, "working-callout", 12.0, 8.0);
+        let list = add(content, panel(R_WIDGET_VBOX, metrics::ROW_GAP));
+        let working_row = add(content, unsafe { Rwidget_create(R_WIDGET_BORDER) });
+        class(working_row, "plain");
+        unsafe { Rborder_set_padding(working_row, 0.0, 0.0, 0.0, 0.0) };
         if !side {
             unsafe { Rwidget_set_name(working_row, c"working-indicator".as_ptr()) };
         }
         let working_body = add(working_row, panel(R_WIDGET_HBOX, 8.0));
-        let working_icon = icon(working_body, "loader", 14.0);
-        let working_label = add(working_body, label("Working…", 13.0, false));
-        class(working_label, "row-title");
+        let working_icon = icon(working_body, "loader", metrics::STEP_ICON);
+        let working_label = add(working_body, label("Working…", metrics::STEP, false));
+        class(working_label, "meta");
         let working_show = chip(
             working_body,
             "Activity",
@@ -1540,18 +1522,35 @@ impl Transcript {
             parent_state: None,
             message,
             rows: HashMap::new(),
-            visible_rows: Vec::new(),
+            actions: actions.clone(),
+            items: Vec::new(),
+            places: HashMap::new(),
+            headed: HashMap::new(),
+            lines: VirtualList::new(metrics::ROW_GAP),
+            live: Vec::new(),
+            spacers: Vec::new(),
             thread: None,
             jump,
             expanded: HashMap::new(),
             detail_requested: HashSet::new(),
             active_match: None,
             refresh: false,
+            media_epoch: 0,
+            found: None,
             side,
             groups: HashMap::new(),
+            folded: HashMap::new(),
+            folds: HashMap::new(),
+            ends: HashMap::new(),
+            marks: HashMap::new(),
+            asked: HashMap::new(),
+            bot: None,
+            open_files: HashSet::new(),
             open_groups: HashSet::new(),
+            keep_work_open: false,
             expanded_galleries: HashSet::new(),
             viewport: (0.0, 0.0),
+            scrollbar_room: 0.0,
             following: true,
             anchor: None,
             last_offset: 0.0,
@@ -1595,6 +1594,7 @@ impl Transcript {
             self.diagrams = diagrams.to_vec();
             self.dark = dark;
             self.refresh = true;
+            self.media_epoch += 1;
         }
     }
 
@@ -1619,12 +1619,12 @@ impl Transcript {
         if unsafe { Rget_animations_enabled() } == 0 {
             if self.working_frame != 0 {
                 self.working_frame = 0;
-                unsafe { Rimage_set_texture(self.working_icon, icons::loader_frame(0)) };
+                set_icon(self.working_icon, icons::loader_frame(0));
             }
             return;
         }
         self.working_frame = (self.working_frame + 1) % icons::LOADER_FRAMES;
-        unsafe { Rimage_set_texture(self.working_icon, icons::loader_frame(self.working_frame)) };
+        set_icon(self.working_icon, icons::loader_frame(self.working_frame));
     }
 
     pub fn set_visible(&mut self, show: bool) {
@@ -1650,6 +1650,7 @@ impl Transcript {
             unsafe { Rtexture_destroy(previous) };
         }
         self.refresh = true;
+        self.media_epoch += 1;
         true
     }
 
@@ -1659,6 +1660,7 @@ impl Transcript {
         }
         self.failed.insert(url.to_owned());
         self.refresh = true;
+        self.media_epoch += 1;
         true
     }
 
@@ -1666,8 +1668,46 @@ impl Transcript {
         material(self.jump, glass, R_MATERIAL_TINTED_GLASS);
     }
 
+    /// Scrolls to your message before or after the one at the top of the view.
+    /// Past the last one is the end, before the first the start.
+    pub fn step_message(&mut self, delta: i32) {
+        // By the lines as drawn: where the others start is an estimate.
+        let view = rect(self.scroll).0;
+        let above = |limit: f32| {
+            self.live.iter().rev().find_map(|line| {
+                let root = self.root_of(line)?;
+                (rect(root).0 < limit).then(|| self.lines.find(line))?
+            })
+        };
+        // The last line that starts above the view, and the last at its top.
+        let (before, at_top) = (above(view - 4.0), above(view + 4.0));
+        let yours = |at: &usize| match self.lines.key(*at) {
+            Some(Line::Row(id)) => self
+                .places
+                .get(id)
+                .is_some_and(|&place| self.items[place].kind == "user"),
+            _ => false,
+        };
+        let found = if delta < 0 {
+            (0..before.map_or(0, |at| at + 1)).rfind(yours)
+        } else {
+            (at_top.map_or(0, |at| at + 1)..self.lines.len()).find(yours)
+        };
+        let Some(line) = found.and_then(|at| self.lines.key(at)).cloned() else {
+            if delta < 0 {
+                unsafe { Rscroll_box_set_offset(self.scroll, 0.0, 0.0) };
+            } else {
+                self.jump_to_latest();
+            }
+            return;
+        };
+        self.following = false;
+        self.realize(Position::Kept(line, 0.0));
+        self.remember_position();
+    }
+
     pub fn jump_to_latest(&mut self) {
-        unsafe { Rscroll_box_scroll_to_end(self.scroll) };
+        self.realize(Position::End);
         self.following = true;
         self.anchor = None;
         visible(self.jump, false);
@@ -1679,9 +1719,7 @@ impl Transcript {
             if text.is_null() {
                 return String::new();
             }
-            unsafe { std::ffi::CStr::from_ptr(text) }
-                .to_string_lossy()
-                .into_owned()
+            markdown::plain_selection(&unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy())
         })
     }
 
@@ -1690,6 +1728,20 @@ impl Transcript {
             self.open_groups.insert(id);
         }
         self.refresh = true;
+    }
+
+    pub fn toggle_files(&mut self, id: String) {
+        if !self.open_files.remove(&id) {
+            self.open_files.insert(id);
+        }
+        self.refresh = true;
+    }
+
+    pub fn set_keep_work_open(&mut self, keep: bool) {
+        if self.keep_work_open != keep {
+            self.keep_work_open = keep;
+            self.refresh = true;
+        }
     }
 
     pub fn toggle_gallery(&mut self, id: String) {
@@ -1722,6 +1774,7 @@ impl Transcript {
         self.failed.remove(url);
         self.pending.insert(url.to_owned());
         self.refresh = true;
+        self.media_epoch += 1;
         FetchImage {
             url: url.to_owned(),
             cache_key: cache_key.to_owned(),
@@ -1753,25 +1806,433 @@ impl Transcript {
         rect(self.content).1 - rect(self.scroll).1 - offset(self.scroll) < 48.0
     }
 
-    fn top_anchor(&self) -> Option<(Rid, f32)> {
-        let scroll_top = rect(self.scroll).0;
-        let first = self.visible_rows.partition_point(|widget| {
-            let (top, height) = rect(*widget);
-            top + height <= scroll_top
-        });
-        let widget = *self.visible_rows.get(first)?;
-        Some((widget, rect(widget).0 - scroll_top))
+    fn root_of(&self, line: &Line) -> Option<Rid> {
+        match line {
+            Line::Row(id) => self.rows.get(id).map(|row| row.root),
+            Line::Group(id) => self.groups.get(id).map(|header| header.root),
+            Line::Fold(id) => self.folds.get(id).map(|header| header.root),
+            Line::End(id) => self.ends.get(id).map(|end| end.root),
+            Line::Mark(id) => self.marks.get(id).map(|mark| mark.root),
+            Line::Asked(id) => self.asked.get(id).map(|line| line.root),
+        }
     }
 
-    fn restore_anchor(&self, anchor: Option<(Rid, f32)>) {
-        if let Some((widget, old_y)) = anchor
-            && unsafe {
-                Rwidget_is_valid(widget) != 0 && Rwidget_get_visibility(widget) == R_VISIBLE
+    /// Where the lines start below the top of the scrolled content.
+    fn lines_top(&self) -> f32 {
+        rect(self.list).0 - rect(self.content).0
+    }
+
+    /// The first line in view, and how far below the view's top it starts.
+    fn top_anchor(&self) -> Option<(Line, f32)> {
+        let y = offset(self.scroll) - self.lines_top();
+        let at = self.lines.at(y)?;
+        let line = self.lines.key(at)?.clone();
+        let distance = match self.root_of(&line) {
+            Some(root) => rect(root).0 - rect(self.scroll).0,
+            None => self.lines.top(at) - y,
+        };
+        Some((line, distance))
+    }
+
+    /// Scrolls to a position whose lines have widgets.
+    fn scroll_to(&self, position: &Position) {
+        match position {
+            Position::End => unsafe { Rscroll_box_scroll_to_end(self.scroll) },
+            Position::Kept(line, distance) => {
+                if let Some(root) = self.root_of(line) {
+                    let shift = rect(root).0 - rect(self.scroll).0 - distance;
+                    if shift.abs() > 0.5 {
+                        unsafe {
+                            Rscroll_box_set_offset(self.scroll, 0.0, offset(self.scroll) + shift)
+                        };
+                    }
+                }
             }
-        {
-            let shift = rect(widget).0 - rect(self.scroll).0 - old_y;
-            unsafe { Rscroll_box_set_offset(self.scroll, 0.0, offset(self.scroll) + shift) };
+            Position::Shown(line) => {
+                if let Some(root) = self.root_of(line) {
+                    unsafe { Rwidget_scroll_into_view(root) };
+                }
+            }
         }
+    }
+
+    /// How far the main transcript's scroll box reaches past the column.
+    fn overhang(&self) -> f32 {
+        if self.side { 0.0 } else { SCROLLBAR_GUTTER }
+    }
+
+    /// The rows keep the column's width, as the composer's under them, whether
+    /// or not the scrollbar shows: it stands in the gutter beside the column.
+    fn reserve_scrollbar(&mut self) {
+        // The scroll box takes the bar's own width off its rows while it shows.
+        let scrolls = rect(self.content).1 > rect(self.scroll).1 + 0.5;
+        let taken = if scrolls { SCROLLBAR_SIZE } else { 0.0 };
+        let room = (self.overhang() - taken).max(0.0);
+        if self.scrollbar_room != room {
+            self.scrollbar_room = room;
+            unsafe { Rslot_set_padding(self.content, 0.0, 0.0, room, 0.0) };
+        }
+    }
+
+    /// The part of the list in view at a position, from its top.
+    fn view_at(&self, position: &Position) -> (f32, f32) {
+        let height = self.viewport.1.max(LEAST_VIEW);
+        let current = || offset(self.scroll) - self.lines_top();
+        let top = |line| self.lines.find(line).map(|at| self.lines.top(at));
+        let from = match position {
+            Position::End => self.lines.span(0..self.lines.len()) - height,
+            Position::Kept(line, distance) => top(line).map_or_else(current, |top| top - distance),
+            Position::Shown(line) => top(line).map_or_else(current, |top| top - height / 2.0),
+        };
+        (from, from + height)
+    }
+
+    /// Whether the lines in view, and half a view around them, have widgets.
+    fn covered(&self) -> bool {
+        let y = offset(self.scroll) - self.lines_top();
+        let height = self.viewport.1;
+        self.lines
+            .range(y - height / 2.0, y + height * 1.5)
+            .all(|at| {
+                self.lines
+                    .key(at)
+                    .is_none_or(|line| self.root_of(line).is_some())
+            })
+    }
+
+    /// Whether a line must keep its widgets out of view: the keyboard is in
+    /// it, or text of it is selected.
+    fn held(&self, line: &Line) -> bool {
+        let Some(root) = self.root_of(line) else {
+            return false;
+        };
+        if let Line::Row(id) = line
+            && let Some(row) = self.rows.get(id)
+        {
+            let selected = unsafe { Rlabel_get_selected_text(row.text) };
+            if !selected.is_null() && unsafe { *selected } != 0 {
+                return true;
+            }
+        }
+        unsafe {
+            let mut widget = Rwindow_get_focused_widget(Rwidget_get_window(root));
+            while widget != R_INVALID_ID {
+                if widget == root {
+                    return true;
+                }
+                widget = Rwidget_get_parent(widget);
+            }
+        }
+        false
+    }
+
+    /// Gives the lines around a position their widgets, takes them from the
+    /// others, and scrolls there.
+    fn realize(&mut self, position: Position) {
+        let mut requests = Vec::new();
+        // A line drawn for the first time may be taller or shorter than it
+        // was taken to be, and so bring others in or out of view.
+        for _ in 0..4 {
+            let (from, to) = self.view_at(&position);
+            let around = to - from;
+            let range = self.lines.range(from - around, to + around);
+            let mut wanted: Vec<usize> = range.clone().collect();
+            for line in &self.live {
+                if let Some(at) = self.lines.find(line)
+                    && !range.contains(&at)
+                    && self.held(line)
+                {
+                    wanted.push(at);
+                }
+            }
+            wanted.sort_unstable();
+            let changed = self.place(&wanted, &mut requests);
+            let moved = self.measure();
+            if moved {
+                self.space(&wanted);
+            }
+            if !changed && !moved {
+                break;
+            }
+        }
+        for (url, cache_key) in requests {
+            if self.pending.insert(url.clone()) {
+                self.actions
+                    .borrow_mut()
+                    .push(Action::FetchImage(FetchImage { url, cache_key }));
+            }
+        }
+        self.scroll_to(&position);
+    }
+
+    /// Takes the height every line with widgets has now.
+    fn measure(&mut self) -> bool {
+        let heights: Vec<_> = self
+            .live
+            .iter()
+            .filter_map(|line| {
+                let height = rect(self.root_of(line)?).1;
+                let padding = match line {
+                    Line::Row(id) => {
+                        2.0 * ROW_PADDING + self.rows.get(id).map_or(0.0, |row| row.lead)
+                    }
+                    _ => 0.0,
+                };
+                (height > 0.0).then(|| (line.clone(), height + padding))
+            })
+            .collect();
+        self.lines.measure(heights)
+    }
+
+    /// The runs of lines without widgets around `wanted`, each with how many
+    /// lines with widgets come before it.
+    fn gaps(&self, wanted: &[usize]) -> Vec<(usize, f32)> {
+        let mut gaps = Vec::new();
+        let mut next = 0;
+        for (before, &at) in wanted.iter().enumerate() {
+            if at > next {
+                gaps.push((before, self.lines.span(next..at)));
+            }
+            next = at + 1;
+        }
+        if next < self.lines.len() {
+            gaps.push((wanted.len(), self.lines.span(next..self.lines.len())));
+        }
+        gaps
+    }
+
+    /// Sizes the spacers. Returns those in use, in order.
+    fn space(&mut self, wanted: &[usize]) -> Vec<(usize, Rid)> {
+        let gaps = self.gaps(wanted);
+        while self.spacers.len() > gaps.len() {
+            if let Some((spacer, _)) = self.spacers.pop() {
+                unsafe { Rwidget_destroy(spacer) };
+            }
+        }
+        while self.spacers.len() < gaps.len() {
+            let spacer = add(self.list, unsafe { Rwidget_create(R_WIDGET_SPACER) });
+            self.spacers.push((spacer, -1.0));
+        }
+        gaps.into_iter()
+            .zip(&mut self.spacers)
+            .map(|((before, height), (spacer, last))| {
+                if *last != height {
+                    *last = height;
+                    unsafe { Rwidget_set_size(*spacer, 0.0, height) };
+                }
+                (before, *spacer)
+            })
+            .collect()
+    }
+
+    /// Makes `wanted` the lines with widgets, each up to date.
+    fn place(&mut self, wanted: &[usize], requests: &mut Vec<(String, String)>) -> bool {
+        let next: Vec<Line> = wanted
+            .iter()
+            .filter_map(|&at| self.lines.key(at).cloned())
+            .collect();
+        let changed = next != self.live;
+        if changed {
+            let keep: HashSet<&Line> = next.iter().collect();
+            for line in std::mem::take(&mut self.live) {
+                if !keep.contains(&line) {
+                    let root = match &line {
+                        Line::Row(id) => self.rows.remove(id).map(|row| row.root),
+                        Line::Group(id) => self.groups.remove(id).map(|header| header.root),
+                        Line::Fold(id) => self.folds.remove(id).map(|header| header.root),
+                        Line::End(id) => self.ends.remove(id).map(|end| end.root),
+                        Line::Mark(id) => self.marks.remove(id).map(|mark| mark.root),
+                        Line::Asked(id) => self.asked.remove(id).map(|line| line.root),
+                    };
+                    if let Some(root) = root {
+                        unsafe { Rwidget_destroy(root) };
+                    }
+                }
+            }
+        }
+        for line in &next {
+            match line {
+                Line::Row(id) => self.show_row(id, requests),
+                Line::Group(id) => self.show_group(id, requests),
+                Line::Fold(id) => self.show_fold(id),
+                Line::End(id) => self.show_end(id),
+                Line::Mark(id) => self.show_mark(id),
+                Line::Asked(id) => self.show_asked(id),
+            }
+        }
+        let spacers = self.space(wanted);
+        if changed {
+            let mut spacers = spacers.into_iter().peekable();
+            let mut roots = Vec::with_capacity(next.len() + 2);
+            for (before, line) in next.iter().enumerate() {
+                while let Some((_, spacer)) = spacers.next_if(|(at, _)| *at == before) {
+                    roots.push(spacer);
+                }
+                roots.extend(self.root_of(line));
+            }
+            roots.extend(spacers.map(|(_, spacer)| spacer));
+            for (index, root) in roots.into_iter().enumerate() {
+                let index = index as i32;
+                unsafe {
+                    if Rwidget_get_child(self.list, index) != root {
+                        Rwidget_insert_child(self.list, root, index);
+                    }
+                }
+            }
+            self.live = next;
+        }
+        changed
+    }
+
+    /// Whether a row's details are open.
+    fn is_open(&self, item: &ItemView) -> bool {
+        item.find_active
+            || self
+                .expanded
+                .get(&item.id)
+                .copied()
+                .unwrap_or(!item.collapsed)
+    }
+
+    fn group_open(&self, group: &str) -> bool {
+        self.open_groups.contains(group)
+            || self.found.as_ref().is_some_and(|(_, found)| found == group)
+    }
+
+    fn fold_open(&self, fold: &str) -> bool {
+        self.open_groups.contains(fold) != self.keep_work_open
+            || self.found.as_ref().is_some_and(|(found, _)| found == fold)
+    }
+
+    fn show_fold(&mut self, id: &str) {
+        let open = self.fold_open(id);
+        let Some(item) = self.folded.get(id).and_then(|&at| self.items.get(at)) else {
+            return;
+        };
+        self.folds
+            .entry(id.to_owned())
+            .or_insert_with(|| FoldHeader::new(id, &self.actions, self.side))
+            .update(&item.fold_summary, open);
+    }
+
+    /// Whether the text of a message no person typed is shown.
+    fn asked_open(&self, item: &ItemView) -> bool {
+        item.find_active || self.open_groups.contains(&format!("asked:{}", item.id))
+    }
+
+    fn show_mark(&mut self, id: &str) {
+        let Some(item) = self.places.get(id).and_then(|&at| self.items.get(at)) else {
+            return;
+        };
+        let Some(mark) = item.mark.as_deref() else {
+            return;
+        };
+        self.marks
+            .entry(id.to_owned())
+            .or_insert_with(MarkLine::new)
+            .update(mark, self.bot.as_ref(), self.dark);
+    }
+
+    fn show_asked(&mut self, id: &str) {
+        let Some(item) = self.places.get(id).and_then(|&at| self.items.get(at)) else {
+            return;
+        };
+        let Some(mark) = item.mark.as_deref() else {
+            return;
+        };
+        let open = self.asked_open(item);
+        self.asked
+            .entry(id.to_owned())
+            .or_insert_with(|| AskedLine::new(id, &self.actions, self.side))
+            .update(mark, open, self.bot.is_some());
+    }
+
+    fn show_end(&mut self, id: &str) {
+        let Some(item) = self.places.get(id).and_then(|&at| self.items.get(at)) else {
+            return;
+        };
+        self.ends
+            .entry(id.to_owned())
+            .or_insert_with(|| TurnEnd::new(item))
+            .update(item, self.open_files.contains(id), &self.actions, self.side);
+    }
+
+    /// A turn's buttons show on its latest turn, and where the pointer or the
+    /// keyboard is on the turn's last line or its reply.
+    fn show_buttons(&mut self) {
+        let mut around = Vec::new();
+        unsafe {
+            let window = Rwidget_get_window(self.root);
+            for mut widget in [
+                Rwindow_get_hovered_widget(window),
+                Rwindow_get_focused_widget(window),
+            ] {
+                while widget != R_INVALID_ID && widget != self.list {
+                    around.push(widget);
+                    widget = Rwidget_get_parent(widget);
+                }
+            }
+        }
+        for (id, end) in &mut self.ends {
+            let at = self.places.get(id).copied();
+            let reply = at
+                .and_then(|at| self.items.get(at)?.turn_end.as_deref())
+                .and_then(|end| self.rows.get(&end.reply_id));
+            let latest = at.is_some_and(|at| at + 1 == self.items.len());
+            end.show_buttons(
+                latest
+                    || around.contains(&end.root)
+                    || reply.is_some_and(|row| around.contains(&row.root)),
+            );
+        }
+        for row in self.rows.values() {
+            if row.kind == "user" && !self.side {
+                let shown = around.contains(&row.root)
+                    || row.presentation.as_ref().is_some_and(|item| item.truncated);
+                unsafe { Rwidget_set_opacity(row.actions, if shown { 1.0 } else { 0.0 }) };
+            }
+        }
+    }
+
+    /// Lists the lines there are: every row but those in a closed group.
+    fn list_lines(&mut self) {
+        let mut lines = Vec::with_capacity(self.items.len());
+        for item in &self.items {
+            let asked = item
+                .mark
+                .as_ref()
+                .is_some_and(|mark| !mark.origin_kind.is_empty());
+            let folded = self.folded.contains_key(&item.fold) && !self.fold_open(&item.fold);
+            // What a closed fold hides has no line but above the fold's own.
+            if (!folded || !item.fold_summary.is_empty())
+                && item
+                    .mark
+                    .as_ref()
+                    .is_some_and(|mark| !mark.day_label.is_empty() || mark.bot_speaks)
+            {
+                lines.push((Line::Mark(item.id.clone()), metrics::STEP_HEIGHT));
+            }
+            if !item.fold_summary.is_empty() {
+                lines.push((Line::Fold(item.fold.clone()), metrics::STEP_HEIGHT));
+            }
+            if !folded && asked {
+                lines.push((Line::Asked(item.id.clone()), metrics::STEP_HEIGHT));
+            }
+            if !folded && (!asked || self.asked_open(item)) {
+                if !item.group_summary.is_empty() {
+                    lines.push((Line::Group(item.group.clone()), metrics::STEP_HEIGHT));
+                }
+                if !self.headed.contains_key(&item.group) || self.group_open(&item.group) {
+                    let height = estimated_height(item, self.is_open(item), self.viewport.0);
+                    lines.push((Line::Row(item.id.clone()), height));
+                }
+            }
+            if item.turn_end.is_some() {
+                lines.push((Line::End(item.id.clone()), metrics::STEP_HEIGHT));
+            }
+        }
+        self.lines.set_width(self.viewport.0);
+        self.lines.set_lines(lines);
     }
 
     fn remember_position(&mut self) {
@@ -1785,6 +2246,128 @@ impl Transcript {
         visible(self.jump, !self.following);
     }
 
+    /// Brings a group's heading in step with the row that gives it.
+    fn show_group(&mut self, id: &str, requests: &mut Vec<(String, String)>) {
+        let Some(item) = self.headed.get(id).and_then(|&at| self.items.get(at)) else {
+            return;
+        };
+        let open = self.group_open(id);
+        let gallery_open = self.expanded_galleries.contains(&format!("group:{id}"));
+        let (width, media) = (self.viewport.0, self.media_epoch);
+        let header = self
+            .groups
+            .entry(id.to_owned())
+            .or_insert_with(|| GroupHeader::new(id, &item.group_summary, &self.actions, self.side));
+        if let Some(last) = &header.applied
+            && last.is(item, open, gallery_open, width, media)
+        {
+            return;
+        }
+        header.update(
+            &item.group_summary,
+            open,
+            gallery_open,
+            &item.group_images,
+            width,
+            &self.textures,
+            &self.actions,
+        );
+        header
+            .gallery
+            .sync(&self.textures, &self.pending, &self.failed, requests);
+        header.applied = Some(Applied {
+            item: item.clone(),
+            open,
+            gallery_open,
+            width,
+            has_media: !item.group_images.is_empty(),
+            media,
+        });
+    }
+
+    /// Brings a row in step with its item.
+    fn show_row(&mut self, id: &str, requests: &mut Vec<(String, String)>) {
+        let Some(item) = self.places.get(id).and_then(|&at| self.items.get(at)) else {
+            return;
+        };
+        let open = self.is_open(item);
+        let gallery_open = self.expanded_galleries.contains(id);
+        let (width, media) = (self.viewport.0, self.media_epoch);
+        let actions = &self.actions;
+        let row = self
+            .rows
+            .entry(id.to_owned())
+            .or_insert_with(|| Row::new(item, actions, self.side));
+        if let Some(last) = &row.applied
+            && last.is(item, open, gallery_open, width, media)
+        {
+            return;
+        }
+        row.update(item, actions);
+
+        let diagrams = diagrams(item, &self.diagrams, self.dark);
+        let mut images = item.images.clone();
+        let mut drawn = Vec::new();
+        let mut note = "";
+        for diagram in &diagrams {
+            if self.asked_diagrams.insert(diagram.request.clone()) {
+                actions.borrow_mut().push(Action::core(Event::LoadDiagram {
+                    key: diagram.key.clone(),
+                    source: item.blocks[diagram.block].text.clone(),
+                    dark: self.dark,
+                }));
+            }
+            note = diagram.note;
+            if let Some(url) = &diagram.url {
+                if self.textures.contains_key(url) {
+                    drawn.push(diagram.block);
+                }
+                images.push(ImageView {
+                    name: "Diagram".into(),
+                    url: url.clone(),
+                    cache_key: diagram.key.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+        row.draw(item, drawn, note, actions);
+        row.sync_media(
+            item,
+            &images,
+            actions,
+            &self.textures,
+            &self.pending,
+            &self.failed,
+            requests,
+            width,
+            gallery_open,
+        );
+        row.set_expanded(item, open);
+        if item.kind == "user" {
+            unsafe {
+                Rwidget_set_max_size(row.body, (width * metrics::BUBBLE_SHARE).max(240.0), -1.0)
+            };
+        }
+        // More room above a turn than between its rows.
+        let lead = if item.starts_turn && self.places.get(id) != Some(&0) {
+            metrics::TURN_GAP - metrics::ROW_GAP
+        } else {
+            0.0
+        };
+        if row.lead != lead {
+            row.lead = lead;
+            unsafe { Rslot_set_padding(row.root, 0.0, lead + ROW_PADDING, 0.0, ROW_PADDING) };
+        }
+        row.applied = Some(Applied {
+            item: item.clone(),
+            open,
+            gallery_open,
+            width,
+            has_media: !item.images.is_empty() || !diagrams.is_empty(),
+            media,
+        });
+    }
+
     pub fn update(
         &mut self,
         thread: Option<&ThreadPageView>,
@@ -1792,7 +2375,19 @@ impl Transcript {
         changes: &Changes,
         actions: &Actions,
     ) {
-        let viewport = (width(self.scroll), rect(self.scroll).1);
+        self.refresh_lines(thread, view_changed, changes, actions);
+        self.show_buttons();
+    }
+
+    fn refresh_lines(
+        &mut self,
+        thread: Option<&ThreadPageView>,
+        view_changed: bool,
+        changes: &Changes,
+        actions: &Actions,
+    ) {
+        self.reserve_scrollbar();
+        let viewport = (width(self.scroll) - self.overhang(), rect(self.scroll).1);
         let viewport = if is_visible(self.scroll) {
             viewport
         } else {
@@ -1838,10 +2433,17 @@ impl Transcript {
             || self
                 .revealing
                 .as_ref()
-                .is_some_and(|id| self.rows.contains_key(id))
+                .is_some_and(|id| self.places.contains_key(id))
             || working_changed;
         if !resized && !changed {
             if visible_viewport && self.last_offset != offset(self.scroll) {
+                if !self.covered() {
+                    let position = match self.top_anchor() {
+                        Some((line, distance)) if !self.at_end() => Position::Kept(line, distance),
+                        _ => Position::End,
+                    };
+                    self.realize(position);
+                }
                 self.remember_position();
             }
             return;
@@ -1855,35 +2457,47 @@ impl Transcript {
         let anchor = if switched || at_end {
             None
         } else if resized || !visible_viewport {
-            self.anchor
+            self.anchor.clone()
         } else {
             self.top_anchor()
         };
+        let mut position = match anchor {
+            Some((line, distance)) => Position::Kept(line, distance),
+            None => Position::End,
+        };
         if !changed {
+            self.lines.set_width(viewport.0);
+            self.realize(position);
             if visible_viewport {
-                if at_end {
-                    unsafe { Rscroll_box_scroll_to_end(self.scroll) };
-                } else {
-                    self.restore_anchor(anchor);
-                }
                 self.remember_position();
             }
             return;
         }
-        self.refresh = false;
+        let refresh = std::mem::take(&mut self.refresh);
         if switched {
             unsafe { Rwidget_clear_children(self.list) };
             self.rows.clear();
-            self.visible_rows.clear();
+            self.lines.clear();
+            self.live.clear();
+            self.spacers.clear();
+            self.found = None;
             self.expanded.clear();
             self.detail_requested.clear();
             self.groups.clear();
+            self.folds.clear();
+            self.ends.clear();
+            self.marks.clear();
+            self.asked.clear();
+            self.open_files.clear();
             self.open_groups.clear();
             self.expanded_galleries.clear();
             self.active_match = None;
             self.revealing = None;
             self.thread = thread.map(|page| page.id.clone());
         }
+        self.bot = thread
+            .and_then(|page| page.bot.as_ref())
+            .map(|bot| (bot.bot_name.clone(), bot.bot_look.clone()));
         let items = thread.map_or(&[] as &[Arc<ItemView>], |page| &page.items);
         let revealed = self
             .revealing
@@ -1893,135 +2507,56 @@ impl Transcript {
             if !item.group.is_empty() {
                 self.open_groups.insert(item.group.clone());
             }
+            if !item.fold.is_empty() && !self.fold_open(&item.fold) {
+                if self.keep_work_open {
+                    self.open_groups.remove(&item.fold);
+                } else {
+                    self.open_groups.insert(item.fold.clone());
+                }
+            }
             self.expanded.insert(item.id.clone(), true);
         }
-        if changes.thread_order || switched {
-            let keep: HashSet<&str> = items.iter().map(|item| item.id.as_str()).collect();
-            self.rows.retain(|id, row| {
-                if keep.contains(id.as_str()) {
-                    return true;
-                }
-                unsafe { Rwidget_destroy(row.root) };
-                false
-            });
-            let mut index = 0;
-            let groups: HashSet<_> = items
+        // A step may join or leave a group without the order changing.
+        let regrouped = changes.rows.iter().any(|id| {
+            let at = self.places.get(id);
+            let item = at.and_then(|&at| items.get(at));
+            let last = at.and_then(|&at| self.items.get(at));
+            item.zip(last).is_some_and(|(item, last)| {
+                item.group != last.group
+                    || item.group_summary.is_empty() != last.group_summary.is_empty()
+                    || item.fold != last.fold
+                    || item.fold_summary.is_empty() != last.fold_summary.is_empty()
+                    || item.turn_end.is_some() != last.turn_end.is_some()
+                    || item.mark != last.mark
+            })
+        });
+        let reordered = changes.thread_order || switched || regrouped;
+        if reordered {
+            self.items = items.to_vec();
+            self.places = items
                 .iter()
-                .filter(|item| !item.group_summary.is_empty())
-                .map(|item| item.group.as_str())
+                .enumerate()
+                .map(|(at, item)| (item.id.clone(), at))
                 .collect();
-            self.groups.retain(|id, header| {
-                if groups.contains(id.as_str()) {
-                    return true;
-                }
-                unsafe { Rwidget_destroy(header.root) };
-                false
-            });
-            let list = self.list;
-            let side = self.side;
-            for item in items {
-                if !item.group_summary.is_empty() {
-                    let header = self.groups.entry(item.group.clone()).or_insert_with(|| {
-                        GroupHeader::new(list, &item.group, &item.group_summary, actions, side)
-                    });
-                    unsafe {
-                        if Rwidget_get_child(list, index) != header.root {
-                            Rwidget_insert_child(list, header.root, index);
-                        }
-                    }
-                    index += 1;
-                }
-                let row = self.rows.entry(item.id.clone()).or_insert_with(|| {
-                    let mut row = Row::new(item, actions, side);
-                    row.update(item, actions);
-                    row
-                });
-                unsafe {
-                    if Rwidget_get_child(list, index) != row.root {
-                        Rwidget_insert_child(list, row.root, index);
-                    }
-                }
-                index += 1;
-            }
-        }
-        for item in items.iter().filter(|item| changes.rows.contains(&item.id)) {
-            if let Some(row) = self.rows.get_mut(&item.id) {
-                row.update(item, actions);
-            }
-        }
-
-        // Request and bind image thumbnails.
-        let mut requests = Vec::new();
-        {
-            let textures = &self.textures;
-            let pending = &self.pending;
-            let failed = &self.failed;
-            let gallery_width = self.viewport.0;
-            for item in items {
-                let expanded = self.expanded_galleries.contains(&item.id);
-                if let Some(row) = self.rows.get_mut(&item.id) {
-                    let diagrams = diagrams(item, &self.diagrams, self.dark);
-                    let mut images = item.images.clone();
-                    let mut drawn = Vec::new();
-                    let mut note = "";
-                    for diagram in &diagrams {
-                        if self.asked_diagrams.insert(diagram.request.clone()) {
-                            actions.borrow_mut().push(Action::core(Event::LoadDiagram {
-                                key: diagram.key.clone(),
-                                source: item.blocks[diagram.block].text.clone(),
-                                dark: self.dark,
-                            }));
-                        }
-                        note = diagram.note;
-                        if let Some(url) = &diagram.url {
-                            if textures.contains_key(url) {
-                                drawn.push(diagram.block);
-                            }
-                            images.push(ImageView {
-                                name: "Diagram".into(),
-                                url: url.clone(),
-                                cache_key: diagram.key.clone(),
-                                ..Default::default()
-                            });
-                        }
-                    }
-                    row.draw(item, drawn, note, actions);
-                    row.sync_media(
-                        item,
-                        &images,
-                        actions,
-                        textures,
-                        pending,
-                        failed,
-                        &mut requests,
-                        gallery_width,
-                        expanded,
-                    );
-                }
-                if !item.group_summary.is_empty()
-                    && let Some(header) = self.groups.get_mut(&item.group)
+            self.headed = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !item.group_summary.is_empty())
+                .map(|(at, item)| (item.group.clone(), at))
+                .collect();
+            self.folded = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !item.fold_summary.is_empty())
+                .map(|(at, item)| (item.fold.clone(), at))
+                .collect();
+        } else {
+            for id in &changes.rows {
+                if let Some(&at) = self.places.get(id)
+                    && let (Some(kept), Some(item)) = (self.items.get_mut(at), items.get(at))
                 {
-                    let group_key = format!("group:{}", item.group);
-                    header.update(
-                        &item.group_summary,
-                        self.open_groups.contains(&item.group),
-                        self.expanded_galleries.contains(&group_key),
-                        &item.group_images,
-                        gallery_width,
-                        textures,
-                        actions,
-                    );
-                    header
-                        .gallery
-                        .sync(textures, pending, failed, &mut requests);
+                    kept.clone_from(item);
                 }
-            }
-        }
-        for (url, cache_key) in requests {
-            if self.pending.insert(url.clone()) {
-                actions
-                    .borrow_mut()
-                    .push(Action::FetchImage(FetchImage { url, cache_key }));
             }
         }
 
@@ -2030,52 +2565,13 @@ impl Transcript {
             .and_then(|find| Some((find.active_item_id.clone()?, find.active)));
         let reveal_match = active != self.active_match;
         self.active_match = active;
-        let found_group = items
+        let found = items
             .iter()
             .find(|item| item.find_active)
-            .map(|item| item.group.as_str());
-        self.visible_rows.clear();
-        for item in items {
-            if !item.group_summary.is_empty()
-                && let Some(header) = self.groups.get_mut(&item.group)
-            {
-                let expanded = self.open_groups.contains(&item.group)
-                    || found_group == Some(item.group.as_str());
-                let gallery_expanded = self
-                    .expanded_galleries
-                    .contains(&format!("group:{}", item.group));
-                header.update(
-                    &item.group_summary,
-                    expanded,
-                    gallery_expanded,
-                    &item.group_images,
-                    self.viewport.0,
-                    &self.textures,
-                    actions,
-                );
-            }
-            if let Some(row) = self.rows.get(&item.id) {
-                let open = item.find_active
-                    || self
-                        .expanded
-                        .get(&item.id)
-                        .copied()
-                        .unwrap_or(!item.collapsed);
-                let grouped = self.groups.contains_key(&item.group);
-                let show = !grouped
-                    || self.open_groups.contains(&item.group)
-                    || found_group == Some(item.group.as_str());
-                visible(row.root, show);
-                if show {
-                    self.visible_rows.push(row.root);
-                }
-                if item.checkpoint.is_some() {
-                    visible(row.diff_bar, true);
-                } else {
-                    visible(row.body, open);
-                    row.set_expanded(item, open);
-                }
-            }
+            .map(|item| (item.fold.clone(), item.group.clone()));
+        if reordered || refresh || resized || revealed.is_some() || self.found != found {
+            self.found = found;
+            self.list_lines();
         }
         let next_parent = thread.and_then(|page| {
             page.parent
@@ -2097,7 +2593,11 @@ impl Transcript {
                 let btn = add(
                     self.parent_banner,
                     button(
-                        if title.is_empty() { "Parent thread" } else { title },
+                        if title.is_empty() {
+                            "Parent thread"
+                        } else {
+                            title
+                        },
                         R_BUTTON_FLAT,
                         actions,
                         Action::core(Event::SelectThread {
@@ -2137,28 +2637,25 @@ impl Transcript {
                 visible(self.working_row, true);
             } else {
                 self.working_frame = 0;
-                unsafe { Rimage_set_texture(self.working_icon, icons::loader_frame(0)) };
+                set_icon(self.working_icon, icons::loader_frame(0));
                 visible(self.working_row, false);
             }
         }
         if visible_viewport {
-            if let Some(row) = revealed.and_then(|item| self.rows.get(&item.id)) {
-                unsafe { Rwidget_scroll_into_view(row.root) };
+            if let Some(item) = revealed {
+                position = Position::Shown(Line::Row(item.id.clone()));
                 self.revealing = None;
-            } else if reveal_match
-                && let Some((id, _)) = &self.active_match
-                && let Some(row) = self.rows.get(id)
-            {
-                unsafe { Rwidget_scroll_into_view(row.root) };
-            } else if at_end || switched {
-                unsafe { Rscroll_box_scroll_to_end(self.scroll) };
-            } else {
-                self.restore_anchor(anchor);
+            } else if reveal_match && let Some((id, _)) = &self.active_match {
+                position = Position::Shown(Line::Row(id.clone()));
             }
+            self.realize(position);
             self.remember_position();
-        } else if switched {
-            self.following = true;
-            self.anchor = None;
+        } else {
+            self.realize(position);
+            if switched {
+                self.following = true;
+                self.anchor = None;
+            }
         }
     }
 }

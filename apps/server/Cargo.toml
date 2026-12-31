@@ -5,9 +5,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+# The doc comments' code blocks are examples to read, not tests.
+doctest = false
+
 [[bin]]
 name = "domovoi-server"
 path = "src/main.rs"
+# The unit tests are the library's.
+test = false
 
 [features]
 default = ["tray", "preview-browser"]
@@ -17,82 +23,75 @@ default = ["tray", "preview-browser"]
 # The server's headless preview browser (`preview/browser.rs`): Chrome driven
 # over the DevTools protocol. Without it server preview tabs, the agents'
 # preview tools and `html_preview` answer that the browser is unavailable.
-preview-browser = ["dep:cdp-tungstenite"]
+preview-browser = ["dep:tokio-tungstenite"]
 tray = ["dep:tray-icon", "dep:tiny-skia", "dep:arboard", "dep:open", "dep:winit", "dep:gtk", "dep:dark-light"]
 
 [dependencies]
 async-stream = "0.3.6"
 axum.workspace = true
-base64 = "0.23.1"
-clap = { version = "4.6.7", features = ["derive"] }
-dirs = "7.0.0"
-domovoi-rpc.workspace = true
+base64.workspace = true
+clap.workspace = true
+dirs.workspace = true
+domovoi-rpc = { workspace = true, features = ["server", "axum"] }
 futures.workspace = true
-getrandom = "0.4.3"
-hex = "0.4.3"
-jiff = "0.2.42"
-regex = "1.13.1"
-parking_lot = "0.12.5"
-portable-pty = "0.9.0"
-vt100 = "0.18.1"
-rusqlite = { version = "0.42.0", features = ["bundled"] }
+hex.workspace = true
+jiff.workspace = true
+regex.workspace = true
+parking_lot.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # Says where in a settings file a value did not fit (already built for axum).
 serde_path_to_error = "0.1.20"
-sha2 = "0.11.1"
-domovoi-api = { path = "../../crates/domovoi-api" }
-domovoi-model = { path = "../../crates/domovoi-model" }
+sha2.workspace = true
+domovoi-api.workspace = true
+domovoi-model.workspace = true
+domovoi-forge.workspace = true
+domovoi-indexer.workspace = true
+domovoi-terminal.workspace = true
+domovoi-media.workspace = true
+domovoi-vcs.workspace = true
+domovoi-sys.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream = { version = "0.1.19", features = ["sync"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
-uuid = { version = "1.29.2", features = ["v4", "v5"] }
+time.workspace = true
+uuid = { workspace = true, features = ["v4", "v5"] }
 ignore = "0.4.34"
 grep-regex = "0.1.14"
 grep-searcher = "0.1.17"
 grep-matcher = "0.1.9"
 nucleo-matcher = "0.3.1"
-hmac = "0.13"
-imagesize = "0.14.0"
-image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
-resvg = { version = "0.47.0", default-features = false, features = ["text", "system-fonts", "raster-images"] }
-roxmltree = "0.21.2"
-unicode-normalization = "0.1.26"
-unicode-segmentation = "1.12"
-encoding_rs = "0.8"
-url = "2.5.8"
-qrcode = { version = "0.14.1", default-features = false }
-# Mermaid diagrams drawn for the clients (`diagrams.rs`); bundled fonts, so a
-# diagram looks the same on every server.
-merman = { version = "=0.10.0", default-features = false, features = ["all-diagrams", "native-fonts", "png"] }
-merman-export = { version = "=0.10.0", default-features = false, features = ["bundled-fonts"] }
+hmac.workspace = true
+imagesize.workspace = true
+image = { workspace = true, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+unicode-normalization.workspace = true
+url.workspace = true
+qrcode.workspace = true
 # APNs: HTTP/2 to Apple, ES256 provider tokens. iroh already brings rustls
 # (without a provider) and ring; main installs ring as the provider.
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "http2", "rustls-no-provider"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
-ring = "0.17.14"
-domovoi-remote = { path = "../../crates/domovoi-remote" }
-domovoi-local = { path = "../../crates/domovoi-local" }
+reqwest.workspace = true
+rustls.workspace = true
+ring.workspace = true
+domovoi-remote = { workspace = true, features = ["server", "bridge"] }
+domovoi-local.workspace = true
+hyper-util = { version = "0.1.22", features = ["server-auto", "tokio", "http1", "http2", "service"] }
 tokio-util.workspace = true
-tracing-appender = "0.2.4"
-libc = "0.2.189"
-sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
-memchr = "2.8.3"
+tracing-appender.workspace = true
+libc.workspace = true
+sysinfo.workspace = true
+memchr.workspace = true
+notify.workspace = true
 tray-icon = { version = "0.26.1", optional = true }
 tiny-skia = { version = "0.11.4", optional = true }
-arboard = { version = "3.6.1", optional = true, default-features = false }
+arboard = { workspace = true, optional = true }
 open = { version = "5.3.2", optional = true }
 similar = { version = "2", default-features = false, features = ["text"] }
-# Attachment document text (`document_text.rs`): OOXML archives (deflate only,
-# pure Rust) and PDF text (no rayon or chrono).
-zip = { version = "9.4.2", default-features = false, features = ["deflate-flate2"] }
-lopdf = { version = "0.46.0", default-features = false }
-# The DevTools client of the preview browser: the version axum's WebSockets
-# already build, renamed apart from the tests' newer one.
-cdp-tungstenite = { package = "tokio-tungstenite", version = "0.29.0", default-features = false, features = ["handshake"], optional = true }
+# The DevTools client of the preview browser (the version axum's WebSockets
+# already build).
+tokio-tungstenite = { workspace = true, features = ["handshake"], optional = true }
 # gzip and brotli for HTTP responses (`http::compression`), not the RPC socket.
 tower-http = { version = "0.6.11", default-features = false, features = ["compression-gzip", "compression-br"] }
 # Reads Codex's config.toml, for the MCP servers it names.
@@ -105,7 +104,7 @@ winit = { version = "0.30.13", optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 # Launch at login for "Domovoi Server.app": a login item (SMAppService, macOS 13+).
 objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-foundation = { workspace = true, features = ["std", "NSError", "NSString"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", optional = true }
@@ -119,21 +118,34 @@ dark-light = { version = "2", optional = true }
 # The status bar icon's Windows workarounds, the launch-at-login registry
 # value, and `win.rs`: job objects, owner-only ACLs, listening ports,
 # keep-awake, free space, the computer name.
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security",
-    "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects",
-    "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation",
-    "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging",
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]
 # The Windows executable's icon (build.rs).
-winresource = { version = "0.1.34", default-features = false }
+winresource.workspace = true
 
 [dev-dependencies]
+domovoi-sys = { workspace = true, features = ["test-util"] }
 # Measurements only: counting commits and listing the statements a workload runs.
-rusqlite = { version = "0.42.0", features = ["bundled", "hooks", "trace"] }
-tokio-tungstenite = "0.30.0"
+rusqlite = { workspace = true, features = ["hooks", "trace"] }
+tokio-tungstenite = { workspace = true, features = ["default"] }
 # Reads the gzip bodies the compression tests ask for.
-flate2 = "1.1.11"
+flate2.workspace = true
 

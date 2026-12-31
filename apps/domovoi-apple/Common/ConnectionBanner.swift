@@ -38,7 +38,6 @@ struct MachineWarningBanner: View {
 /// disconnected by the user (with Connect).
 struct ConnectionBanner: View {
     @ObservedObject var core: Core
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var connection: ConnectionView { core.view.connection }
 
@@ -61,63 +60,23 @@ struct ConnectionBanner: View {
 
     var body: some View {
         if let kind {
-            HStack(alignment: .center, spacing: Space.s) {
-                icon(kind).foregroundStyle(color(kind)).iconColumn(Size.rowIcon)
-                VStack(alignment: .leading, spacing: Space.xxs) {
-                    headline(kind).font(.footnote.weight(.semibold))
-                    if let detail = detail(kind) {
-                        Text(detail).font(TypeRole.meta).lineLimit(4).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 0)
-                switch kind {
-                case .waiting:
-                    Button("Retry Now") { core.update(.reconnect) }
-                        .font(.footnote.weight(.semibold))
-                        .glassButton()
-                case .disconnected:
-                    Button("Connect") { core.update(.reconnect) }
-                        .font(.footnote.weight(.semibold))
-                        .glassButton()
-                default:
-                    EmptyView()
-                }
-            }
-            .padding(.horizontal, Space.l)
-            .padding(.vertical, Space.m)
-            .glassPanel(tint: color(kind))
+            MevConnectionBanner(
+                state: state(kind),
+                detail: detail(kind),
+                actionLabel: kind == .waiting ? "Retry Now" : kind == .disconnected ? "Connect" : nil,
+                onAction: { core.update(.reconnect) }
+            )
             // The composer panel's own side inset: their edges line up.
             .padding(.horizontal, Space.s)
-            .accessibilityElement(children: .combine)
-            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
         }
     }
 
-    @ViewBuilder
-    private func icon(_ kind: Kind) -> some View {
+    private func state(_ kind: Kind) -> MevConnectionBanner.State {
         switch kind {
-        case .offline: Image(systemName: "wifi.slash")
-        case .waiting: Image(systemName: "arrow.triangle.2.circlepath")
-        case .trying: ProgressView().controlSize(.small)
-        case .disconnected: Image(systemName: "bolt.horizontal.circle")
-        }
-    }
-
-    @ViewBuilder
-    private func headline(_ kind: Kind) -> some View {
-        switch kind {
-        case .offline: Text("No network")
-        case .trying: Text(connection.state == "connecting" ? "Connecting…" : "Reconnecting…")
-        case .disconnected: Text("Disconnected")
-        case .waiting:
-            if let retryAt = core.retryAt {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    let left = max(1, Int(retryAt.timeIntervalSince(context.date).rounded(.up)))
-                    Text("Reconnecting in \(left) s")
-                }
-            } else {
-                Text("Reconnecting…")
-            }
+        case .offline: .offline
+        case .disconnected: .disconnected
+        case .trying: connection.state == "connecting" ? .connecting : .reconnecting
+        case .waiting: core.retryAt.map { .waiting(retryAt: $0) } ?? .reconnecting
         }
     }
 
@@ -145,12 +104,5 @@ struct ConnectionBanner: View {
 
     private var serverName: String {
         connection.environments.first { $0.id == connection.activeEnvironmentId }?.label ?? "the server"
-    }
-
-    private func color(_ kind: Kind) -> Color {
-        switch kind {
-        case .offline, .disconnected: return .gray
-        case .waiting, .trying: return .orange
-        }
     }
 }

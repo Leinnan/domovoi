@@ -609,12 +609,12 @@
   },
   "models": [
    {
-    "slug": "claude-opus-5-5",
-    "name": "Claude Opus 5.5",
+    "slug": "claude-opus-5-6",
+    "name": "Claude Opus 5.6",
     "aliases": [
      "opus",
-     "opus-5.5",
-     "claude-opus-5.5"
+     "opus-5.6",
+     "claude-opus-5.6"
     ],
     "isCustom": false,
     "isDefault": true,
@@ -659,22 +659,17 @@
        "id": "ultracode",
        "label": "Ultracode",
        "type": "boolean"
-      },
-      {
-       "id": "fastMode",
-       "label": "Fast Mode",
-       "type": "boolean"
       }
      ]
     }
    },
    {
-    "slug": "claude-sonnet-5-5",
-    "name": "Claude Sonnet 5.5",
+    "slug": "claude-sonnet-5-6",
+    "name": "Claude Sonnet 5.6",
     "aliases": [
      "sonnet",
-     "sonnet-5.5",
-     "claude-sonnet-5.5"
+     "sonnet-5.6",
+     "claude-sonnet-5.6"
     ],
     "isCustom": false,
     "capabilities": {
@@ -690,12 +685,12 @@
         },
         {
          "id": "medium",
-         "label": "Medium"
+         "label": "Medium",
+         "isDefault": true
         },
         {
          "id": "high",
-         "label": "High",
-         "isDefault": true
+         "label": "High"
         },
         {
          "id": "xhigh",
@@ -875,6 +870,65 @@
       {
        "id": "ultracode",
        "label": "Ultracode",
+       "type": "boolean"
+      }
+     ]
+    }
+   },
+   {
+    "slug": "claude-opus-5-5",
+    "name": "Claude Opus 5.5",
+    "aliases": [
+     "opus-5.5",
+     "claude-opus-5.5"
+    ],
+    "isCustom": false,
+    "isLegacy": true,
+    "capabilities": {
+     "optionDescriptors": [
+      {
+       "id": "effort",
+       "label": "Reasoning",
+       "type": "select",
+       "options": [
+        {
+         "id": "low",
+         "label": "Low"
+        },
+        {
+         "id": "medium",
+         "label": "Medium",
+         "isDefault": true
+        },
+        {
+         "id": "high",
+         "label": "High"
+        },
+        {
+         "id": "xhigh",
+         "label": "Extra High"
+        },
+        {
+         "id": "max",
+         "label": "Max"
+        },
+        {
+         "id": "ultrathink",
+         "label": "Ultrathink"
+        }
+       ],
+       "promptInjectedValues": [
+        "ultrathink"
+       ]
+      },
+      {
+       "id": "ultracode",
+       "label": "Ultracode",
+       "type": "boolean"
+      },
+      {
+       "id": "fastMode",
+       "label": "Fast Mode",
        "type": "boolean"
       }
      ]
@@ -1154,6 +1208,60 @@
       {
        "id": "fastMode",
        "label": "Fast Mode",
+       "type": "boolean"
+      }
+     ]
+    }
+   },
+   {
+    "slug": "claude-sonnet-5-5",
+    "name": "Claude Sonnet 5.5",
+    "aliases": [
+     "sonnet-5.5",
+     "claude-sonnet-5.5"
+    ],
+    "isCustom": false,
+    "isLegacy": true,
+    "capabilities": {
+     "optionDescriptors": [
+      {
+       "id": "effort",
+       "label": "Reasoning",
+       "type": "select",
+       "options": [
+        {
+         "id": "low",
+         "label": "Low"
+        },
+        {
+         "id": "medium",
+         "label": "Medium"
+        },
+        {
+         "id": "high",
+         "label": "High",
+         "isDefault": true
+        },
+        {
+         "id": "xhigh",
+         "label": "Extra High"
+        },
+        {
+         "id": "max",
+         "label": "Max"
+        },
+        {
+         "id": "ultrathink",
+         "label": "Ultrathink"
+        }
+       ],
+       "promptInjectedValues": [
+        "ultrathink"
+       ]
+      },
+      {
+       "id": "ultracode",
+       "label": "Ultracode",
        "type": "boolean"
       }
      ]

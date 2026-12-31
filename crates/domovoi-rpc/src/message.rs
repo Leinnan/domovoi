@@ -96,11 +96,23 @@ pub struct Hello {
     /// The client's protocol version.
     pub protocol: u32,
     /// A one-time ticket for the session, minted over authenticated HTTP.
+    #[serde(default)]
     pub ticket: String,
+    /// Optional device-bound bearer token (iroh `RPC_ALPN` only): skips the
+    /// HTTP `/api/auth/websocket-ticket/rpc` round trip when supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer: Option<String>,
     /// Send large frames packed ([`crate::packed::pack_bytes`]).
     #[serde(default)]
     pub pack: bool,
+    /// Optional transport capabilities (e.g. `"windowed-ack"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
+
+/// Capability name enabling credit-based stream acknowledgements (up to
+/// [`crate::connection::WINDOWED_ACK_CHUNKS`] chunks in flight per stream).
+pub const CAP_WINDOWED_ACK: &str = "windowed-ack";
 
 /// The server's answer to a [`Hello`], before any other message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

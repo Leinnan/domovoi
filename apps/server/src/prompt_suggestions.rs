@@ -627,6 +627,7 @@ async fn generate(
             model_backend: asked.backend,
             investigate: false,
             attended: asked.attended,
+            plan_allowed: false,
         },
         asked.service,
     )

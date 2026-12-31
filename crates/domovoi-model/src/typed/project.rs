@@ -239,6 +239,12 @@ pub struct ProjectShell {
         skip_serializing_if = "Option::is_none"
     )]
     pub archived_at: Option<Option<Timestamp>>,
+    /// The bot whose own folder this is: never shown or picked as a project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    /// Ids of the user tags on this project; its threads inherit them in search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_ids: Option<Vec<String>>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

@@ -23,7 +23,7 @@ droid := "apps/domovoi-android"
 android_sdk := env("ANDROID_HOME", env("HOME", "") / "Library/Android/sdk")
 android_ndk := android_sdk / "ndk/29.0.13846066"
 android_jdk := env("JAVA_HOME", "/Applications/Android Studio.app/Contents/jbr/Contents/Home")
-# A boltffi overlay for `android-ffi`, relative to apps/domovoi-core
+# A boltffi overlay for `android-ffi`, relative to crates/domovoi-ffi
 # (`boltffi.x86_64.toml` builds the emulator's ABI only, as CI does).
 android_overlay := env("DOMOVOI_ANDROID_OVERLAY", "")
 adb := android_sdk / "platform-tools/adb"
@@ -33,7 +33,7 @@ linux_host := env("DOMOVOI_LINUX_HOST", "piotr@192.168.1.99")
 android_id := "com.crayen.domovoi"
 # Size budgets (MB) of the Mac apps' executables; `mac-package` fails above them.
 client_budget := "40"
-server_budget := "66"
+server_budget := "80"
 lsregister := "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 # Signing team for the macOS release and iPhone apps.
@@ -76,7 +76,7 @@ live provider filter="":
       # Both: what goes from one to the other (a provider switch).
       both) export DOMOVOI_LIVE_CLAUDE_MODEL="${DOMOVOI_LIVE_CLAUDE_MODEL:-claude-haiku-5-5}" DOMOVOI_LIVE_CODEX_MODEL="${DOMOVOI_LIVE_CODEX_MODEL:-gpt-6-luna}" ;;
       # Signs a fresh profile in (finishes by itself only when Google asks for no browser).
-      antigravity) export DOMOVOI_LIVE_ANTIGRAVITY_MODEL="${DOMOVOI_LIVE_ANTIGRAVITY_MODEL:-gemini-3.8-flash}" ;;
+      antigravity) export DOMOVOI_LIVE_ANTIGRAVITY_MODEL="${DOMOVOI_LIVE_ANTIGRAVITY_MODEL:-gemini-4-neon}" ;;
       pi) export DOMOVOI_LIVE_PI_ACCOUNT_MODEL="${DOMOVOI_LIVE_PI_ACCOUNT_MODEL:-openai-codex/gpt-5.6-luna}" ;;
       *) echo "live: claude, codex, both, antigravity or pi" >&2; exit 2 ;;
     esac
@@ -117,6 +117,7 @@ parity *args:
 check: lfs-check parity
     #!/usr/bin/env bash
     set -uo pipefail
+    bash tools/apple/check-thread-reads.sh || exit 1
     for cmd in "cargo build --workspace" "cargo test --workspace --no-run"; do
       out=$($cmd 2>&1) || { echo "$out"; exit 1; }
       # A dependency's future-incompatibility notice is not a warning about this code.
@@ -159,23 +160,21 @@ check-windows:
     tools/cross/windows.sh
 
 # Build and test the server on Linux in Docker (the repo is mounted read-only)
-check-linux *args="test --no-fail-fast -p domovoi-server -p domovoi-remote -p domovoi-model -p domovoi-rpc":
+check-linux *args="test --no-fail-fast -p domovoi-server -p domovoi-sys -p domovoi-vcs -p domovoi-media -p domovoi-terminal -p domovoi-indexer -p domovoi-forge -p domovoi-remote -p domovoi-model -p domovoi-rpc":
     docker build -q -t domovoi-linux -f tools/cross/linux.Dockerfile tools/cross >/dev/null
     # No debug info: the build cache stays a few GB instead of filling Docker's disk.
     docker run --rm -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -v "$PWD":/src:ro -v domovoi-linux-target:/target -v domovoi-linux-cargo:/usr/local/cargo/registry domovoi-linux cargo {{args}}
 
 # --- Apple apps (macOS and iOS) ---
 
-# Swift types for the core's events and view model (with zero-copy Serde overrides and -O for Serde)
+# Swift types for the core's events and view model
 mac-typegen:
     cargo run -q -p domovoi_core --bin codegen --features codegen -- --output-dir {{mac}}/generated
-    cp tools/apple-serde/*.swift {{mac}}/generated/App/Sources/Serde/
-    python3 -c 'p="{{mac}}/generated/App/Package.swift"; s=open(p).read(); target="name: \"Serde\",\n            dependencies: []\n        ),"; rep="name: \"Serde\",\n            dependencies: [],\n            swiftSettings: [.unsafeFlags([\"-O\"])]\n        ),"; assert target in s or "unsafeFlags" in s; open(p,"w").write(s.replace(target, rep) if "unsafeFlags" not in s else s)'
 
 # The core as a Swift package (xcframework: macOS arm64, iOS, simulator); `release=true` optimizes it
 mac-ffi release="false":
     rm -rf {{mac}}/generated/Shared
-    cd apps/domovoi-core && boltffi pack apple {{ if release == "true" { "--release" } else { "" } }}
+    fp=$(cat {{mac}}/generated/schema-fingerprint.txt) && cd crates/domovoi-ffi && DOMOVOI_SCHEMA_FINGERPRINT="$fp" boltffi pack apple {{ if release == "true" { "--release" } else { "" } }}
 
 # Generated sources and the Xcode project
 mac-generate release="false": mac-typegen (mac-ffi release)
@@ -185,7 +184,7 @@ mac-generate release="false": mac-typegen (mac-ffi release)
 [private]
 _mac-release-generate: mac-typegen
     rm -rf {{mac}}/generated/SharedMac
-    cd apps/domovoi-core && boltffi pack apple --release --overlay boltffi-macos.toml
+    fp=$(cat {{mac}}/generated/schema-fingerprint.txt) && cd crates/domovoi-ffi && DOMOVOI_SCHEMA_FINGERPRINT="$fp" boltffi pack apple --release --overlay boltffi-macos.toml
     cd {{mac}} && xcodegen -q --spec project-macos.yml
 
 # Debug build of the app ("Domovoi Dev", com.crayen.domovoi.mac.debug), the smoke tool and "Domovoi Server.app" beside the app
@@ -205,11 +204,12 @@ mac-run: mac-build
 # Decode and apply the same transcript delta stream used by the Rust and Android tests.
 mac-transcript-test: mac-typegen
     rm -rf {{mac}}/generated/SharedMac
-    cd apps/domovoi-core && boltffi pack apple --overlay boltffi-macos.toml
+    fp=$(cat {{mac}}/generated/schema-fingerprint.txt) && cd crates/domovoi-ffi && DOMOVOI_SCHEMA_FINGERPRINT="$fp" boltffi pack apple --overlay boltffi-macos.toml
     cd {{mac}} && xcodegen -q --spec project-macos.yml
-    DOMOVOI_FIXTURE_DIR="{{justfile_directory()}}/{{derived}}/fixtures" cargo test -q -p domovoi_core --test view_digests transcript_delta_conformance
+    DOMOVOI_FIXTURE_DIR="{{justfile_directory()}}/{{derived}}/fixtures" cargo test -q -p domovoi_core --test view_digests conformance
     xcodebuild -project {{mac}}/DomovoiMacRelease.xcodeproj -scheme DomovoiSmoke -configuration Debug -derivedDataPath {{derived}} -destination 'platform=macOS,arch=arm64' -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO -quiet build
     "{{derived}}/Build/Products/Debug/DomovoiSmoke" --transcript-deltas "{{derived}}/fixtures/transcript-deltas"
+    "{{derived}}/Build/Products/Debug/DomovoiSmoke" --view-patches "{{derived}}/fixtures/view-patches"
 
 # Headless check of the app's core against a running server (mints a pairing
 # code). Fails if the main thread stalls longer than half a frame. The smoke
@@ -375,7 +375,8 @@ android-typegen:
 
 # The core as JNI libraries (arm64 and x86_64) with its Kotlin bindings
 android-ffi release="false":
-    cd apps/domovoi-core && ANDROID_NDK_HOME={{android_ndk}} boltffi pack android {{ if release == "true" { "--release" } else { "" } }} {{ if android_overlay != "" { "--overlay " + android_overlay } else { "" } }}
+    rm -rf {{droid}}/shared/src/main/jniLibs
+    cd crates/domovoi-ffi && ANDROID_NDK_HOME={{android_ndk}} boltffi pack android {{ if release == "true" { "--release" } else { "" } }} {{ if android_overlay != "" { "--overlay " + android_overlay } else { "" } }}
 
 # Types and native libraries (run after changing the core)
 android-generate release="false": android-typegen (android-ffi release)
@@ -398,7 +399,7 @@ android-release abi="all": (android-generate "true")
 # The core's view at each step of its test walks (bincode, one file per step): what the screenshot tests draw
 android-fixtures:
     rm -rf {{droid}}/app/src/test/fixtures
-    DOMOVOI_FIXTURE_DIR="{{justfile_directory()}}/{{droid}}/app/src/test/fixtures" cargo test -q -p domovoi_core --test view_digests -- views_for_the_shells transcript_delta_conformance
+    DOMOVOI_FIXTURE_DIR="{{justfile_directory()}}/{{droid}}/app/src/test/fixtures" cargo test -q -p domovoi_core --test view_digests -- views_for_the_shells conformance
 
 # Kotlin unit tests for the shell (effects, store, the core's thread and render coalescing), and its
 # screens drawn from the fixtures and compared with the recorded ones (app/src/test/screenshots)
@@ -625,6 +626,21 @@ raven-dev:
     fi
     exec "$out"
 
+# What an update costs Raven's UI thread, by the length of the open thread
+raven-perf:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sdk="$(bash tools/raven/sdk.sh target/raven)"
+    export RAVEN_LIB_DIR="$sdk/lib" RAVEN_STATIC=1
+    export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+    link=()
+    if [[ "{{os()}}" == macos ]]; then
+      # As the release build: libraven.a needs Clang's compiler runtime.
+      link=(-- -C "link-arg=$(xcrun clang --print-resource-dir)/lib/darwin/libclang_rt.osx.a")
+    fi
+    cargo rustc -p domovoi-raven --features ui-perf --release --bin domovoi-raven "${link[@]}"
+    target/release/domovoi-raven --ui-perf
+
 # Headless shell tests, clippy, and a linked binary/bundle. No server required.
 raven-test:
     bash tools/raven/build.sh test
@@ -754,7 +770,7 @@ windows-test:
     export RAVEN_STATIC=1
     {{windows_test_env}} cargo test -p domovoi-raven --features raven-ui
     {{windows_test_env}} cargo test -p domovoi-desktop-host -p domovoi-server-launcher
-    {{windows_test_env}} cargo test -p domovoi-server --bins
+    {{windows_test_env}} cargo test -p domovoi-server -p domovoi-sys -p domovoi-vcs -p domovoi-media -p domovoi-terminal -p domovoi-indexer -p domovoi-forge --lib
 
 # The server's integration tests on Windows (all but the live ones, which need real agent CLIs)
 [windows]

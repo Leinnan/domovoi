@@ -296,6 +296,14 @@ async fn checks(home: &Path, host: &str, port: u16, relays: &[String]) -> Vec<Ch
     out.push(check_secrets(home));
     out.push(check_private(home));
     out.push(check_local(home, environment_id.as_deref()));
+    out.push(Check::new(
+        "transport",
+        Status::Ok,
+        format!(
+            "TCP HTTP/1.1 + HTTP/2 (h2c); QUIC 1-RTT ({})",
+            domovoi_remote::ZERO_RTT_POLICY
+        ),
+    ));
     out.push(check_autostart(home, host, port, relays));
     if let Some(service) = crate::service::summary() {
         out.push(Check::new(

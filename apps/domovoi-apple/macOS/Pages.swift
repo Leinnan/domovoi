@@ -75,7 +75,11 @@ struct PaletteSheet: View {
                         ForEach(Array(palette.items.enumerated()), id: \.element.id) { index, item in
                             Button { runItem(item.id) } label: {
                                 HStack(spacing: Space.s + Space.xxs) {
-                                    Image(systemName: item.symbol).frame(width: 18).foregroundStyle(.secondary)
+                                    if let look = item.itemLook {
+                BotPicture(look: look, size: 18)
+            } else {
+                Image(systemName: item.symbol).frame(width: 18).foregroundStyle(.secondary)
+            }
                                     VStack(alignment: .leading, spacing: Space.xxs / 2) {
                                         Text(item.title).lineLimit(1)
                                             .font(item.kind == "match" ? TypeRole.mono : .body)
@@ -118,6 +122,97 @@ struct PaletteSheet: View {
     }
 }
 
+// MARK: - Limits & Credits
+
+struct LimitsPage: View {
+    @ObservedObject var core: Core
+
+    private var limits: LimitsView { core.view.limits }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Space.xl) {
+                header
+                if limits.providers.isEmpty && limits.balances.isEmpty {
+                    ContentUnavailableView(
+                        "No limits reported",
+                        systemImage: "gauge.with.dots.needle.50percent",
+                        description: Text("Connect a subscription provider or balance-reporting service to track quotas here.")
+                    )
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                } else {
+                    if !limits.balances.isEmpty {
+                        section("Remaining Credits & Balances") {
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: 320, maximum: 560), spacing: Space.m, alignment: .top)],
+                                spacing: Space.m
+                            ) {
+                                ForEach(limits.balances, id: \.serviceId) { balance in
+                                    AccountBalanceCard(balance: balance) {
+                                        core.update(balance.refreshEvent)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !limits.providers.isEmpty {
+                        section("Rate Limits & Quota Allowances") {
+                            LazyVGrid(
+                                columns: [GridItem(.adaptive(minimum: 270, maximum: 400), spacing: Space.m, alignment: .top)],
+                                spacing: Space.m
+                            ) {
+                                ForEach(limits.providers, id: \.cardId) { provider in
+                                    LimitsCard(limits: provider) {
+                                        core.update(.refreshServiceUsage(id: provider.serviceId))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LimitsLegendFooter(providers: limits.providers)
+                }
+            }
+            .padding(Space.xl)
+            .frame(maxWidth: 1180, alignment: .leading)
+        }
+        .navigationTitle("Limits & Credits")
+        .toolbar {
+            ToolbarItem {
+                Button { core.update(.showRoute(route: "usage")) } label: {
+                    Label("Usage", systemImage: "chart.bar")
+                }
+                .help("Historical token usage and estimated costs")
+            }
+            ToolbarItem {
+                RefreshLimitsButton(refreshing: limits.refreshing) { core.update(.refreshLimits) }
+            }
+        }
+        .onAppear { core.update(.loadLimits) }
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Space.m) {
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                Text("Limits & Credits")
+                    .font(.title.bold())
+                Text("Current quotas, remaining credits, and rate limits across providers")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: Space.s)
+            LimitsStatusPill(limits: limits)
+        }
+    }
+
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: Space.m) {
+            Text(title)
+                .font(.headline)
+            content()
+        }
+    }
+}
+
 // MARK: - Usage
 
 struct UsagePage: View {
@@ -141,22 +236,6 @@ struct UsagePage: View {
                 if !usage.providers.isEmpty {
                     UsageProviderFilter(usage: usage) { core.update(.filterUsageProvider(provider: $0)) }
                 }
-                if !usage.balances.isEmpty {
-                    GroupBox("Account balances") {
-                        AccountBalancesSection(balances: usage.balances) { core.update($0.refreshEvent) }
-                            .padding(Space.s)
-                            .frame(maxWidth: 520, alignment: .leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                if !usage.accountUsage.isEmpty {
-                    GroupBox("Account usage") {
-                        AccountUsageSection(usages: usage.accountUsage) { core.update($0.refreshEvent) }
-                            .padding(Space.s)
-                            .frame(maxWidth: 520, alignment: .leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
                 if usage.loading, usage.rows.isEmpty {
                     ProgressView().frame(maxWidth: .infinity, minHeight: 200)
                 } else if usage.rows.isEmpty {
@@ -174,14 +253,6 @@ struct UsagePage: View {
                     }
                     GroupBox(usage.hourly ? "By hour" : "By day") { table(usage.rows, byDay: true).frame(height: tableHeight(usage.rows.count, max: 360)) }
                 }
-                if !usage.limits.isEmpty {
-                    GroupBox("Limits") {
-                        ProviderLimitsSection(limits: usage.limits)
-                            .padding(Space.s)
-                            .frame(maxWidth: 520, alignment: .leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
                 if !usage.notice.isEmpty { Text(usage.notice).font(.caption).foregroundStyle(.secondary) }
             }
             .padding(Space.xl)
@@ -191,7 +262,17 @@ struct UsagePage: View {
         .toolbar {
             if usage.loading, !usage.rows.isEmpty { ToolbarItem { ProgressView().controlSize(.small) } }
             ToolbarItem {
-                RefreshLimitsButton(refreshing: usage.limitsRefreshing) { core.update(.refreshUsageLimits) }
+                Button { core.update(.showRoute(route: "limits")) } label: {
+                    Label("Limits", systemImage: "gauge.with.dots.needle.67percent")
+                }
+                .help("Live rate limits, coding-plan quotas, and account balances")
+            }
+            ToolbarItem {
+                Button { core.update(.loadUsage(days: usage.days == 0 ? 7 : usage.days)) } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .disabled(usage.loading)
+                .help("Reload historical token usage")
             }
         }
     }

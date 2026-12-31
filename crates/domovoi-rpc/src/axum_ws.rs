@@ -65,8 +65,12 @@ pub async fn serve_websocket_until<C: Send + Sync + 'static>(
                     dead.cancel();
                     return;
                 }
-                if pings.send(Message::Ping(Vec::new().into())).await.is_err() {
-                    return;
+                if let Err(err) = pings.try_send(Message::Ping(Vec::new().into())) {
+                    if err.is_disconnected() {
+                        return;
+                    }
+                    // Queue saturated (slow/dead client): keep looping so the silence
+                    // deadline fires instead of blocking here.
                 }
             }
         })

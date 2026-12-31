@@ -778,9 +778,23 @@ fn model_services_are_configured_in_the_home_directory_when_no_server_runs() {
         .port();
     let (code, out, _) = services(&home, port, &["presets"], &[], None);
     assert!(
-        code == 0 && out.contains("deepseek") && out.contains("local-responses"),
+        code == 0
+            && out.contains("deepseek")
+            && out.contains("omlx")
+            && out.contains("local-responses"),
         "{out}"
     );
+
+    let (code, out, err) = services(
+        &home,
+        port,
+        &["detect", "--json"],
+        &[("DOMOVOI_OMLX_URL", "http://127.0.0.1:9")],
+        None,
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    let detected: Value = serde_json::from_str(&out).unwrap();
+    assert!(detected["detected"].is_array(), "{detected}");
 
     // A vendor service needs its key, which is never an argument.
     let (code, _, err) = services(&home, port, &["add", "--preset", "deepseek"], &[], None);

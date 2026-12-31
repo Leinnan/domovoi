@@ -13,6 +13,7 @@
     reason = "the JSON schema given to the model and the model's raw answer"
 )]
 
+use crate::claude_acp::background::{Behind, instance_for};
 use domovoi_model::typed::{
     ModelServiceRef, OptionSelection, OptionValue, ServerSettings, TextGenerationModelSelection,
 };
@@ -208,7 +209,12 @@ impl Selection {
     fn of(selection: &TextGenerationModelSelection) -> Self {
         let effort = |options: &Vec<OptionSelection>| match &options
             .iter()
-            .find(|o| matches!(o.id.as_str(), "effort" | "reasoningEffort" | "thought_level"))?
+            .find(|o| {
+                matches!(
+                    o.id.as_str(),
+                    "effort" | "reasoningEffort" | "thought_level"
+                )
+            })?
             .value
         {
             OptionValue::Choice(effort) => Some(effort.clone()),
@@ -247,6 +253,8 @@ pub struct Request<'a, A> {
     /// A person asked for it (or it serves a run one sent): Claude writes on
     /// a claude.ai subscription only for that, and only where settings allow.
     pub attended: bool,
+    /// Nobody asked, but a person let what does use their plan.
+    pub plan_allowed: bool,
 }
 
 /// One run of a CLI: what `generate` was asked, without the answer's type.
@@ -262,7 +270,7 @@ struct Run<'a> {
     investigate: bool,
     /// Optional custom `--settings` JSON string for Claude (e.g. `PreToolUse` review-tool-guard hook).
     claude_settings_json: Option<String>,
-    attended: bool,
+    behind: Behind,
     /// The model service a Codex model is on (`generate_on`).
     codex_service: Option<ModelServiceRef>,
 }
@@ -327,7 +335,10 @@ async fn generate_through<A: DeserializeOwned>(
         model,
         req.investigate,
         None,
-        req.attended,
+        Behind {
+            attended: req.attended,
+            plan_allowed: req.plan_allowed,
+        },
         &req.model_backend,
         codex_service,
     )
@@ -377,7 +388,8 @@ pub async fn generate_with_failover<A: DeserializeOwned>(
         .map_err(|_| error(operation, "Review runner is shutting down."))?;
     let mut failovers = 0u32;
     let mut last_err = None;
-    for (idx, cand) in candidates.iter().enumerate() {
+    let count = candidates.len();
+    for (idx, mut cand) in candidates.into_iter().enumerate() {
         // An instance that is switched off is no candidate (`crate::provider_switch`).
         if let Some(off) = crate::provider_switch::of(&cand.instance_id)
             .message(&crate::provider_switch::label(&cand.instance_id))
@@ -389,11 +401,14 @@ pub async fn generate_with_failover<A: DeserializeOwned>(
         // next one is tried, and its refusal is the answer if none is left.
         if cand.driver == crate::providers::CLAUDE
             && !crate::model_services::claude::is_direct_api(model_backend)
-            && let Err(refused) =
-                crate::claude_acp::account::allows(&cand.instance_id, attended).await
         {
-            last_err = Some(error(operation, refused));
-            continue;
+            match instance_for(&cand.instance_id, &cand.model, attended.into(), false).await {
+                Ok(paying) => cand.instance_id = paying,
+                Err(refused) => {
+                    last_err = Some(error(operation, refused));
+                    continue;
+                }
+            }
         }
         // The same for a Codex on a ChatGPT plan.
         if cand.driver == crate::providers::CODEX
@@ -419,7 +434,7 @@ pub async fn generate_with_failover<A: DeserializeOwned>(
             cand.model.clone(),
             investigate,
             claude_settings_json.clone(),
-            attended,
+            attended.into(),
             model_backend,
             None,
         )
@@ -441,7 +456,7 @@ pub async fn generate_with_failover<A: DeserializeOwned>(
                         err.detail.clone(),
                     );
                     last_err = Some(err);
-                    if idx + 1 < candidates.len() {
+                    if idx + 1 < count {
                         failovers += 1;
                         continue;
                     }
@@ -470,7 +485,7 @@ async fn run_once<A: DeserializeOwned>(
     model: String,
     investigate: bool,
     claude_settings_json: Option<String>,
-    attended: bool,
+    behind: Behind,
     model_backend: &domovoi_model::typed::ModelBackendRef,
     codex_service: Option<ModelServiceRef>,
 ) -> Result<A, TextGenerationError> {
@@ -495,7 +510,7 @@ async fn run_once<A: DeserializeOwned>(
         model,
         investigate,
         claude_settings_json,
-        attended,
+        behind,
         codex_service,
     };
     let result = match crate::orchestration::commands::driver_for_instance(instance).as_str() {
@@ -623,15 +638,16 @@ async fn run_claude(
         ));
     }
     // A direct API bills its own key: no claude.ai account is asked.
+    let mut instance = req.instance.to_owned();
     if !crate::model_services::claude::is_direct_api(&req.model_backend) {
-        crate::claude_acp::account::allows(req.instance, req.attended)
+        instance = instance_for(&instance, &req.model, req.behind, req.behind.plan_allowed)
             .await
             .map_err(|e| own_error(op, e))?;
     }
     let launch = crate::claude_acp::launch_for(
         &req.model_backend,
-        req.instance,
-        crate::claude_acp::guarded(req.attended),
+        &instance,
+        crate::claude_acp::guarded(req.behind.attended || req.behind.plan_allowed),
         false,
     )
     .map_err(|e| own_error(op, e))?;
@@ -668,6 +684,10 @@ async fn run_claude(
         cmd.args(["--tools", ""]);
     }
     cmd.args([
+        // The folder may hold a fork's code, and what it brings (hooks, an API
+        // key helper, instructions) has no part in a title or a commit message.
+        "--setting-sources",
+        "user",
         "--disable-slash-commands",
         "--no-session-persistence",
         "--strict-mcp-config",
@@ -725,7 +745,7 @@ async fn run_codex(
             Some(codex_service(reference, &req.model).map_err(|e| own_error(op, e))?)
         }
         None => {
-            crate::codex_account::allows_now(req.attended)
+            crate::codex_account::allows_now(req.behind.attended)
                 .await
                 .map_err(|e| own_error(op, e))?;
             None
@@ -1478,10 +1498,7 @@ async fn run_antigravity(
     use crate::jsonrpc::Incoming;
     let op = req.operation;
     if ag::auth::is_active(instance) {
-        return Err(own_error(
-            op,
-            "Antigravity sign-in is in progress.",
-        ));
+        return Err(own_error(op, "Antigravity sign-in is in progress."));
     }
     if !antigravity_available(instance) {
         return Err(own_error(
@@ -1608,7 +1625,10 @@ async fn run_antigravity(
     .await;
     if answer.is_err() {
         if let Some(ref sid) = session_id {
-            let _ = l.rpc.notify("session/cancel", Some(json!({ "sessionId": sid }))).await;
+            let _ = l
+                .rpc
+                .notify("session/cancel", Some(json!({ "sessionId": sid })))
+                .await;
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }

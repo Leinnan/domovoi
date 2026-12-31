@@ -144,6 +144,25 @@ impl RemoteServer {
             .map(|a| a.port())
     }
 
+    /// Watches this endpoint's address (relay and direct addresses) for changes.
+    pub fn watch_addr(&self) -> Option<impl iroh::Watcher<Value = iroh::EndpointAddr>> {
+        self.endpoint().map(|e| e.watch_addr())
+    }
+
+    /// Waits until the endpoint's address changes (or returns immediately if shut down).
+    pub async fn addr_changed(&self) {
+        use iroh::Watcher as _;
+        if let Some(mut watcher) = self.watch_addr() {
+            let _ = watcher.updated().await;
+        }
+    }
+
+    /// Stops accepting new connections immediately while leaving the shutdown
+    /// handle safe to await again.
+    pub fn stop_accepting(&self) {
+        self.cancel.cancel();
+    }
+
     /// Stops accepting, closes every connection and frees the port. Safe to
     /// call twice.
     pub async fn shutdown(&self) {

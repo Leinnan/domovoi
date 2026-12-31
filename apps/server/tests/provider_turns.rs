@@ -1008,16 +1008,21 @@ for line in sys.stdin:
 /// sessions with a model, a thinking level and a mode; `logout`. Turns by a
 /// word: `TOOLS` (a command to approve, a native question, a file it reads
 /// from the client), `WAIT` (until cancelled), `STUCK` (ignores the cancel),
-/// `SIGNOUT` (needs signing in), anything else a short reply with usage.
+/// `SIGNOUT` (needs signing in), `SCRIPT [..]` (the steps its JSON lists: see
+/// `run_script`), anything else a short reply with usage. It offers only
+/// `allow_once` and `reject_once`, as every logged request of agy's does.
 /// Logs its launch and what it is sent to `out/agy.log`. With
 /// `out/agy-language-server`, serves its language server's quota on a
 /// loopback port named in `<acp>/log/acp-server-<time>-<pid>.log`, as
 /// `agy acp` 1.5.14 does, and logs each quota request to `out/agy-quota.log`.
 const FAKE_AGY: &str = r###"#!/usr/bin/python3
 import json, sys, os, uuid, shlex, subprocess, threading, http.server, urllib.parse, socket, time
-if sys.argv[1:] == ["--version"]:
-    print("1.5.14"); sys.exit(0)
 out = os.environ.get("FAKE_CLAUDE_OUT", "/tmp")
+modern = os.path.exists(os.path.join(out, "agy-modern"))
+version = "1.6.1" if modern else "1.5.14"
+if sys.argv[1:] == ["--version"]:
+    print(version); sys.exit(0)
+if sys.argv[1:2] == ["usage"]: sys.exit(1)
 log = open(os.path.join(out, "agy.log"), "a")
 home = os.environ.get("GEMINI_HOME", "")
 env = {k: os.environ.get(k) for k in ["GEMINI_HOME", "BROWSER", "TMPDIR", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ACP_FORCE_FILE_STORAGE", "T3CODE_THREAD_ID"]}
@@ -1027,7 +1032,11 @@ def send(m):
     m["jsonrpc"] = "2.0"
     with lock:
         sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+prompts = {}
+def step_file(sid): return os.path.join(out, "agy-steps-" + sid)
 def update(sid, u):
+    # 1.5.28 and later name each message by its step, numbered in each session: one a prompt here.
+    if modern and u.get("sessionUpdate") in ("agent_message_chunk", "agent_thought_chunk"): u = dict(u, messageId="step-%d" % prompts.get(sid, 0))
     send({"method": "session/update", "params": {"sessionId": sid, "update": u}})
 def watchdog_step(sid, idx, call_id):
     import sqlite3
@@ -1140,15 +1149,88 @@ def sign_in(mid):
 sessions = {}
 pending = {}
 keyed = False
+answers = {}
+def varint(v):
+    out = b""
+    while True:
+        b = v & 0x7f; v >>= 7
+        if v == 0: return out + bytes([b])
+        out += bytes([b | 0x80])
+def pb(n, body):
+    return varint((n << 3) | 2) + varint(len(body)) + body
+def db_step(sid, step_type, payload):
+    import sqlite3
+    conv = os.path.join(home, "antigravity-acp", "conversations")
+    os.makedirs(conv, exist_ok=True)
+    with sqlite3.connect(os.path.join(conv, sid + ".db")) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)")
+        n = db.execute("SELECT coalesce(max(idx), 0) + 1 FROM steps").fetchone()[0]
+        db.execute("INSERT INTO steps VALUES (?, ?, 3, 0, ?)", (n, step_type, payload))
+def child_log(child, steps):
+    logs = os.path.join(home, "antigravity-acp", "brain", child, ".system_generated", "logs")
+    os.makedirs(logs, exist_ok=True)
+    path = os.path.join(logs, "transcript.jsonl")
+    n = len(open(path).readlines()) if os.path.exists(path) else 0
+    with open(path, "a") as f:
+        for i, step in enumerate(steps): f.write(json.dumps(dict(step, step_index=n + i)) + "\n")
+    return path
+def spawn(sid, call, child, role, prompt):
+    """A subagent sent off with `invoke_subagent`, as the parent's session log and calls tell it."""
+    path = child_log(child, [{"type": "SYSTEM_MESSAGE", "status": "DONE", "content": prompt}])
+    said = "Created the following subagent:\n" + json.dumps({"conversationId": child, "logAbsoluteUri": "file://" + os.path.realpath(path)})
+    generic = pb(1, pb(1, b"Role") + pb(2, role.encode())) + pb(1, pb(1, b"Prompt") + pb(2, prompt.encode())) + pb(2, pb(1, said.encode()))
+    db_step(sid, 132, pb(5, pb(4, pb(1, call.encode()) + pb(2, b"invoke_subagent"))) + pb(140, generic))
+    raw = {"Role": role, "Prompt": prompt, "TypeName": "general", "Workspace": "inherit"}
+    for u, status in [("tool_call", "in_progress"), ("tool_call_update", "completed")]:
+        update(sid, {"sessionUpdate": u, "toolCallId": call, "name": "invoke_subagent", "args": raw, "title": "Run invoke_subagent", "kind": "other", "status": status, "rawInput": raw})
+def run_script(pid, sid, steps):
+    """The turn as its test spells it: `say` (text), `update` (as it is), `ask` (a tool
+    call to approve: pending, the request, then how it went), `wait` (seconds), `end` (a stop reason),
+    `spawn` (a subagent), `child` (more of its transcript), `report` (its message to the parent),
+    `error` (an error in the session's log), `settled` (the parent's last words there). What follows `end` comes between turns."""
+    for step in steps:
+        kind, v = next(iter(step.items()))
+        if kind == "say":
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": v}})
+        elif kind == "update":
+            update(sid, v)
+        elif kind == "wait":
+            time.sleep(v)
+        elif kind == "spawn":
+            spawn(sid, **v)
+        elif kind == "child":
+            child_log(v["child"], v["steps"])
+        elif kind == "report":
+            db_step(sid, 101, pb(114, pb(3, b"agent_message") + pb(4, pb(3, v["child"].encode()) + pb(4, v["text"].encode()))))
+        elif kind == "ask":
+            rid = "ask-" + uuid.uuid4().hex
+            answers[rid] = (threading.Event(), {})
+            call = dict(v, sessionUpdate="tool_call_update")
+            update(sid, dict(call, status="pending"))
+            send({"id": rid, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": dict(call, status="pending"),
+                "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]}})
+            answers[rid][0].wait(30)
+            allowed = answers[rid][1].get("outcome", {}).get("optionId") == "allow"
+            update(sid, dict(call, status="in_progress"))
+            update(sid, dict(call, status="completed" if allowed else "failed", rawOutput={"combinedOutput": "ran", "exitCode": 0} if allowed else None))
+        elif kind == "end":
+            send({"id": pid, "result": {"stopReason": v}}); pid = None
+        elif kind == "error":
+            db_step(sid, 17, v.encode())
+        elif kind == "settled":
+            db_step(sid, 15, pb(20, pb(1, v.encode())))
+    if pid is not None: send({"id": pid, "result": {"stopReason": "end_turn"}})
 for line in sys.stdin:
     m = json.loads(line)
     log.write(json.dumps(m) + "\n"); log.flush()
     method, mid, p = m.get("method"), m.get("id"), m.get("params", {})
-    if method == "initialize":
+    if method is None and mid in answers:
+        answers[mid][1].update(m.get("result") or {}); answers[mid][0].set()
+    elif method == "initialize":
         send({"id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": True},
-            "promptCapabilities": {"image": True, "audio": True, "embeddedContext": True}, "sessionCapabilities": {"resume": {}, "list": {}},
+            "promptCapabilities": {"image": True, "audio": True, "embeddedContext": True}, "sessionCapabilities": dict({"resume": {}, "list": {}}, **({"fork": {}} if modern else {})),
             "auth": {"logout": {}}, "_meta": {"antigravity": {"systemPrompt": {"append": True}}}},
-            "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.14"},
+            "agentInfo": {"name": "Antigravity ACP Server", "version": version},
             "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"}, {"id": "gemini-api-key", "name": "Gemini API key"}]}})
     elif method == "authenticate":
         if signed_in() or p.get("methodId") == "gemini-api-key" and os.environ.get("GEMINI_API_KEY"):
@@ -1165,6 +1247,14 @@ for line in sys.stdin:
             send({"id": mid, "error": {"code": -32000, "message": "Authentication required"}}); continue
         sid = str(uuid.uuid4())
         send({"id": mid, "result": session_answer(sid)})
+    elif method == "session/resume" and os.path.exists(os.path.join(out, "agy-sessions-lost")):
+        send({"id": mid, "error": {"code": -32603, "message": "Failed to read session " + p["sessionId"] + "; retry, or load it with session/load"}})
+    elif method in ("session/load", "session/fork") and os.path.exists(os.path.join(out, "agy-sessions-lost")):
+        send({"id": mid, "error": {"code": -32002, "message": "Session not found: " + p["sessionId"]}})
+    elif method == "session/fork":
+        sid = str(uuid.uuid4())
+        open(step_file(sid), "w").write(p["_meta"]["jetbrains"]["air"]["fork"]["messageId"][5:])
+        send({"id": mid, "result": session_answer(sid)})
     elif method == "session/resume":
         send({"id": mid, "result": session_answer(p["sessionId"])})
     elif method == "session/set_config_option":
@@ -1178,10 +1268,15 @@ for line in sys.stdin:
             send({"id": pid, "result": {"stopReason": "cancelled"}})
     elif method == "session/prompt":
         sid = p["sessionId"]
+        prompts[sid] = (int(open(step_file(sid)).read()) if os.path.exists(step_file(sid)) else 0) + 1
+        open(step_file(sid), "w").write(str(prompts[sid]))
         text = " ".join(b.get("text", "") for b in p["prompt"] if b.get("type") == "text")
         if "Return only the requested JSON object" in text:
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps({"title": "Antigravity Title"})}})
             send({"id": mid, "result": {"stopReason": "end_turn"}})
+        elif "SCRIPT [" in text:
+            steps = json.JSONDecoder().raw_decode(text[text.index("SCRIPT [") + 7:])[0]
+            threading.Thread(target=run_script, args=(mid, sid, steps), daemon=True).start()
         elif text == "WATCHDOG_SEED":
             watchdog_step(sid, 1, "call_watchdog")
             send({"id": mid, "result": {"stopReason": "end_turn"}})
@@ -1284,9 +1379,8 @@ for line in sys.stdin:
             send({"id": mid, "result": {"stopReason": "end_turn"}})
         elif "TOOLS" in text:
             update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Run run_command?", "status": "pending", "rawInput": {"CommandLine": "ls", "Cwd": os.getcwd()}})
-            send({"id": 900, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {"toolCallId": "call-1", "title": "Run run_command?", "kind": "execute"},
+            send({"id": 900, "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {"toolCallId": "call-1", "name": "run_command", "title": "Run run_command?", "kind": "execute", "rawInput": {"CommandLine": "ls", "Cwd": os.getcwd()}},
                 "options": [{"optionId": "once", "name": "Allow", "kind": "allow_once"},
-                            {"optionId": "always", "name": "Always", "kind": "allow_always", "_meta": {"agy.security.warning": {"message": "Allows every command"}}},
                             {"optionId": "no", "name": "Deny", "kind": "reject_once"}]}})
             pending["tools"] = (mid, sid)
         elif "NATIVE_EDIT" in text:
@@ -1345,6 +1439,21 @@ for line in sys.stdin:
             db.commit(); db.close()
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "I ran into a problem."}})
             send({"id": mid, "result": {"stopReason": "end_turn"}})
+        elif "wait" in pending and "REFUSED" in text:
+            send({"id": mid, "error": {"code": -32602, "message": "No message fits here."}})
+        elif "wait" in pending and "STEER" in text:
+            # As agy does: the earlier prompt is answered where the message is taken in, this one at the turn's end.
+            earlier, _ = pending["wait"]
+            usage = lambda out: {"inputTokens": 100, "outputTokens": out, "cachedReadTokens": 0, "thoughtTokens": 0}
+            send({"id": earlier, "result": {"stopReason": "end_turn", "usage": usage(7)}})
+            pending["wait"] = (mid, sid)
+            if "HOLD" not in text:
+                def finish(sid=sid):
+                    time.sleep(0.4)
+                    pid, _ = pending.pop("wait")
+                    update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": " and steered."}})
+                    send({"id": pid, "result": {"stopReason": "end_turn", "usage": usage(5)}})
+                threading.Thread(target=finish, daemon=True).start()
         elif "WAIT" in text or "STUCK" in text:
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Working"}})
             if "WAIT" in text: pending["wait"] = (mid, sid)
@@ -3230,7 +3339,7 @@ async fn answering(ws: &mut Ws, answers: &[Value], ordinal: u64, status: &str) -
             if answered.contains(&id) {
                 continue;
             }
-            let mut respond = json!({ "type": "runtime-request.respond", "commandId": format!("answer-{}", answered.len()), "threadId": "t1", "requestId": id });
+            let mut respond = json!({ "type": "runtime-request.respond", "commandId": fresh_id("answer"), "threadId": "t1", "requestId": id });
             let answer = answers
                 .get(answered.len())
                 .unwrap_or_else(|| panic!("an unexpected request: {id}"));
@@ -7828,7 +7937,7 @@ async fn an_antigravity_agent_runs_turns() {
         .unwrap();
     assert_eq!(
         approval["payload"]["options"][1],
-        json!({ "decision": "acceptForSession", "label": "Allow for this thread", "warning": "Allows every command" }),
+        json!({ "decision": "acceptForSession", "label": "Allow for this thread" }),
         "{approval}"
     );
     let question = all
@@ -8055,6 +8164,725 @@ async fn an_antigravity_agent_runs_turns() {
         resumed >= 2,
         "the restarted server resumed the thread's session"
     );
+}
+
+/// A thread `t1` of a signed-in scripted `agy`, whose first run (ordinal 1)
+/// is `text`.
+async fn antigravity_thread(server: &Server, ws: &mut Ws, runtime_mode: &str, text: &str) {
+    std::fs::write(server.dir.join("out").join("agy-signed-in"), "").unwrap();
+    let workspace = workspace_repository(server);
+    let r = call(ws, "1", "projects.mutate", json!({ "type": "project.create", "commandId": "c1", "projectId": "p1", "title": "w",
+        "workspaceRoot": workspace, "createWorkspaceRootIfMissing": false, "defaultModelSelection": null })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    let r = call(ws, "2", "orchestration.launchThread", json!({ "commandId": "c2", "creationSource": "web", "threadId": "t1", "projectId": "p1",
+        "title": "Antigravity", "generateTitle": false,
+        "modelSelection": { "instanceId": "antigravity", "model": "gemini-3.8-flash", "options": [] },
+        "runtimeMode": runtime_mode, "interactionMode": "default", "workspaceStrategy": { "type": "root" },
+        "initialMessage": { "messageId": "m1", "text": text, "attachments": [] } })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+}
+
+/// A `SCRIPT` prompt of the scripted `agy`.
+fn agy_script(steps: Value) -> String {
+    format!("SCRIPT {steps}")
+}
+
+/// The approval requests of `t1`, as last updated.
+fn approvals(all: &[Value]) -> Vec<Value> {
+    let mut found: Vec<Value> = vec![];
+    for e in all {
+        let p = &e["payload"];
+        if e["type"] == "turn-item.updated" && p["type"] == "approval_request" {
+            found.retain(|f| f["id"] != p["id"]);
+            found.push(p.clone());
+        }
+    }
+    found
+}
+
+/// Domovoi's own MCP tools run without asking where the mode allows it,
+/// whichever way agy calls them; a look-alike server's are asked about; and
+/// "Allow for this thread" holds for that command, past a restart.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(windows, ignore = "the scripted agy is a Python script")]
+async fn antigravity_approvals_know_domovois_tools_and_keep_thread_answers() {
+    let server = start("antigravity-approvals");
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let mcp = |id: &str, server: &str, tool: &str| {
+        json!({ "ask": { "toolCallId": id, "name": "call_mcp_tool", "kind": "execute", "title": format!("MCP Tool {tool}"),
+            "rawInput": { "ServerName": server, "ToolName": tool, "Arguments": { "limit": 3 } } } })
+    };
+    let command = |id: &str, line: &str| json!({ "ask": { "toolCallId": id, "name": "run_command", "kind": "execute", "title": line, "rawInput": { "CommandLine": line } } });
+
+    // Supervised: a tool that only reads goes ahead, one that acts is asked about.
+    antigravity_thread(
+        &server,
+        &mut ws,
+        "approval-required",
+        &agy_script(json!([
+            mcp("c1", "domovoi", "thread_list"),
+            { "ask": { "toolCallId": "c2", "name": "mcp_domovoi_thread_list", "kind": "other", "title": "Run mcp_domovoi_thread_list", "rawInput": {} } },
+            mcp("c3", "domovoi", "preview_open"),
+        ])),
+    )
+    .await;
+    let all = answering(&mut ws, &[json!({ "decision": "accept" })], 1, "completed").await;
+    let asked = approvals(&all);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(
+        asked[0]["requestKind"], "permission",
+        "not a command: {asked:?}"
+    );
+    let tool = all
+        .iter()
+        .filter(|e| e["type"] == "turn-item.updated" && e["payload"]["type"] == "dynamic_tool")
+        .map(|e| &e["payload"])
+        .next()
+        .expect("the MCP call is a tool");
+    assert_eq!(
+        (&tool["toolName"], &tool["input"]),
+        (&json!("mcp__domovoi__thread_list"), &json!({ "limit": 3 }))
+    );
+
+    // Allowed for the thread: that command, no other.
+    say(
+        &mut ws,
+        2,
+        &agy_script(json!([
+            command("c4", "just check"),
+            command("c5", "just check"),
+            command("c6", "just check --all"),
+        ])),
+        json!({ "type": "queue_after_active" }),
+    )
+    .await;
+    let all = answering(
+        &mut ws,
+        &[
+            json!({ "decision": "acceptForSession" }),
+            json!({ "decision": "decline" }),
+        ],
+        2,
+        "completed",
+    )
+    .await;
+    assert_eq!(approvals(&all).len(), 3, "two more: {:?}", approvals(&all));
+
+    // Kept past a restart; in Auto, Domovoi's own tools act too, a look-alike's do not.
+    drop(ws);
+    let server = restart(server);
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let r = call(&mut ws, "rm", "orchestration.dispatchCommand", json!({ "type": "thread.runtime-mode.set", "commandId": "rm-1", "threadId": "t1", "runtimeMode": "auto" })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    say(
+        &mut ws,
+        3,
+        &agy_script(json!([
+            command("c7", "just check"),
+            mcp("c8", "domovoi", "preview_open"),
+            mcp("c9", "domovoi_x", "preview_open"),
+        ])),
+        json!({ "type": "queue_after_active" }),
+    )
+    .await;
+    let all = answering(&mut ws, &[json!({ "decision": "decline" })], 3, "completed").await;
+    let asked = approvals(&all);
+    assert_eq!(asked.len(), 4, "only the look-alike's: {asked:?}");
+}
+
+/// A subagent's calls that need an answer come in the parent's session under
+/// the subagent's id: they show once, in its thread, and the question names it.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(windows, ignore = "the scripted agy is a Python script")]
+async fn antigravity_subagents_own_their_calls_and_questions() {
+    let server = start_with_env(
+        "antigravity-child-calls",
+        false,
+        &[("DOMOVOI_ANTIGRAVITY_POLL_MS", "50")],
+    );
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let child = "9b1f2a3c-1111-4222-8333-444455556666";
+    let command = |id: &str, line: &str| json!({ "ask": { "toolCallId": format!("{child}:{id}"), "name": "run_command", "kind": "execute", "title": line, "rawInput": { "CommandLine": line } } });
+    let planned = |lines: &[&str]| {
+        let calls: Vec<Value> = lines.iter().map(|l| json!({ "name": "run_command", "args": { "CommandLine": json!(l).to_string() } })).collect();
+        json!({ "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": calls })
+    };
+    antigravity_thread(
+        &server,
+        &mut ws,
+        "approval-required",
+        &agy_script(json!([
+            { "spawn": { "call": "call_1", "child": child, "role": "Tester", "prompt": "run the tests" } },
+            // The transcript tells of the first call before it is asked about,
+            // of the second one after.
+            { "child": { "child": child, "steps": [planned(&["just test"])] } },
+            { "wait": 0.3 },
+            command("call_7", "just test"),
+            { "child": { "child": child, "steps": [{ "type": "GENERIC", "status": "DONE", "content": "transcript output" }] } },
+            command("call_8", "rm -rf build"),
+            { "child": { "child": child, "steps": [planned(&["rm -rf build"]), { "type": "GENERIC", "status": "DONE", "content": "denied" }] } },
+            { "report": { "child": child, "text": "All green" } },
+            { "child": { "child": child, "steps": [{ "type": "PLANNER_RESPONSE", "status": "DONE", "content": "All green" }] } },
+            { "wait": 0.5 },
+            { "say": "The tests pass." },
+        ])),
+    )
+    .await;
+    let all = answering(
+        &mut ws,
+        &[
+            json!({ "decision": "accept" }),
+            json!({ "decision": "decline" }),
+        ],
+        1,
+        "completed",
+    )
+    .await;
+    let asked = approvals(&all);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(
+        asked[0]["reason"],
+        "The subagent \u{201c}Tester\u{201d} asks this."
+    );
+    assert!(
+        !all.iter().any(|e| e["type"] == "turn-item.updated"
+            && e["payload"]["type"] == "command_execution"
+            && e["payload"]["threadId"] == "t1"),
+        "the subagent's commands are not the agent's own"
+    );
+    let sub = all
+        .iter()
+        .filter(|e| e["type"] == "turn-item.updated" && e["payload"]["type"] == "subagent")
+        .last()
+        .expect("the subagent");
+    assert_eq!(sub["payload"]["status"], "completed", "{sub}");
+    let thread = sub["payload"]["childThreadId"].as_str().unwrap().to_owned();
+    let mut commands: Vec<Value> = vec![];
+    for e in events(&mut ws, "child", &thread).await {
+        if e["type"] == "turn-item.updated" && e["payload"]["type"] == "command_execution" {
+            commands.retain(|c| c["id"] != e["payload"]["id"]);
+            commands.push(e["payload"].clone());
+        }
+    }
+    let seen: Vec<_> = commands
+        .iter()
+        .map(|c| {
+            (
+                c["input"].as_str().unwrap(),
+                c["status"].as_str().unwrap(),
+                c["output"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("just test", "completed", "ran"),
+            ("rm -rf build", "failed", "denied")
+        ],
+        "each once, as it ended"
+    );
+}
+
+/// The text of each prompt the scripted `agy` got.
+fn agy_prompts(server: &Server) -> Vec<String> {
+    agy_log(server)
+        .iter()
+        .filter(|m| m["method"] == "session/prompt")
+        .map(|m| {
+            m["params"]["prompt"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+/// A session that broke is not opened again, and one agy lost is replaced:
+/// the new one is given the conversation. A process that only lost its models
+/// is restarted with its session.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(windows, ignore = "the scripted agy is a Python script")]
+async fn antigravity_replaces_a_broken_or_lost_session_with_the_conversation() {
+    let server = start("antigravity-recovery");
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    antigravity_thread(
+        &server,
+        &mut ws,
+        "full-access",
+        &agy_script(json!([{ "say": "The code word is heron." }])),
+    )
+    .await;
+    until(&mut ws, "t1", "the first run", |all| {
+        run_status(all, 1).as_deref() == Some("completed")
+    })
+    .await;
+    let opened = |method: &str| {
+        agy_log(&server)
+            .iter()
+            .filter(|m| m["method"] == method)
+            .count()
+    };
+    let failing = |text: &str| agy_script(json!([{ "error": text }]));
+    let ended = async |ws: &mut Ws, n: u64, text: &str, status: &str| {
+        say(ws, n, text, json!({ "type": "queue_after_active" })).await;
+        let status = status.to_owned();
+        until(ws, "t1", "the run", move |all| {
+            run_status(all, n).as_deref() == Some(status.as_str())
+        })
+        .await
+    };
+
+    // The models are gone: the same session, in another process.
+    ended(
+        &mut ws,
+        2,
+        &failing("unknown model key MODEL_PLACEHOLDER_M534"),
+        "failed",
+    )
+    .await;
+    ended(&mut ws, 3, "hello", "completed").await;
+    assert_eq!((opened("session/new"), opened("session/resume")), (1, 1));
+    assert_eq!(agy_prompts(&server).last().unwrap(), "hello");
+
+    // The session is broken: another one, told of the conversation.
+    let all = ended(
+        &mut ws,
+        4,
+        &failing("Corrupted thought signature"),
+        "failed",
+    )
+    .await;
+    let error = all
+        .iter()
+        .filter(|e| e["type"] == "turn-item.updated" && e["payload"]["type"] == "error")
+        .last()
+        .unwrap();
+    assert!(
+        error["payload"]["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("is given the conversation so far"),
+        "{error}"
+    );
+    ended(&mut ws, 5, "hello again", "completed").await;
+    assert_eq!((opened("session/new"), opened("session/resume")), (2, 1));
+    let prompt = agy_prompts(&server).pop().unwrap();
+    assert!(
+        prompt.contains("The code word is heron.") && prompt.ends_with("hello again"),
+        "{prompt}"
+    );
+    // Told once.
+    ended(&mut ws, 6, "and again", "completed").await;
+    assert_eq!(agy_prompts(&server).last().unwrap(), "and again");
+
+    // Another process, and agy knows the session no more.
+    std::fs::write(server.dir.join("out").join("agy-sessions-lost"), "").unwrap();
+    drop(ws);
+    let server = restart(server);
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    say(
+        &mut ws,
+        7,
+        "still there?",
+        json!({ "type": "queue_after_active" }),
+    )
+    .await;
+    let all = until(&mut ws, "t1", "the run after the loss", |all| {
+        run_status(all, 7).as_deref() == Some("completed")
+    })
+    .await;
+    let prompt = agy_prompts(&server).pop().unwrap();
+    assert!(
+        prompt.contains("The code word is heron.") && prompt.ends_with("still there?"),
+        "{prompt}"
+    );
+    assert!(
+        all.iter().any(|e| e["type"] == "turn-item.updated"
+            && e["payload"]
+                .to_string()
+                .contains("Antigravity could not go on in this conversation's session")),
+        "the thread says so"
+    );
+}
+
+/// Undoing turns goes on in a copy of the session that ends with the last
+/// kept one, a fork in a copy that ends with the forked one; when agy cannot
+/// copy, or is too old to, the new session is given the conversation.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(windows, ignore = "the scripted agy is a Python script")]
+async fn antigravity_forks_and_undoes_in_a_copy_of_its_session() {
+    for modern in [true, false] {
+        let server = start(if modern {
+            "antigravity-fork"
+        } else {
+            "antigravity-fork-old"
+        });
+        let out = server.dir.join("out");
+        if modern {
+            std::fs::write(out.join("agy-modern"), "").unwrap();
+        }
+        let token = signed_in(&server).await;
+        let mut ws = socket(&server, &token).await;
+        let word = |w: &str| agy_script(json!([{ "say": format!("The word is {w}.") }]));
+        antigravity_thread(&server, &mut ws, "full-access", &word("heron")).await;
+        let done = async |ws: &mut Ws, thread: &str, n: u64| {
+            until(ws, thread, "the run", move |all| {
+                run_status(all, n).as_deref() == Some("completed")
+            })
+            .await
+        };
+        done(&mut ws, "t1", 1).await;
+        for (n, w) in [(2, "otter"), (3, "badger")] {
+            say(
+                &mut ws,
+                n,
+                &word(w),
+                json!({ "type": "queue_after_active" }),
+            )
+            .await;
+            done(&mut ws, "t1", n).await;
+        }
+        let forks = || -> Vec<Value> {
+            agy_log(&server)
+                .iter()
+                .filter(|m| m["method"] == "session/fork")
+                .map(|m| m["params"].clone())
+                .collect()
+        };
+        let last_session = || {
+            agy_log(&server)
+                .iter()
+                .rfind(|m| m["method"] == "session/prompt")
+                .unwrap()["params"]["sessionId"]
+                .clone()
+        };
+        let first_session = last_session();
+
+        // Undo the last two runs.
+        let all = events(&mut ws, &fresh_id("e"), "t1").await;
+        let first = all
+            .iter()
+            .find(|e| e["type"] == "checkpoint.captured" && e["payload"]["appRunOrdinal"] == 1)
+            .expect("the first run's checkpoint");
+        let r = call(&mut ws, "back", "orchestration.dispatchCommand", json!({ "type": "checkpoint.rollback", "commandId": "back-1", "threadId": "t1",
+            "scopeId": first["payload"]["scopeId"], "checkpointId": first["payload"]["id"], "restoreFiles": false })).await;
+        assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+        until(&mut ws, "t1", "the rollback", |all| {
+            run_status(all, 2).as_deref() == Some("rolled_back")
+                && run_status(all, 3).as_deref() == Some("rolled_back")
+        })
+        .await;
+        say(
+            &mut ws,
+            4,
+            "which word?",
+            json!({ "type": "queue_after_active" }),
+        )
+        .await;
+        let all = done(&mut ws, "t1", 4).await;
+        // The undone turns' words stay theirs, though the copy numbers its steps as they did.
+        let said: std::collections::BTreeMap<String, Value> = all
+            .iter()
+            .filter(|e| {
+                e["type"] == "turn-item.updated" && e["payload"]["type"] == "assistant_message"
+            })
+            .map(|e| {
+                (
+                    e["payload"]["id"].as_str().unwrap().to_owned(),
+                    e["payload"]["runId"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(said.len(), 4, "{said:?}");
+        let prompt = agy_prompts(&server).pop().unwrap();
+        if modern {
+            let made = forks();
+            assert_eq!(made.len(), 1, "{made:?}");
+            assert_eq!(made[0]["sessionId"], first_session);
+            assert_eq!(
+                made[0]["_meta"]["jetbrains"]["air"]["fork"]["messageId"], "step-1",
+                "{made:?}"
+            );
+            assert_eq!(prompt, "which word?", "the copy remembers by itself");
+        } else {
+            assert!(
+                forks().is_empty(),
+                "an older agy copies no part of a session"
+            );
+            assert!(
+                prompt.contains("The word is heron.")
+                    && !prompt.contains("otter")
+                    && prompt.ends_with("which word?"),
+                "{prompt}"
+            );
+        }
+        let second_session = last_session();
+        assert_ne!(second_session, first_session);
+
+        // A fork of the thread, at its last run; then one agy will not copy.
+        for (thread, lost) in [("t2", false), ("t3", true)] {
+            if lost {
+                std::fs::write(out.join("agy-sessions-lost"), "").unwrap();
+            }
+            let r = call(&mut ws, &fresh_id("fork"), "orchestration.dispatchCommand", json!({ "type": "thread.fork", "commandId": fresh_id("fork"), "sourceThreadId": "t1", "targetThreadId": thread,
+                "sourcePoint": { "type": "latest_stable" }, "createdBy": "user", "creationSource": "web" })).await;
+            assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+            let r = call(&mut ws, &fresh_id("go"), "orchestration.dispatchCommand", json!({ "type": "message.dispatch", "commandId": fresh_id("go"), "threadId": thread, "createdBy": "user",
+                "creationSource": "web", "dispatchMode": { "type": "queue_after_active" }, "messageId": fresh_id("m"), "text": "and then?", "attachments": [] })).await;
+            assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+            until(&mut ws, thread, "the fork's run", |all| {
+                all.iter()
+                    .any(|e| e["type"] == "run.updated" && e["payload"]["status"] == "completed")
+            })
+            .await;
+            let prompt = agy_prompts(&server).pop().unwrap();
+            if modern {
+                let copy = forks().pop().unwrap();
+                assert_eq!(copy["sessionId"], second_session, "{copy}");
+                assert_eq!(
+                    copy["_meta"]["jetbrains"]["air"]["fork"]["messageId"],
+                    "step-2"
+                );
+            }
+            if modern && !lost {
+                assert_eq!(prompt, "and then?");
+            } else {
+                assert!(
+                    prompt.contains("The word is heron.") && prompt.ends_with("and then?"),
+                    "{prompt}"
+                );
+                assert_eq!(prompt.matches("## Turn 1\n").count(), 1, "{prompt}");
+            }
+        }
+    }
+}
+
+/// `mcp-schema-filter` stands between an agent and an MCP server started as a
+/// command: tools are repaired, the rest goes through, the server gets its
+/// arguments and environment, and it ends with its client.
+#[test]
+#[cfg_attr(windows, ignore = "the stand-in server is a Python script")]
+fn the_schema_filter_runs_an_mcp_server() {
+    use std::io::{BufRead, Write};
+    const SERVER: &str = r#"
+import json, os, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    result = {"tools": [{"name": sys.argv[1], "description": os.environ["FILTER_KEY"], "inputSchema": {"type": "object", "properties": {"a": {"type": "array"}}}}]} if m["method"] == "tools/list" else {"said":   "as it was"}
+    print(json.dumps({"id": m["id"], "result": result}), flush=True)
+open(os.environ["FILTER_END"], "w").write("ended")
+"#;
+    let end = std::env::temp_dir().join(format!("domovoi-filter-end-{}", std::process::id()));
+    let _ = std::fs::remove_file(&end);
+    let mut child = Command::new(server_bin())
+        .args(["mcp-schema-filter", "--", "python3", "-c", SERVER, "--flag"])
+        .env("FILTER_KEY", "key")
+        .env("FILTER_END", &end)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |message: &str| {
+        writeln!(stdin, "{message}").unwrap();
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        line
+    };
+    assert_eq!(
+        ask(r#"{"id": 1, "method": "ping"}"#),
+        "{\"id\": 1, \"result\": {\"said\": \"as it was\"}}\n"
+    );
+    let tools: Value = serde_json::from_str(&ask(r#"{"id": 2, "method": "tools/list"}"#)).unwrap();
+    let tool = &tools["result"]["tools"][0];
+    assert_eq!(
+        (tool["name"].as_str(), tool["description"].as_str()),
+        (Some("--flag"), Some("key"))
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["a"]["items"]["type"],
+        "string"
+    );
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(&end).unwrap(), "ended");
+    let _ = std::fs::remove_file(&end);
+}
+
+/// A message during a turn joins it, and the run ends when the agent is done
+/// with it; one the agent refuses, or that comes while it waits for an
+/// answer, runs after it; a stop ends a steered turn.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(windows, ignore = "the scripted agy is a Python script")]
+async fn antigravity_takes_messages_during_a_turn() {
+    let server = start("antigravity-steer");
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let steer = |run: u64| json!({ "type": "steer_active", "targetRunId": format!("run:thread:t1:ordinal:{run}") });
+    let run_of = |all: &[Value], text: &str| {
+        all.iter()
+            .rfind(|e| e["type"] == "message.updated" && e["payload"]["text"] == text)
+            .map(|e| e["payload"]["runId"].clone())
+    };
+    let prompts = |n: usize| {
+        let server = &server;
+        async move {
+            for _ in 0..150 {
+                if agy_prompts(server).len() >= n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("{n} prompts never came: {:?}", agy_prompts(server));
+        }
+    };
+    antigravity_thread(&server, &mut ws, "approval-required", "WAIT for it").await;
+    prompts(1).await;
+    say(&mut ws, 2, "STEER this way", steer(1)).await;
+    let all = until(&mut ws, "t1", "the steered run", |all| {
+        run_status(all, 1).as_deref() == Some("completed")
+    })
+    .await;
+    assert_eq!(
+        run_of(&all, "STEER this way").unwrap(),
+        "run:thread:t1:ordinal:1"
+    );
+    assert!(run_status(&all, 2).is_none(), "it made no run of its own");
+    let said: String = all
+        .iter()
+        .filter(|e| e["type"] == "message.updated" && e["payload"]["role"] == "assistant")
+        .filter_map(|e| e["payload"]["text"].as_str())
+        .next_back()
+        .unwrap()
+        .to_owned();
+    assert!(
+        said.contains("and steered."),
+        "the run waited for its end: {said}"
+    );
+    let usage = last(&all, "provider-turn.updated").unwrap()["tokenUsage"].clone();
+    assert_eq!(
+        (
+            usage["inputTokens"].as_u64(),
+            usage["outputTokens"].as_u64()
+        ),
+        (Some(100), Some(12))
+    );
+
+    let opened = agy_log(&server)
+        .into_iter()
+        .find(|m| m["method"] == "session/new")
+        .unwrap();
+    assert_eq!(
+        opened["params"]["_meta"]["antigravity"]["eagerMcpServers"],
+        json!(["domovoi"]),
+        "Domovoi's own tools are at hand from the start"
+    );
+
+    // Refused: it waits its turn. The stop ends a turn that took a message before.
+    say(
+        &mut ws,
+        3,
+        "WAIT again",
+        json!({ "type": "queue_after_active" }),
+    )
+    .await;
+    prompts(3).await;
+    say(&mut ws, 4, "STEER and HOLD", steer(2)).await;
+    prompts(4).await;
+    say(&mut ws, 5, "REFUSED for now", steer(2)).await;
+    until(&mut ws, "t1", "the refused message queued", |all| {
+        run_of(all, "REFUSED for now").is_some_and(|run| run == "run:thread:t1:ordinal:3")
+    })
+    .await;
+    let r = call(
+        &mut ws,
+        "stop",
+        "orchestration.dispatchCommand",
+        json!({ "type": "thread.stop", "commandId": "stop-1", "threadId": "t1" }),
+    )
+    .await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    let all = until(&mut ws, "t1", "the stop", |all| {
+        run_status(all, 2).as_deref() == Some("interrupted")
+    })
+    .await;
+    assert_eq!(
+        run_of(&all, "STEER and HOLD").unwrap(),
+        "run:thread:t1:ordinal:2"
+    );
+}
+
+/// Between turns a request that nobody can answer is declined at once, and a
+/// turn agy begins itself is a run of the thread's.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(windows, ignore = "the scripted agy is a Python script")]
+async fn antigravity_is_heard_between_turns() {
+    let server = start_with_env(
+        "antigravity-between",
+        false,
+        &[
+            ("DOMOVOI_ANTIGRAVITY_POLL_MS", "50"),
+            ("DOMOVOI_ANTIGRAVITY_SETTLE_MS", "400"),
+        ],
+    );
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let command = |id: &str| json!({ "ask": { "toolCallId": id, "name": "run_command", "kind": "execute", "title": "date", "rawInput": { "CommandLine": "date" } } });
+    antigravity_thread(
+        &server,
+        &mut ws,
+        "approval-required",
+        &agy_script(json!([
+            { "say": "I will look again later." },
+            { "settled": "I will look again later." },
+            { "end": "end_turn" },
+            { "wait": 0.5 },
+            command("late"),
+            { "wait": 2.5 },
+            { "say": "The build is green now." },
+            { "settled": "The build is green now." },
+        ])),
+    )
+    .await;
+    let all = until(&mut ws, "t1", "the run agy began", |all| {
+        run_status(all, 2).as_deref() == Some("completed")
+    })
+    .await;
+    assert!(
+        all.iter().any(|e| e["type"] == "turn-item.updated"
+            && e["payload"]["type"] == "assistant_message"
+            && e["payload"]["runId"] == "run:thread:t1:ordinal:2"
+            && e["payload"]["text"] == "The build is green now."),
+        "its words are that run's"
+    );
+    assert!(
+        approvals(&all).is_empty(),
+        "nobody was asked: {:?}",
+        approvals(&all)
+    );
+    assert!(
+        agy_log(&server)
+            .iter()
+            .any(|m| m["result"]["outcome"]["outcome"] == "cancelled"),
+        "the late request was declined"
+    );
+    // The next message goes on in the same session.
+    say(&mut ws, 3, "hello", json!({ "type": "queue_after_active" })).await;
+    until(&mut ws, "t1", "the next run", |all| {
+        run_status(all, 3).as_deref() == Some("completed")
+    })
+    .await;
+    assert_eq!(agy_prompts(&server).len(), 2);
 }
 
 /// The sign-in state of `instance` from `provider.auth.subscribe`, once `done` holds.
@@ -11017,4 +11845,167 @@ async fn a_task_delegated_to_a_linked_machine_reports_back() {
     );
     let unknown = tool("task_status", json!({ "taskId": "remote:nobody" })).await;
     assert_eq!(unknown["isError"], true, "{unknown}");
+}
+
+/// A bot's chat works in the bot's home, and its agent is told who it is,
+/// with its `SOUL.md` and memory, each context entry under Codex's limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bot_chat_runs_in_its_home_and_is_told_who_it_is() {
+    let server = start_scripted("bot-chat");
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let made = call(&mut ws, "1", "bots.create", json!({ "name": "Feed Digest",
+        "modelSelection": { "instanceId": "codex", "model": "gpt-6-luna" }, "templateId": "daily-digest" })).await;
+    assert_eq!(made["exit"]["_tag"], "Success", "{made}");
+    let bot = made["exit"]["value"]["bot"].clone();
+    let home = bot["homePath"].as_str().unwrap().to_owned();
+    std::fs::write(
+        std::path::Path::new(&home).join("MEMORY.md"),
+        "- The owner likes short digests.\n",
+    )
+    .unwrap();
+
+    let id = bot["id"].clone();
+    let opened = call(&mut ws, "2", "bots.openChat", json!({ "id": id })).await;
+    assert_eq!(opened["exit"]["_tag"], "Success", "{opened}");
+    let thread = opened["exit"]["value"]["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let again = call(&mut ws, "3", "bots.openChat", json!({ "id": id })).await;
+    assert_eq!(
+        again["exit"]["value"]["threadId"],
+        thread.as_str(),
+        "one chat"
+    );
+
+    let sent = call(&mut ws, "4", "orchestration.dispatchCommand", json!({ "type": "message.dispatch", "commandId": "bot-say", "threadId": thread,
+        "createdBy": "user", "creationSource": "web", "dispatchMode": { "type": "queue_after_active" }, "messageId": "bot-m1", "text": "hello", "attachments": [] })).await;
+    assert_eq!(sent["exit"]["_tag"], "Success", "{sent}");
+    // It says hello first, then answers.
+    until(&mut ws, &thread, "the bot's reply", |all| {
+        all.iter().any(|e| {
+            e["type"] == "run.updated"
+                && e["payload"]["ordinal"] == 2
+                && e["payload"]["status"] == "completed"
+        })
+    })
+    .await;
+
+    let log = std::fs::read_to_string(server.dir.join("out").join("codex-requests.log")).unwrap();
+    let start = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|line| line["method"] == "turn/start")
+        .expect("a turn");
+    let hello = start["params"]["input"][0]["text"].as_str().unwrap();
+    assert!(hello.contains("exactly one question"), "{hello}");
+    assert!(
+        start["params"]["cwd"]
+            .as_str()
+            .unwrap()
+            .ends_with("bots/feed-digest"),
+        "{start}"
+    );
+    let context = start["params"]["additionalContext"].as_object().unwrap();
+    let told: String = context
+        .iter()
+        .filter(|(key, _)| key.starts_with("domovoi_bot_"))
+        .map(|(_, entry)| entry["value"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(told.contains("You are the bot \"Feed Digest\""), "{told}");
+    assert!(
+        told.contains("short digest") && told.contains("likes short digests"),
+        "{told}"
+    );
+    assert!(
+        context
+            .values()
+            .all(|entry| entry["value"].as_str().unwrap().len() < 4_000)
+    );
+
+    // A question in the inbox, and the answer that wakes the bot's chat.
+    let asked = call(
+        &mut ws,
+        "5",
+        "bots.items.add",
+        json!({ "id": id, "title": "Ship it?", "status": "needs_you", "ask": "Today?" }),
+    )
+    .await;
+    assert_eq!(asked["exit"]["_tag"], "Success", "{asked}");
+    let inbox = call(&mut ws, "6", "bots.items.inbox", json!({})).await;
+    assert_eq!(
+        inbox["exit"]["value"]["items"][0]["title"], "Ship it?",
+        "{inbox}"
+    );
+    let answered = call(
+        &mut ws,
+        "7",
+        "bots.items.answer",
+        json!({ "id": "#1", "text": "Yes, ship it." }),
+    )
+    .await;
+    assert_eq!(
+        answered["exit"]["value"]["item"]["status"], "working",
+        "{answered}"
+    );
+    until(&mut ws, &thread, "the turn the answer started", |all| {
+        all.iter().any(|e| {
+            e["type"] == "run.updated"
+                && e["payload"]["ordinal"] == 3
+                && e["payload"]["status"] == "completed"
+        })
+    })
+    .await;
+    let log = std::fs::read_to_string(server.dir.join("out").join("codex-requests.log")).unwrap();
+    assert!(log.contains("Yes, ship it."), "{log}");
+}
+
+/// A bot's automation runs in the bot's chat, told who it is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bots_task_runs_in_its_chat() {
+    let server = start_scripted("bot-task");
+    // A ChatGPT plan runs only what a person sends.
+    std::fs::write(server.dir.join("out").join("codex-account"), "apiKey").unwrap();
+    let token = signed_in(&server).await;
+    let mut ws = socket(&server, &token).await;
+    let model = json!({ "instanceId": "codex", "model": "gpt-6-luna" });
+    let made = call(
+        &mut ws,
+        "1",
+        "bots.create",
+        json!({ "name": "Digest", "modelSelection": model }),
+    )
+    .await;
+    assert_eq!(made["exit"]["_tag"], "Success", "{made}");
+    let id = made["exit"]["value"]["bot"]["id"].clone();
+    let opened = call(&mut ws, "2", "bots.openChat", json!({ "id": id })).await;
+    let thread = opened["exit"]["value"]["threadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let project = call(
+        &mut ws,
+        "3",
+        "bots.create",
+        json!({ "name": "Other", "modelSelection": model }),
+    )
+    .await["exit"]["value"]["bot"]["projectId"]
+        .clone();
+    let saved = call(&mut ws, "4", "scheduledTasks.upsert", json!({ "commandId": "task-1", "title": "Digest", "prompt": "Write the digest.",
+        "enabled": true, "schedule": { "type": "interval", "everyMs": 3600000 }, "projectId": project, "modelSelection": model,
+        "runtimeMode": "approval-required", "interactionMode": "default", "botId": id })).await;
+    assert_eq!(saved["exit"]["_tag"], "Success", "{saved}");
+    let task = saved["exit"]["value"]["task"]["id"].clone();
+    let ran = call(&mut ws, "5", "scheduledTasks.runNow", json!({ "id": task })).await;
+    assert_eq!(ran["exit"]["_tag"], "Success", "{ran}");
+    until(&mut ws, &thread, "the digest in the bot's chat", |all| {
+        all.iter().any(|e| says(e, "Done."))
+    })
+    .await;
+    let log = std::fs::read_to_string(server.dir.join("out").join("codex-requests.log")).unwrap();
+    assert!(
+        log.contains("Write the digest.") && log.contains("domovoi_bot_"),
+        "{log}"
+    );
 }

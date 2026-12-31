@@ -24,6 +24,7 @@
 pub mod acp;
 pub mod activity;
 pub mod auth;
+pub mod child_calls;
 pub mod child_work;
 pub mod launch;
 pub mod limits;
@@ -60,6 +61,8 @@ pub const TOOL: Tool = Tool {
 const ALTERNATE_PROGRAM: &str = "antigravity";
 /// The oldest `agy` with the native `acp` subcommand.
 const MIN_VERSION: (u64, u64, u64) = (1, 5, 0);
+/// The oldest `agy` whose conversations can be forked and cut at a turn.
+const TURN_FORKS: (u64, u64, u64) = (1, 5, 28);
 /// The range t3code supports for the native CLI (`>=1.5.1 <2`).
 const SUPPORTED: ((u64, u64, u64), (u64, u64, u64)) = ((1, 5, 1), (2, 0, 0));
 
@@ -74,7 +77,7 @@ const MISSING_MESSAGE: &str =
 
 /// Inherited variables the agent must not see:
 /// Google credentials of the server's environment, and what Domovoi sets itself.
-pub const REMOVED_ENV: [&str; 19] = [
+pub const REMOVED_ENV: [&str; 25] = [
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
@@ -90,12 +93,43 @@ pub const REMOVED_ENV: [&str; 19] = [
     "AGY_ACP_FORCE_FILE_STORAGE",
     "AGY_CLI_DISABLE_AUTO_UPDATE",
     "ANTIGRAVITY_HARNESS_PATH",
+    // These choose another account, or another folder than the profile's.
+    "AGY_UNIFIED_LOGIN",
+    "AGY_ACCOUNT",
+    "AGY_ADC_AUTH",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "ANTIGRAVITY_CONFIG_REL_DIR",
+    "ANTIGRAVITY_GEMINI_DIR",
     "BROWSER",
     "PYTHONUNBUFFERED",
     "ELECTRON_RUN_AS_NODE",
     // An inherited pipe whose owner exited makes the agent print crash-reporter errors.
     "CHROME_CRASHPAD_PIPE_NAME",
 ];
+
+/// A gateway in agy's place of Google, by any of its settings.
+const REMOVED_ENV_PREFIX: &str = "AGY_LLM_GATEWAY_";
+
+/// Whether the agent must not inherit `name` (nor get it from an instance's
+/// own variables).
+pub fn removed_env(name: &str) -> bool {
+    REMOVED_ENV.iter().any(|r| r.eq_ignore_ascii_case(name))
+        || name
+            .get(..REMOVED_ENV_PREFIX.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(REMOVED_ENV_PREFIX))
+}
+
+/// The variables a launch takes out of what the server's environment passes on.
+pub fn removed_env_names() -> Vec<String> {
+    let inherited = std::env::vars_os()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .filter(|name| removed_env(name));
+    REMOVED_ENV
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(inherited)
+        .collect()
+}
 
 /// How an instance signs in to Google (`AntigravitySettings.authMethod`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -274,6 +308,14 @@ pub struct Executable {
     pub version: Option<String>,
 }
 
+/// Whether agy `version` can fork a session at a turn. One before 1.5.28
+/// ignores the point and copies all of it.
+pub fn forks_at_turns(version: Option<&str>) -> bool {
+    version
+        .and_then(version_tuple)
+        .is_some_and(|version| version >= TURN_FORKS)
+}
+
 /// `1.5.14` as numbers.
 pub fn version_tuple(v: &str) -> Option<(u64, u64, u64)> {
     let mut parts = v
@@ -389,7 +431,12 @@ pub async fn resolve(config: &Config) -> Result<Executable, String> {
 fn version_advice(version: Option<&str>) -> Option<String> {
     let v = version_tuple(version?)?;
     let ((lo, hi), shown) = (SUPPORTED, version.unwrap_or_default());
-    (v < lo || v >= hi).then(|| format!("Antigravity {shown} has not been checked with Domovoi (it supports 1.5.1 up to 2.0); it may still work."))
+    if v < lo || v >= hi {
+        return Some(format!(
+            "Antigravity {shown} has not been checked with Domovoi (it supports 1.5.1 up to 2.0); it may still work."
+        ));
+    }
+    (v < TURN_FORKS).then(|| format!("Antigravity {shown} cannot fork a conversation or undo single turns of it. Update it with `agy update`."))
 }
 
 // ---------------------------------------------------------------------------
@@ -518,17 +565,14 @@ fn link_user_skills(profile: &Profile, user_home: &Path) {
     ] {
         let target = gemini_home.join(rel);
         let link = profile.home.join(rel);
-        let is_link = std::fs::symlink_metadata(&link)
-            .is_ok_and(|m| m.file_type().is_symlink());
+        let is_link = std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink());
         if !target.is_file() {
             if is_link {
                 let _ = std::fs::remove_file(&link);
             }
             continue;
         }
-        if is_link
-            && std::fs::canonicalize(&link).ok() == std::fs::canonicalize(&target).ok()
-        {
+        if is_link && std::fs::canonicalize(&link).ok() == std::fs::canonicalize(&target).ok() {
             continue;
         }
         if is_link {
@@ -924,7 +968,10 @@ pub struct Account {
 fn session_advertises_auto_mode(session: &Value) -> bool {
     let in_options = session["configOptions"]
         .as_array()
-        .and_then(|o| o.iter().find(|o| o["category"] == "mode" && o["type"] == "select"))
+        .and_then(|o| {
+            o.iter()
+                .find(|o| o["category"] == "mode" && o["type"] == "select")
+        })
         .is_some_and(|m| {
             acp::flatten_choices(&m["options"])
                 .iter()
@@ -1573,6 +1620,8 @@ mod tests {
         for name in ["GEMINI_HOME", "BROWSER", "GEMINI_API_KEY", "GOOGLE_API_KEY"] {
             assert!(REMOVED_ENV.contains(&name), "{name}");
         }
+        assert!(removed_env("agy_llm_gateway_url") && removed_env("AGY_LLM_GATEWAY_API_KEY"));
+        assert!(!removed_env("AGY_LLM") && !removed_env("PATH"));
     }
 
     #[test]
@@ -1618,9 +1667,17 @@ mod tests {
 
     #[test]
     fn versions_outside_the_checked_range_are_noted() {
-        assert_eq!(version_advice(Some("1.5.14")), None);
+        assert_eq!(version_advice(Some("1.5.28")), None);
+        assert_eq!(version_advice(Some("1.6.1")), None);
+        assert!(
+            version_advice(Some("1.5.14"))
+                .unwrap()
+                .contains("agy update")
+        );
         assert!(version_advice(Some("2.1.0")).is_some());
         assert!(version_advice(Some("1.5.0")).is_some());
+        assert!(forks_at_turns(Some("1.5.28")) && forks_at_turns(Some("1.6.1")));
+        assert!(!forks_at_turns(Some("1.5.27")) && !forks_at_turns(None));
         assert_eq!(version_tuple("v1.5.14"), Some((1, 5, 14)));
     }
 }

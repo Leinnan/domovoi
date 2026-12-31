@@ -28,6 +28,23 @@ struct ModelServicesSection: View {
                         .disabled(!connected)
                 }
             }
+            HStack(spacing: Space.s) {
+                Button(services.detecting ? "Detecting oMLX…" : "Detect oMLX") {
+                    core.update(.detectLocalModelServices)
+                }
+                .disabled(!connected || services.detecting)
+                if services.detecting {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            if !services.detectMessage.isEmpty {
+                Text(services.detectMessage)
+                    .font(TypeRole.meta)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(services.detected, id: \.id) { detected in
+                DetectedServiceRow(row: detected, connected: connected, update: { core.update($0) })
+            }
             Menu("Add Service") {
                 ForEach(services.presets.filter { !$0.selfHosted }, id: \.id) { preset in
                     Button(preset.label) {
@@ -46,9 +63,52 @@ struct ModelServicesSection: View {
         } header: {
             Text("Model Services")
         } footer: {
-            Text("Run Codex and Claude Code on another API. A service's models join the model picker; new work uses an agent's default, and any conversation can choose another. Keys are kept on the server, and prompts and project content go to the service you choose.")
+            Text("Run Codex and Claude Code on another API. A service's models join the model picker; new work uses an agent's default, and any conversation can choose another. Detect oMLX probes port 8000 and non-secret ~/.omlx/settings.json only when tapped. Keys are kept on the server, and prompts and project content go to the service you choose.")
         }
         .onAppear { core.update(.loadModelServices) }
+    }
+}
+
+private struct DetectedServiceRow: View {
+    let row: DetectedServiceView
+    let connected: Bool
+    let update: (Event) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.xs) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("\(row.label) (\(row.baseUrl))").font(TypeRole.sectionHeader)
+                if !row.source.isEmpty {
+                    Text("from \(row.source)").font(TypeRole.meta).foregroundStyle(.secondary)
+                }
+            }
+            Text(detailLine).font(TypeRole.meta).foregroundStyle(.secondary)
+            if row.configuredServiceId.isEmpty {
+                Button("Add \(row.label)") {
+                    update(.startDetectedServiceDraft(detectedId: row.id))
+                }
+                .buttonStyle(.borderless)
+                .font(TypeRole.meta)
+                .disabled(!connected)
+            } else if row.newModelsCount > 0 {
+                Button(row.newModelsCount == 1 ? "Sync 1 New Model" : "Sync \(row.newModelsCount) New Models") {
+                    update(.startDetectedServiceDraft(detectedId: row.id))
+                }
+                .buttonStyle(.borderless)
+                .font(TypeRole.meta)
+                .disabled(!connected)
+            } else {
+                Text("Already added.").font(TypeRole.meta).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, Space.xs)
+    }
+
+    private var detailLine: String {
+        if !row.note.isEmpty { return row.note }
+        if row.modelCount == 0 { return "No chat or vision models listed yet." }
+        let models = row.modelCount == 1 ? "1 model" : "\(row.modelCount) models"
+        return row.loadedModelCount > 0 ? "\(models), \(row.loadedModelCount) loaded." : "\(models) available."
     }
 }
 

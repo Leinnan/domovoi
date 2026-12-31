@@ -30,13 +30,14 @@
 use crate::state::SharedState;
 use crate::store::Store;
 use crate::time_fmt::iso_from_millis;
-use domovoi_model::typed::command::MessageDispatch;
+use domovoi_model::typed::command::{MessageDispatch, ThreadVisit};
 use domovoi_model::typed::{
-    Actor, CreationSource, FixedTimeSchedule, InitialMessage, InteractionMode, ModelSelection,
-    OnceSchedule, ProviderThread, Run, RunStatus, RuntimeMode, ScheduledTask, ScheduledTaskList,
-    ScheduledTaskRunStatus, ScheduledTaskSchedule, ScheduledTaskThreadMode,
-    ScheduledTaskWebhookEndpoint, ThreadLaunchInput, TurnItem, WebhookDedupe, WebhookFilter,
-    WebhookSchedule, WebhookSignature, WebhookSignatureEncoding, WorkspaceStrategy,
+    Actor, Bot, BotItemStatus, CreationSource, EventSchedule, FixedTimeSchedule, InitialMessage,
+    InteractionMode, ModelSelection, OnceSchedule, ProviderThread, Run, RunStatus, RuntimeMode,
+    ScheduledTask, ScheduledTaskList, ScheduledTaskResultsTo, ScheduledTaskRunStatus,
+    ScheduledTaskSchedule, ScheduledTaskThreadMode, ScheduledTaskWebhookEndpoint,
+    ThreadLaunchInput, TurnItem, WebhookDedupe, WebhookFilter, WebhookSchedule, WebhookSignature,
+    WebhookSignatureEncoding, WorkspaceStrategy,
 };
 use jiff::{SignedDuration, Timestamp, ToSpan, Zoned, tz::TimeZone};
 use rusqlite::{OptionalExtension, Row, params};
@@ -52,6 +53,7 @@ type WireTime = domovoi_model::typed::Timestamp;
 
 pub const MIN_INTERVAL_MS: i64 = 60_000;
 const MISSED_FIXED_TIME_GRACE_MS: i64 = 10 * 60_000;
+const MAX_PRECHECK_SECS: u64 = 600;
 const RUN_OUTCOME_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// The timer re-checks at least this often (clock changes, sleep/wake).
 const MAX_IDLE_WAIT: Duration = Duration::from_secs(60);
@@ -74,10 +76,26 @@ fn run_at(once: &OnceSchedule) -> Option<Timestamp> {
     once.run_at.as_str().trim().parse().ok()
 }
 
+/// `from` in the zone a schedule names, or as it is when it names none (or
+/// one this machine no longer knows: the upsert checked it).
+fn in_zone(from: &Zoned, name: Option<&str>) -> Zoned {
+    match name.map(|n| crate::cron::zone(Some(n))) {
+        Some(Ok(zone)) => from.with_time_zone(zone),
+        _ => from.clone(),
+    }
+}
+
 /// `nextScheduledRunAt`: the first occurrence strictly after `from`.
-/// Fixed times are wall-clock times in `from`'s zone.
+/// Fixed times and cron fields are wall-clock times in the schedule's zone,
+/// or `from`'s when it names none.
 pub fn next_scheduled_run(schedule: &ScheduledTaskSchedule, from: &Zoned) -> Option<Timestamp> {
     match schedule {
+        ScheduledTaskSchedule::Cron(cron) => {
+            let from = in_zone(from, cron.time_zone.as_deref());
+            crate::cron::Cron::parse(&cron.expression)
+                .ok()?
+                .next_after(from.timestamp(), from.time_zone())
+        }
         ScheduledTaskSchedule::Once(once) => run_at(once).filter(|at| *at > from.timestamp()),
         // Intervals advance elapsed time, including across daylight-saving changes.
         ScheduledTaskSchedule::Interval(interval) => {
@@ -88,6 +106,7 @@ pub fn next_scheduled_run(schedule: &ScheduledTaskSchedule, from: &Zoned) -> Opt
         }
         ScheduledTaskSchedule::FixedTime(fixed) => {
             let (hour, minute) = parse_time_of_day(&fixed.time_of_day)?;
+            let from = &in_zone(from, fixed.time_zone.as_deref());
             let weekdays = fixed.weekdays.as_deref().unwrap_or_default();
             for offset in 0..=7 {
                 let date = from.date().checked_add(offset.days()).ok()?;
@@ -109,7 +128,9 @@ pub fn next_scheduled_run(schedule: &ScheduledTaskSchedule, from: &Zoned) -> Opt
             }
             None
         }
-        ScheduledTaskSchedule::Webhook(_) | ScheduledTaskSchedule::Other(_) => None,
+        ScheduledTaskSchedule::Webhook(_)
+        | ScheduledTaskSchedule::Event(_)
+        | ScheduledTaskSchedule::Other(_) => None,
     }
 }
 
@@ -128,7 +149,13 @@ fn weekday_key(fixed: &FixedTimeSchedule) -> String {
 
 /// `isSameSchedule`: whether an edit leaves the pending run where it is.
 pub fn is_same_schedule(a: &ScheduledTaskSchedule, b: &ScheduledTaskSchedule) -> bool {
-    use ScheduledTaskSchedule::{FixedTime, Interval, Once, Webhook};
+    use ScheduledTaskSchedule::{Cron, Event, FixedTime, Interval, Once, Webhook};
+    let zone = |name: &Option<String>| {
+        name.as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned()
+    };
     match (a, b) {
         // As it runs: anything under a minute is a minute.
         (Interval(a), Interval(b)) => {
@@ -136,24 +163,37 @@ pub fn is_same_schedule(a: &ScheduledTaskSchedule, b: &ScheduledTaskSchedule) ->
             a.every_ms.max(floor) == b.every_ms.max(floor)
         }
         (Webhook(_), Webhook(_)) => true,
+        (Event(a), Event(b)) => a == b,
         (Once(a), Once(b)) => matches!((run_at(a), run_at(b)), (Some(x), Some(y)) if x == y),
         (FixedTime(a), FixedTime(b)) => {
             let time = |fixed: &FixedTimeSchedule| parse_time_of_day(&fixed.time_of_day);
             matches!((time(a), time(b)), (Some(x), Some(y)) if x == y)
                 && weekday_key(a) == weekday_key(b)
+                && zone(&a.time_zone) == zone(&b.time_zone)
+        }
+        (Cron(a), Cron(b)) => {
+            let fields = |e: &str| e.split_whitespace().collect::<Vec<_>>().join(" ");
+            fields(&a.expression) == fields(&b.expression)
+                && zone(&a.time_zone) == zone(&b.time_zone)
         }
         _ => false,
     }
 }
 
-/// `isMissedFixedTimeRun`: a fixed-time run more than ten minutes late is skipped.
+/// `isMissedFixedTimeRun`: a fixed-time (or cron) run more than ten minutes late is skipped.
 pub fn is_missed_fixed_time_run(
+    grace_minutes: Option<u64>,
     schedule: &ScheduledTaskSchedule,
     due: Timestamp,
     now: Timestamp,
 ) -> bool {
-    matches!(schedule, ScheduledTaskSchedule::FixedTime(_))
-        && now.as_millisecond() - due.as_millisecond() > MISSED_FIXED_TIME_GRACE_MS
+    matches!(
+        schedule,
+        ScheduledTaskSchedule::FixedTime(_) | ScheduledTaskSchedule::Cron(_)
+    ) && now.as_millisecond() - due.as_millisecond()
+        > grace_minutes.map_or(MISSED_FIXED_TIME_GRACE_MS, |minutes| {
+            i64::try_from(minutes.saturating_mul(60_000)).unwrap_or(i64::MAX)
+        })
 }
 
 fn iso(ts: Timestamp) -> String {
@@ -307,6 +347,25 @@ pub struct UpsertInput {
     pub created_by: Option<Actor>,
     #[serde(default, deserialize_with = "lenient")]
     pub creation_source: Option<CreationSource>,
+    // Of these, one left out keeps the stored value (a client that does not
+    // know it must not wipe it) and `null` clears it.
+    #[serde(default, deserialize_with = "sent_or_null")]
+    pub bot_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "sent_or_null")]
+    pub precheck_command: Option<Option<String>>,
+    #[serde(default, deserialize_with = "sent_or_null")]
+    pub precheck_timeout_secs: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "sent_or_null")]
+    pub missed_run_grace_minutes: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "sent_or_null")]
+    pub results_to: Option<Option<ScheduledTaskResultsTo>>,
+    /// Left out keeps the stored value. Only a person sets it.
+    #[serde(default, deserialize_with = "lenient")]
+    pub may_use_plan: Option<bool>,
+    /// An agent saves it: what it changes of a task that may use the plan
+    /// takes that back.
+    #[serde(skip)]
+    pub by_agent: bool,
 }
 
 /// The schedule an upsert is sent (`ScheduledTaskUpsertSchedule`): a schedule
@@ -381,7 +440,8 @@ fn webhook_path(task_id: &str, token: &str) -> String {
 
 const COLUMNS: &str = "task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode, \
     workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode, created_by, creation_source, \
-    created_at, updated_at, next_run_at, last_run_at, last_run_status, last_run_error, run_count, webhook_token, webhook_secret";
+    created_at, updated_at, next_run_at, last_run_at, last_run_status, last_run_error, run_count, webhook_token, webhook_secret, webhook_secret_key, \
+    precheck_command, precheck_timeout_secs, missed_run_grace_minutes, results_to, bot_id, may_use_plan";
 
 /// A task as its row holds it.
 #[derive(Debug, Clone)]
@@ -410,14 +470,16 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<StoredTask> {
     let schedule: ScheduledTaskSchedule = json_column(r, 4)?;
     let blocked_by_policy = policy_block(&schedule);
     let token: Option<String> = r.get(21)?;
+    // In the column (a test's store) or in the secret store, which the next column names.
     let secret: Option<String> = r.get(22)?;
+    let secret_key: Option<String> = r.get(23)?;
     let webhook = match (&schedule, token) {
         (ScheduledTaskSchedule::Webhook(_), Some(token)) => {
             let path = webhook_path(&id, &token);
             Some(ScheduledTaskWebhookEndpoint {
                 url: crate::webhooks::public_url(&path),
                 path,
-                has_secret: secret.is_some(),
+                has_secret: secret.is_some() || secret_key.is_some(),
             })
         }
         _ => None,
@@ -447,6 +509,16 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<StoredTask> {
         run_count: u64::try_from(r.get::<_, i64>(20)?).unwrap_or(0),
         webhook,
         blocked_by_policy,
+        precheck_command: r.get(24)?,
+        precheck_timeout_secs: r
+            .get::<_, Option<i64>>(25)?
+            .and_then(|n| u64::try_from(n).ok()),
+        missed_run_grace_minutes: r
+            .get::<_, Option<i64>>(26)?
+            .and_then(|n| u64::try_from(n).ok()),
+        results_to: r.get::<_, Option<String>>(27)?.map(|to| to.as_str().into()),
+        bot_id: r.get(28)?,
+        may_use_plan: (r.get::<_, i64>(29)? == 1).then_some(true),
         id: id.into(),
     };
     Ok(StoredTask {
@@ -523,21 +595,114 @@ pub fn list_result(store: &Store) -> Result<ScheduledTaskList, ScheduledTaskErro
     })
 }
 
+/// A webhook task's URL token and signing secret, the secret read from the
+/// secret store when the row names an entry there.
 pub(crate) fn webhook_credentials(
     store: &Store,
     id: &str,
 ) -> Result<Option<(Option<String>, Option<String>)>, ScheduledTaskError> {
-    store
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = store
         .db()
         .with(|c| {
             c.query_row(
-                "SELECT webhook_token, webhook_secret FROM scheduled_tasks WHERE task_id = ?1",
+                "SELECT webhook_token, webhook_secret, webhook_secret_key FROM scheduled_tasks WHERE task_id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
         })
-        .map_err(|e| task_error_cause("Could not load schedule task.", Some(id), e))
+        .map_err(|e| task_error_cause("Could not load schedule task.", Some(id), e))?;
+    let Some((token, inline, key)) = row else {
+        return Ok(None);
+    };
+    let secret = match (inline, key, store.userdata()) {
+        (Some(inline), _, _) => Some(inline),
+        (None, Some(key), Some(userdata)) => crate::secrets::server_secret(userdata, &key)
+            .map_err(|e| task_error_cause("Could not read the webhook secret.", Some(id), e))?,
+        _ => None,
+    };
+    Ok(Some((token, secret)))
+}
+
+/// Where a save puts a webhook task's signing secret: in the secret store,
+/// written before the row that names it, for a store on a userdata folder;
+/// in the row for a test's. Returns the row's `(webhook_secret, webhook_secret_key)`.
+fn place_webhook_secret(
+    store: &Store,
+    id: &str,
+    secret: Option<&str>,
+) -> Result<(Option<String>, Option<String>), ScheduledTaskError> {
+    let Some(userdata) = store.userdata() else {
+        return Ok((secret.map(str::to_owned), None));
+    };
+    let name = crate::secrets::webhook_secret_name(id);
+    let failed = |e| task_error_cause("Could not store the webhook secret.", Some(id), e);
+    match secret {
+        Some(secret) => {
+            crate::secrets::set_server_secret(userdata, &name, secret).map_err(failed)?;
+            Ok((None, Some(name)))
+        }
+        None => {
+            crate::secrets::remove_server_secret(userdata, &name).map_err(failed)?;
+            Ok((None, None))
+        }
+    }
+}
+
+/// Forgets the signing secrets of deleted tasks.
+fn forget_webhook_secrets(store: &Store, ids: &[String]) {
+    let Some(userdata) = store.userdata() else {
+        return;
+    };
+    for id in ids {
+        let name = crate::secrets::webhook_secret_name(id);
+        if let Err(e) = crate::secrets::remove_server_secret(userdata, &name) {
+            tracing::warn!(task = %id, "could not remove a deleted webhook task's secret: {e}");
+        }
+    }
+}
+
+/// Moves signing secrets that rows still hold in plain text (saved by an
+/// older server) into the secret store; returns how many moved. Run at every
+/// start: a secret that cannot be written stays in its row, and is moved next time.
+fn move_webhook_secrets(store: &Store) -> usize {
+    if store.userdata().is_none() {
+        return 0;
+    }
+    let rows: Vec<(String, String)> = store
+        .db()
+        .with(|c| {
+            let mut st = c.prepare(
+                "SELECT task_id, webhook_secret FROM scheduled_tasks WHERE webhook_secret IS NOT NULL",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        })
+        .unwrap_or_default();
+    let mut moved = 0;
+    for (id, secret) in rows {
+        let placed = place_webhook_secret(store, &id, Some(&secret)).and_then(|(_, key)| {
+            store
+                .db()
+                .with(|c| {
+                    c.execute(
+                        "UPDATE scheduled_tasks SET webhook_secret = NULL, webhook_secret_key = ?2
+                         WHERE task_id = ?1 AND webhook_secret = ?3",
+                        params![id, key, secret],
+                    )
+                })
+                .map_err(|e| task_error_cause("Could not save schedule task.", Some(&id), e))
+        });
+        match placed {
+            Ok(_) => moved += 1,
+            Err(e) => {
+                tracing::warn!(task = %id, "a webhook secret stays in its row: {}", e.written())
+            }
+        }
+    }
+    if moved > 0 {
+        tracing::info!(moved, "moved webhook signing secrets into the secret store");
+    }
+    moved
 }
 
 fn new_webhook_token() -> String {
@@ -551,10 +716,22 @@ struct WebhookSave {
     secret_changed: bool,
 }
 
+/// What a task has beyond its schedule and destination.
+#[derive(Default)]
+struct Extra {
+    bot_id: Option<String>,
+    precheck_command: Option<String>,
+    precheck_timeout_secs: Option<u64>,
+    missed_run_grace_minutes: Option<u64>,
+    results_to: Option<ScheduledTaskResultsTo>,
+    may_use_plan: bool,
+}
+
 /// What an upsert writes to a task's row. The table refuses a row without a
 /// title, a prompt, a runtime mode or an interaction mode, which is how a
 /// payload that leaves one out is turned down.
 struct Draft {
+    extra: Extra,
     id: String,
     title: Option<String>,
     prompt: Option<String>,
@@ -609,6 +786,12 @@ impl Draft {
             run_count: self.run_count,
             blocked_by_policy,
             webhook: None,
+            bot_id: self.extra.bot_id,
+            precheck_command: self.extra.precheck_command,
+            precheck_timeout_secs: self.extra.precheck_timeout_secs,
+            missed_run_grace_minutes: self.extra.missed_run_grace_minutes,
+            results_to: self.extra.results_to,
+            may_use_plan: self.extra.may_use_plan.then_some(true),
         })
     }
 }
@@ -629,6 +812,11 @@ fn save(
     webhook: &WebhookSave,
 ) -> Result<(), ScheduledTaskError> {
     let id = task.id.as_str();
+    let (column_secret, secret_key) = if webhook.secret_changed {
+        place_webhook_secret(store, id, webhook.secret.as_deref())?
+    } else {
+        (None, None)
+    };
     let saved = store
         .db()
         .with(|c| {
@@ -636,8 +824,9 @@ fn save(
                 "INSERT INTO scheduled_tasks (task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode,
                     workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode, created_by, creation_source,
                     created_at, updated_at, next_run_at, last_run_at, last_run_status, last_run_error, run_count,
-                    webhook_token, webhook_secret)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
+                    webhook_token, webhook_secret, webhook_secret_key,
+                    precheck_command, precheck_timeout_secs, missed_run_grace_minutes, results_to, bot_id, may_use_plan)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?27, ?28, ?29, ?30, ?31, ?32, ?33
                  WHERE ?24 = 0 OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ?1)
                  ON CONFLICT (task_id) DO UPDATE SET
                     title = excluded.title, prompt = excluded.prompt, enabled = excluded.enabled,
@@ -658,7 +847,13 @@ fn save(
                     webhook_token = CASE
                       WHEN excluded.webhook_token IS NULL THEN NULL
                       ELSE COALESCE(scheduled_tasks.webhook_token, excluded.webhook_token) END,
-                    webhook_secret = CASE WHEN ?26 = 1 THEN excluded.webhook_secret ELSE scheduled_tasks.webhook_secret END
+                    webhook_secret = CASE WHEN ?26 = 1 THEN excluded.webhook_secret ELSE scheduled_tasks.webhook_secret END,
+                    webhook_secret_key = CASE WHEN ?26 = 1 THEN excluded.webhook_secret_key ELSE scheduled_tasks.webhook_secret_key END,
+                    precheck_command = excluded.precheck_command,
+                    precheck_timeout_secs = excluded.precheck_timeout_secs,
+                    missed_run_grace_minutes = excluded.missed_run_grace_minutes,
+                    results_to = excluded.results_to, bot_id = excluded.bot_id,
+                    may_use_plan = excluded.may_use_plan
                  RETURNING task_id",
                 params![
                     id,
@@ -683,19 +878,71 @@ fn save(
                     task.last_run_error,
                     i64::try_from(task.run_count).unwrap_or(i64::MAX),
                     webhook.token,
-                    webhook.secret,
+                    column_secret,
                     require_existing,
                     kept_schedule,
                     webhook.secret_changed,
+                    secret_key,
+                    task.extra.precheck_command,
+                    task.extra.precheck_timeout_secs.and_then(|n| i64::try_from(n).ok()),
+                    task.extra.missed_run_grace_minutes.and_then(|n| i64::try_from(n).ok()),
+                    task.extra.results_to.as_ref().map(ScheduledTaskResultsTo::as_str),
+                    task.extra.bot_id,
+                    task.extra.may_use_plan,
                 ],
                 |r| r.get::<_, String>(0),
             )
             .optional()
         })
         .map_err(|e| task_error_cause("Could not save schedule task.", Some(id), e))?;
+    if saved.is_none() && webhook.secret_changed && webhook.secret.is_some() {
+        // No row names the secret just written.
+        forget_webhook_secrets(store, &[id.to_owned()]);
+    }
     saved
         .map(|_| ())
         .ok_or_else(|| task_error("Schedule task not found.", Some(id)))
+}
+
+/// A setting as sent, else as stored.
+fn kept<T>(
+    sent: Option<Option<T>>,
+    prior: Option<&ScheduledTask>,
+    stored: impl Fn(&ScheduledTask) -> Option<T>,
+) -> Option<T> {
+    sent.unwrap_or_else(|| prior.and_then(stored))
+}
+
+/// The pull request events a task can run on.
+pub const PR_EVENTS: [&str; 7] = [
+    "pr_opened",
+    "pr_merged",
+    "ci_failed",
+    "ci_passed",
+    "changes_requested",
+    "approved",
+    "review_requested",
+];
+
+fn checked_event(event: EventSchedule, id: &str) -> Result<EventSchedule, ScheduledTaskError> {
+    if event.source != "pr" {
+        return Err(task_error(
+            "Only pull request events (`pr`) can start a task; use a webhook for anything else.",
+            Some(id),
+        ));
+    }
+    if event.events.is_empty()
+        || event
+            .events
+            .iter()
+            .any(|e| !PR_EVENTS.contains(&e.as_str()))
+    {
+        return Err(task_error(
+            &format!("Pick at least one event of: {}.", PR_EVENTS.join(", ")),
+            Some(id),
+        ));
+    }
+    Ok(event)
 }
 
 /// `resolveThreadMode`: clients that predate thread modes send none.
@@ -837,6 +1084,45 @@ fn normalize_once(sent: OnceSchedule) -> OnceSchedule {
     }
 }
 
+/// A zone as stored: trimmed, left out when empty, refused when unknown.
+fn checked_zone(name: Option<String>, id: &str) -> Result<Option<String>, ScheduledTaskError> {
+    let Some(name) = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) else {
+        return Ok(None);
+    };
+    crate::cron::zone(Some(&name)).map_err(|e| task_error(&e, Some(id)))?;
+    Ok(Some(name))
+}
+
+/// A cron schedule as stored: its fields one space apart, checked, its zone known.
+fn normalize_cron(
+    sent: domovoi_model::typed::CronSchedule,
+    id: &str,
+) -> Result<domovoi_model::typed::CronSchedule, ScheduledTaskError> {
+    let expression = sent
+        .expression
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cron = crate::cron::Cron::parse(&expression).map_err(|e| {
+        task_error(
+            &format!("That cron expression is not valid: {e}."),
+            Some(id),
+        )
+    })?;
+    let time_zone = checked_zone(sent.time_zone, id)?;
+    let zone = crate::cron::zone(time_zone.as_deref()).map_err(|e| task_error(&e, Some(id)))?;
+    if cron.next_after(Timestamp::now(), &zone).is_none() {
+        return Err(task_error(
+            "That cron expression never runs (no matching day in the next four years).",
+            Some(id),
+        ));
+    }
+    Ok(domovoi_model::typed::CronSchedule {
+        expression,
+        time_zone,
+    })
+}
+
 /// `upsert`.
 pub fn upsert(
     store: &Store,
@@ -854,7 +1140,26 @@ pub fn upsert(
         .and_then(|t| t.thread_id.as_ref())
         .map(|thread| thread.as_str());
     let mode = resolve_thread_mode(input.thread_mode, input.thread_id.is_some(), prior);
-    let project_id = input.project_id.unwrap_or_default();
+    let bot_id = kept(input.bot_id, prior, |t| t.bot_id.clone());
+    // A bot's task lives in the bot's workspace, whatever project was sent.
+    let workspace = match &bot_id {
+        Some(bot) => Some(
+            crate::bots::get(store, bot)
+                .and_then(|bot| crate::bots::workspace::ensure(store, &bot))
+                .map_err(|e| task_error(&e.message, Some(&id)))?,
+        ),
+        None => None,
+    };
+    let in_workspace = workspace.is_some();
+    let project_id = workspace.or(input.project_id).unwrap_or_default();
+    // Taken off its bot, a task needs a project of the person's own.
+    if !in_workspace
+        && store
+            .get_project(&project_id)
+            .is_ok_and(|p| p.is_some_and(|p| p.bot_id.is_some()))
+    {
+        return Err(task_error("Choose a project.", Some(&id)));
+    }
     let kept_thread = input.thread_id.or_else(|| prior_thread.map(str::to_owned));
     // A bound thread belongs to its project, so moving the task leaves it for a new one.
     let moved_off_thread = prior.is_some_and(|t| {
@@ -945,6 +1250,24 @@ pub fn upsert(
                 ScheduledTaskSchedule::Once(once) => {
                     ScheduledTaskSchedule::Once(normalize_once(once))
                 }
+                ScheduledTaskSchedule::Cron(cron) => {
+                    ScheduledTaskSchedule::Cron(normalize_cron(cron, &id)?)
+                }
+                ScheduledTaskSchedule::Event(event) => {
+                    if let Some(bot) = bot_id.as_deref().filter(|_| enabled)
+                        && crate::bots::get(store, bot).is_ok_and(|bot| bot.project_id.is_none())
+                    {
+                        return Err(task_error(
+                            "Link the bot to a project first: its pull requests are what this waits for.",
+                            Some(&id),
+                        ));
+                    }
+                    ScheduledTaskSchedule::Event(checked_event(event, &id)?)
+                }
+                ScheduledTaskSchedule::FixedTime(mut fixed) => {
+                    fixed.time_zone = checked_zone(fixed.time_zone, &id)?;
+                    ScheduledTaskSchedule::FixedTime(fixed)
+                }
                 other => other,
             };
             (
@@ -970,8 +1293,48 @@ pub fn upsert(
             Some(&id),
         ));
     }
+    let extra = Extra {
+        bot_id,
+        precheck_command: kept(input.precheck_command, prior, |t| {
+            t.precheck_command.clone()
+        })
+        .filter(|command| !command.trim().is_empty()),
+        precheck_timeout_secs: kept(input.precheck_timeout_secs, prior, |t| {
+            t.precheck_timeout_secs
+        })
+        .map(|secs| secs.clamp(1, MAX_PRECHECK_SECS)),
+        missed_run_grace_minutes: kept(input.missed_run_grace_minutes, prior, |t| {
+            t.missed_run_grace_minutes
+        }),
+        results_to: kept(input.results_to, prior, |t| t.results_to.clone()),
+        may_use_plan: if input.by_agent {
+            // The person let the task as it was use their plan.
+            prior.is_some_and(|t| {
+                t.may_use_plan == Some(true)
+                    && input.prompt.as_deref() == Some(t.prompt.as_str())
+                    && is_same_schedule(&t.schedule, &schedule)
+                    && input.model_selection == t.model_selection
+            })
+        } else {
+            input
+                .may_use_plan
+                .unwrap_or_else(|| prior.is_some_and(|t| t.may_use_plan == Some(true)))
+        },
+    };
+    if extra.bot_id.is_none()
+        && matches!(
+            extra.results_to,
+            Some(ScheduledTaskResultsTo::BotChat | ScheduledTaskResultsTo::OwnerInbox)
+        )
+    {
+        return Err(task_error(
+            "Only a bot's task can send its results there.",
+            Some(&id),
+        ));
+    }
     let ts = WireTime::from(iso(now.timestamp()));
     let draft = Draft {
+        extra,
         title: input.title,
         prompt: input.prompt,
         enabled,
@@ -983,7 +1346,11 @@ pub fn upsert(
         project_id,
         thread_id,
         thread_mode: mode,
-        workspace_strategy: input.workspace_strategy,
+        workspace_strategy: if in_workspace {
+            Some(WorkspaceStrategy::Root { branch: None })
+        } else {
+            input.workspace_strategy
+        },
         model_selection: input.model_selection,
         runtime_mode: input.runtime_mode,
         interaction_mode: input.interaction_mode,
@@ -1099,7 +1466,8 @@ fn delete_where(
 pub fn delete(store: &Store, id: &str) -> Result<(), ScheduledTaskError> {
     store
         .db()
-        .with(|c| delete_where(c, "task_id = ?1", id).map(|_| ()))
+        .with(|c| delete_where(c, "task_id = ?1", id))
+        .map(|ids| forget_webhook_secrets(store, &ids))
         .map_err(|e| task_error_cause("Could not delete schedule task.", Some(id), e))
 }
 
@@ -1111,6 +1479,7 @@ pub fn delete_for_thread(store: &Store, thread_id: &str) -> usize {
         .with(|c| delete_where(c, "thread_id = ?1", thread_id))
     {
         Ok(ids) => {
+            forget_webhook_secrets(store, &ids);
             if !ids.is_empty() {
                 tracing::info!(%thread_id, tasks = ?ids, "deleted the scheduled tasks of a deleted thread");
                 notify_service();
@@ -1139,6 +1508,49 @@ pub fn move_thread_tasks(store: &Store, thread_id: &str, project_id: &str) {
         Err(e) => {
             tracing::warn!(%thread_id, %project_id, "could not move a thread's scheduled tasks: {e}")
         }
+    }
+}
+
+/// Moves a bot's tasks into its workspace. One bound to a thread elsewhere
+/// starts new threads from here on.
+pub fn move_bot_tasks(store: &Store, bot: &str, project_id: &str) {
+    let stays = |thread: &str| {
+        store
+            .app_thread(thread)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.project_id.as_str() == project_id)
+    };
+    let outside: rusqlite::Result<Vec<(String, Option<String>)>> = store.db().with(|c| {
+        c.prepare(
+            "SELECT task_id, thread_id FROM scheduled_tasks WHERE bot_id = ?1 AND project_id != ?2",
+        )?
+        .query_map(params![bot, project_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+    });
+    let moved = outside.and_then(|tasks| {
+        let tasks: Vec<_> = tasks
+            .into_iter()
+            .map(|(task, thread)| (task, thread.filter(|thread| stays(thread))))
+            .collect();
+        store.db().with(|c| {
+            for (task, thread) in &tasks {
+                c.execute(
+                    "UPDATE scheduled_tasks SET project_id = ?2, workspace_strategy_json = '{\"type\":\"root\"}',
+                       thread_id = ?3, updated_at = ?4 WHERE task_id = ?1",
+                    params![task, project_id, thread, iso(local_now().timestamp())],
+                )?;
+            }
+            Ok(tasks.len())
+        })
+    });
+    match moved {
+        Ok(0) => {}
+        Ok(count) => {
+            tracing::info!(%bot, count, "moved a bot's automations to its workspace");
+            notify_service();
+        }
+        Err(e) => tracing::warn!(%bot, "could not move a bot's scheduled tasks: {e}"),
     }
 }
 
@@ -1470,7 +1882,12 @@ fn next_after_interruption(task: &ScheduledTask, unsent: bool, now: &Zoned) -> O
                 ) {
                     // A slot after the run's start was not what it ran for.
                     if (unsent || slot > started)
-                        && !is_missed_fixed_time_run(&task.schedule, slot, now.timestamp())
+                        && !is_missed_fixed_time_run(
+                            task.missed_run_grace_minutes,
+                            &task.schedule,
+                            slot,
+                            now.timestamp(),
+                        )
                     {
                         return Some(iso(slot));
                     }
@@ -1627,6 +2044,8 @@ pub(crate) enum Trigger {
     Manual,
     /// A webhook delivery (or a coalesced window of them).
     Webhook,
+    /// Something that happened in the task's project.
+    Event,
 }
 
 impl Trigger {
@@ -1636,12 +2055,15 @@ impl Trigger {
             Trigger::Scheduled => "scheduled",
             Trigger::Manual => "manual",
             Trigger::Webhook => "webhook",
+            Trigger::Event => "event",
         }
     }
 }
 
 /// What starts a run, and what it sends when that is not the task's prompt.
 struct Occurrence {
+    /// A person is behind the run.
+    attended: bool,
     trigger: Trigger,
     prompt: Option<String>,
     /// Names the run's command and message; by default the start time and trigger.
@@ -1716,6 +2138,7 @@ pub fn service(state: &SharedState) -> Arc<ScheduledTasks> {
                 wake: Notify::new(),
                 active: Arc::default(),
             });
+            move_webhook_secrets(&s.state.store);
             recover_interrupted(&s.state.store, &local_now());
             sweep_deleted_threads(&s.state.store);
             for sent in runs_to_follow(&s.state.store) {
@@ -1747,6 +2170,9 @@ impl ScheduledTasks {
         crate::webhooks::recover(self.store());
         loop {
             crate::webhooks::run_closed_windows(&self);
+            // Bots' own loops run on this timer too.
+            crate::bots::loops::tick(&self.state);
+            crate::bots::waits::tick(&self.state).await;
             self.clone().run_due().await;
             let now = Timestamp::now();
             let next = earliest_next_run(self.store()).map(|next| next.as_millisecond());
@@ -1779,7 +2205,12 @@ impl ScheduledTasks {
             let Some(due_at) = moment(task.next_run_at.as_ref()) else {
                 continue;
             };
-            if is_missed_fixed_time_run(&task.schedule, due_at, now.timestamp()) {
+            if is_missed_fixed_time_run(
+                task.missed_run_grace_minutes,
+                &task.schedule,
+                due_at,
+                now.timestamp(),
+            ) {
                 let msg = "Missed a scheduled run because the server was not running at that time.";
                 if reschedule_missed(self.store(), &task, &now, Some(msg)).unwrap_or(false) {
                     self.notify_changed();
@@ -1803,14 +2234,17 @@ impl ScheduledTasks {
     }
 
     /// `runNow`.
+    /// A person asked for it, who attends the run.
     pub async fn run_now(self: Arc<Self>, id: &str) -> Result<ScheduledTask, ScheduledTaskError> {
-        self.run_now_into(id).await.map(|(task, _)| task)
+        self.run_now_into(id, true).await.map(|(task, _)| task)
     }
 
-    /// `runNow`, with the thread the run went to (none when it did not start).
+    /// `runNow`, with the thread the run went to (none when it did not
+    /// start); `attended` when a person is behind it.
     pub async fn run_now_into(
         self: Arc<Self>,
         id: &str,
+        attended: bool,
     ) -> Result<(ScheduledTask, Option<String>), ScheduledTaskError> {
         let task = load(self.store(), id)?;
         if matches!(task.schedule, ScheduledTaskSchedule::Webhook(_)) {
@@ -1822,12 +2256,34 @@ impl ScheduledTasks {
         self.run_occurrence(
             &task,
             Occurrence {
+                attended,
                 trigger: Trigger::Manual,
                 prompt: None,
                 key: None,
             },
         )
         .await
+    }
+
+    /// The run an event in the task's project starts, its prompt saying what
+    /// happened; `key` names the event.
+    pub(crate) async fn run_event(
+        self: Arc<Self>,
+        task: &ScheduledTask,
+        prompt: String,
+        key: &str,
+    ) -> Result<(), ScheduledTaskError> {
+        self.run_occurrence(
+            task,
+            Occurrence {
+                attended: false,
+                trigger: Trigger::Event,
+                prompt: Some(prompt),
+                key: Some(format!("{}:{key}", task.id.as_str())),
+            },
+        )
+        .await
+        .map(|_| ())
     }
 
     /// `runTask`: reserves the task, launches or sends, records the outcome.
@@ -1843,6 +2299,7 @@ impl ScheduledTasks {
         self.run_occurrence(
             task,
             Occurrence {
+                attended: false,
                 trigger,
                 prompt: None,
                 key: None,
@@ -1864,6 +2321,7 @@ impl ScheduledTasks {
         self.run_occurrence(
             task,
             Occurrence {
+                attended: false,
                 trigger: Trigger::Webhook,
                 prompt: Some(prompt),
                 key: Some(key),
@@ -1924,11 +2382,30 @@ impl ScheduledTasks {
                 Err(task_error("Schedule task not found.", Some(&id)))
             };
         };
+        let mut active = active;
         if trigger == Trigger::Scheduled {
             let due = moment(active.next_run_at.as_ref());
             if !active.enabled || due.is_none_or(|d| d > started.timestamp()) {
                 return Ok((active, None));
             }
+        }
+        let bot = active
+            .bot_id
+            .as_deref()
+            .and_then(|bot| crate::bots::get(&store, bot).ok());
+        // A bot's task runs in its chat unless it asks for a thread of its own.
+        if let Some(bot) = &bot
+            && matches!(
+                active.results_to,
+                None | Some(ScheduledTaskResultsTo::BotChat)
+            )
+        {
+            let chat = crate::bots::open_chat(&self.state, &bot.id, false)
+                .await
+                .map_err(|e| task_error(&e.message, Some(&id)))?;
+            active.thread_id = Some(chat.into());
+        }
+        if trigger == Trigger::Scheduled {
             // A busy bound thread would otherwise collect one copy per interval.
             if !matches!(active.schedule, ScheduledTaskSchedule::Once(_)) {
                 if let Some(tid) = active.thread_id.as_ref().map(|thread| thread.as_str()) {
@@ -1987,6 +2464,31 @@ impl ScheduledTasks {
                 ));
             }
         }
+        // Asked by hand, a run starts whatever its bot and precheck say.
+        if trigger != Trigger::Manual
+            && let Some(reason) = self.held_back(&active, bot.as_ref()).await
+        {
+            let key = format!("skipped:{id}:{started_iso}");
+            record_history(
+                &store,
+                &HistoryEntry {
+                    key: &key,
+                    status: "skipped",
+                    task_id: &id,
+                    started_iso: &started_iso,
+                    trigger,
+                    thread_id: None,
+                    message_id: None,
+                    error: Some(&reason),
+                },
+            );
+            if trigger == Trigger::Scheduled {
+                reschedule_missed(&store, &active, &started, None)?;
+            }
+            self.notify_changed();
+            return Ok((active, None));
+        }
+
         let marked = store
             .db()
             .with(|c| {
@@ -2006,6 +2508,19 @@ impl ScheduledTasks {
             .key
             .clone()
             .unwrap_or_else(|| fire_key(&id, started.timestamp(), trigger));
+        // A run of a bot's is never allowed more than the bot.
+        let active = match &bot {
+            Some(bot)
+                if crate::mcp::tasks::runtime_rank(&active.runtime_mode)
+                    > crate::mcp::tasks::runtime_rank(&bot.runtime_mode) =>
+            {
+                ScheduledTask {
+                    runtime_mode: bot.runtime_mode.clone(),
+                    ..active
+                }
+            }
+            _ => active,
+        };
         // A webhook's run says what its request filled in.
         let active = match &occurrence.prompt {
             Some(prompt) => ScheduledTask {
@@ -2018,13 +2533,30 @@ impl ScheduledTasks {
         let message_id = format!("{MESSAGE_ID_PREFIX}{fire_key}");
         let mode = thread_mode(&active);
         let orchestrator = self.state.orchestrator.clone();
+        let behind = crate::claude_acp::background::Behind {
+            attended: occurrence.attended,
+            plan_allowed: active.may_use_plan == Some(true)
+                || bot
+                    .as_ref()
+                    .is_some_and(|bot| bot.may_use_plan == Some(true)),
+        };
         // Why the occurrence did not start, as the task's last run shows it.
         let dispatched: Result<String, String> =
             match active.thread_id.as_ref().map(|thread| thread.as_str()) {
                 None => {
-                    let launched = orchestrator
-                        .launch_thread(occurrence_launch(&active, &command_id, &message_id))
+                    let mut launch = occurrence_launch(&active, &command_id, &message_id);
+                    if !behind.attended {
+                        let backend =
+                            crate::model_services::claude::binding_for_thread(&id, None, false);
+                        let paid = crate::claude_acp::background::selection_for(
+                            &launch.model_selection,
+                            &backend,
+                            behind.plan_allowed,
+                        )
                         .await;
+                        launch.model_selection = paid.unwrap_or(launch.model_selection);
+                    }
+                    let launched = orchestrator.launch_thread_behind(launch, behind).await;
                     launched
                         .map(|launched| launched.thread_id.as_str().to_owned())
                         .map_err(|e| e.to_string())
@@ -2037,6 +2569,9 @@ impl ScheduledTasks {
                 Some(tid) => {
                     let mut send = occurrence_message(&active, &command_id, tid, &message_id);
                     send.scheduled_task_id = Some(id.as_str().into());
+                    send.attended = behind.attended.then_some(true);
+                    send.plan_allowed = behind.plan_allowed.then_some(true);
+                    crate::claude_acp::background::prepare(&store, &mut send).await;
                     if mode == ScheduledTaskThreadMode::FreshSession {
                         send.fresh_context = Some(true);
                     }
@@ -2122,6 +2657,38 @@ impl ScheduledTasks {
         Ok((recorded, thread_id))
     }
 
+    /// Why an unattended run of `task` does not start now, if it does not:
+    /// its bot is paused or gone, or its precheck did not pass.
+    async fn held_back(&self, task: &ScheduledTask, bot: Option<&Bot>) -> Option<String> {
+        if task.bot_id.is_some() {
+            match bot {
+                None => return Some("Its bot was deleted.".into()),
+                Some(bot) if bot.paused => return Some("The bot is paused.".into()),
+                Some(_) => {}
+            }
+        }
+        let command = task.precheck_command.as_deref()?;
+        let folder = match bot {
+            Some(bot) => Some(bot.home_path.clone()),
+            None => self
+                .store()
+                .get_project(task.project_id.as_str())
+                .ok()
+                .flatten()
+                .map(|project| project.workspace_root),
+        };
+        let Some(folder) = folder else {
+            return Some("precheck: the task has no folder to run in".into());
+        };
+        precheck(
+            command,
+            &folder,
+            Duration::from_secs(task.precheck_timeout_secs.unwrap_or(60)),
+        )
+        .await
+        .err()
+    }
+
     /// A run refused before it started: recorded as failed with `reason`,
     /// and the next one scheduled as after any run.
     fn record_refused(
@@ -2186,6 +2753,75 @@ impl ScheduledTasks {
         self.notify_changed();
     }
 
+    /// A run of a task that reports to the owner's inbox leaves an item
+    /// there: done, or asking when it failed.
+    fn to_inbox(&self, task_id: &str, thread_id: &str, failure: Option<&str>) {
+        let Some(task) = find(self.store(), task_id)
+            .ok()
+            .flatten()
+            .filter(|task| task.results_to == Some(ScheduledTaskResultsTo::OwnerInbox))
+        else {
+            return;
+        };
+        let Some(bot) = &task.bot_id else {
+            return;
+        };
+        let change = crate::bots::items::ItemChange {
+            title: Some(task.title.clone()),
+            status: Some(if failure.is_some() {
+                BotItemStatus::NeedsYou
+            } else {
+                BotItemStatus::Done
+            }),
+            ask: failure.map(|why| format!("The run failed: {why}")),
+            ..Default::default()
+        };
+        let added = crate::bots::items::add(
+            self.store(),
+            bot,
+            Some(thread_id),
+            change,
+            crate::bots::items::BOT,
+        )
+        .and_then(|item| {
+            crate::bots::items::link(
+                self.store(),
+                &item.id,
+                "thread",
+                thread_id,
+                crate::bots::items::BOT,
+            )
+        });
+        if let Err(e) = added {
+            tracing::warn!(
+                task = task_id,
+                "a run did not reach the inbox: {}",
+                e.message
+            );
+        }
+    }
+
+    /// A run whose results go nowhere leaves nothing unread.
+    async fn put_away(&self, task_id: &str, thread_id: &str) {
+        let silent = find(self.store(), task_id)
+            .ok()
+            .flatten()
+            .is_some_and(|task| task.results_to == Some(ScheduledTaskResultsTo::None));
+        if !silent {
+            return;
+        }
+        let visit = ThreadVisit {
+            command_id: format!("scheduled-visit:{}", crate::util::new_uuid()).into(),
+            thread_id: thread_id.into(),
+            visited_at: iso(Timestamp::now()).into(),
+            opened: None,
+            search_query: None,
+        };
+        if let Err(e) = self.state.orchestrator.dispatch(visit.into()).await {
+            tracing::warn!(thread = %thread_id, "a silent run was left unread: {e}");
+        }
+    }
+
     /// `recordRunFailure`: a dispatch is recorded once the message is accepted;
     /// the provider can still fail the run, which then marks the task failed.
     async fn follow_run(self: Arc<Self>, sent: SentRun) {
@@ -2216,7 +2852,11 @@ impl ScheduledTasks {
             }
             seen = Some(state);
             let generic = match run.status {
-                RunStatus::Completed => return,
+                RunStatus::Completed => {
+                    self.to_inbox(&task_id, &thread_id, None);
+                    self.put_away(&task_id, &thread_id).await;
+                    return;
+                }
                 RunStatus::Failed => Some("The run failed."),
                 RunStatus::Interrupted => Some("The run was stopped."),
                 RunStatus::Cancelled => Some("The run was cancelled."),
@@ -2232,6 +2872,7 @@ impl ScheduledTasks {
                     _ => None,
                 });
                 let message = provider_failure.unwrap_or(generic);
+                self.to_inbox(&task_id, &thread_id, Some(message));
                 let n = store.db().with(|c| {
                     c.execute(
                         "UPDATE scheduled_task_runs SET error = ?2 WHERE run_key = ?1",
@@ -2261,6 +2902,97 @@ impl ScheduledTasks {
                 }
             }
         }
+    }
+}
+
+/// The variables a precheck is given: enough to find programs, and none of
+/// the server's own.
+const PRECHECK_ENV: [&str; 17] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SystemRoot",
+    "ComSpec",
+    "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+
+/// Runs a precheck in `folder`; what it says when the run is not to start.
+async fn precheck(command: &str, folder: &str, limit: Duration) -> Result<(), String> {
+    let mut run = if cfg!(windows) {
+        let mut run = crate::process::command("cmd");
+        run.args(["/C", command]);
+        run
+    } else {
+        let mut run = crate::process::command("sh");
+        run.args(["-c", command]);
+        run
+    };
+    run.current_dir(folder).env_clear();
+    for name in PRECHECK_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            run.env(name, value);
+        }
+    }
+    match crate::process::output(run, limit).await {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(match out.status.code() {
+            Some(code) => format!("precheck exited {code}"),
+            None => "precheck was killed".into(),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Err("precheck timed out".into()),
+        Err(e) => Err(format!("precheck did not run: {e}")),
+    }
+}
+
+/// Whether the run now ending in `thread_id` is of a task whose results go
+/// nowhere, so nobody is told it finished.
+pub fn is_silent_run(store: &Store, thread_id: &str) -> bool {
+    let Ok(runs) = store.records::<Run>(thread_id) else {
+        return false;
+    };
+    let Some(run) = runs.iter().max_by_key(|run| run.ordinal) else {
+        return false;
+    };
+    let message = run.user_message_id.as_str();
+    message.starts_with(MESSAGE_ID_PREFIX)
+        && store
+            .db()
+            .with(|c| {
+                c.query_row(
+                    "SELECT 1 FROM scheduled_task_runs r JOIN scheduled_tasks t ON t.task_id = r.task_id
+                     WHERE r.run_key = ?1 AND t.results_to = 'none'",
+                    params![message],
+                    |_| Ok(()),
+                )
+                .optional()
+            })
+            .is_ok_and(|found| found.is_some())
+}
+
+/// Stops the automations of a deleted bot: they stay, off, to be looked at.
+pub fn detach_bot(store: &Store, bot: &str) {
+    let detached = store.db().with(|c| {
+        c.execute(
+            "UPDATE scheduled_tasks SET enabled = 0, next_run_at = NULL, bot_id = NULL, results_to = NULL
+             WHERE bot_id = ?1",
+            params![bot],
+        )
+    });
+    match detached {
+        Ok(0) => {}
+        Ok(_) => notify_service(),
+        Err(e) => tracing::warn!(%bot, "could not stop a deleted bot's tasks: {e}"),
     }
 }
 
@@ -2413,7 +3145,7 @@ mod tests {
         );
         assert_eq!(
             next(
-                json!({ "type": "cron", "expression": "* * * * *" }),
+                json!({ "type": "lunar", "expression": "* * * * *" }),
                 "2026-11-13T12:00:00Z"
             ),
             None,
@@ -2454,7 +3186,10 @@ mod tests {
             json!({ "type": "interval", "everyMs": 60000 }),
             json!({ "type": "webhook", "signature": null })
         ));
-        assert!(!same(json!({ "type": "cron" }), json!({ "type": "cron" })));
+        assert!(!same(
+            json!({ "type": "lunar" }),
+            json!({ "type": "lunar" })
+        ));
     }
 
     #[test]
@@ -2462,16 +3197,19 @@ mod tests {
         let due: Timestamp = "2026-11-13T09:00:00Z".parse().unwrap();
         let s = schedule(json!({ "type": "fixed_time", "timeOfDay": "10:00" }));
         assert!(!is_missed_fixed_time_run(
+            None,
             &s,
             due,
             "2026-11-13T09:10:00Z".parse().unwrap()
         ));
         assert!(is_missed_fixed_time_run(
+            None,
             &s,
             due,
             "2026-11-13T09:10:01Z".parse().unwrap()
         ));
         assert!(!is_missed_fixed_time_run(
+            None,
             &schedule(json!({ "type": "interval", "everyMs": 60000 })),
             due,
             "2026-11-14T00:00:00Z".parse().unwrap()
@@ -2530,6 +3268,35 @@ mod tests {
             now,
         )
         .map(|task| json!(task))
+    }
+
+    #[test]
+    fn an_agent_neither_lets_a_task_use_the_plan_nor_changes_what_one_does() {
+        let store = Store::new(Db::open_in_memory().unwrap());
+        let now = at("2026-11-13T12:00:00Z");
+        let hourly = json!({ "type": "interval", "everyMs": 3_600_000 });
+        let save = |by_agent: bool, more: Value| {
+            let mut sent = input(hourly.clone());
+            for (key, value) in more.as_object().unwrap() {
+                sent[key] = value.clone();
+            }
+            let mut sent: UpsertInput = serde_json::from_value(sent).unwrap();
+            sent.by_agent = by_agent;
+            upsert(&store, sent, &now).unwrap().may_use_plan
+        };
+        let allow = json!({ "mayUsePlan": true });
+        assert_eq!(
+            save(true, allow.clone()),
+            None,
+            "an agent's word is not enough"
+        );
+        assert_eq!(save(false, allow.clone()), Some(true));
+        assert_eq!(save(false, json!({})), Some(true), "left out, it stays");
+        assert_eq!(save(true, json!({ "title": "Renamed" })), Some(true));
+        assert_eq!(save(true, json!({ "prompt": "Mine now" })), None);
+        save(false, allow);
+        let often = json!({ "schedule": { "type": "interval", "everyMs": 60_000 } });
+        assert_eq!(save(true, often), None);
     }
 
     #[test]
@@ -2634,6 +3401,202 @@ mod tests {
                 .message,
             "Only webhook tasks have a URL token."
         );
+    }
+
+    #[test]
+    fn cron_and_zoned_schedules_run_in_their_zone() {
+        let store = Store::new(Db::open_in_memory().unwrap());
+        let now = at("2026-11-13T12:00:00Z");
+        let task = save_sent(
+            &store,
+            &input(json!({ "type": "cron", "expression": "  0   7 * * mon-fri ", "timeZone": "Europe/Warsaw" })),
+            &now,
+        )
+        .unwrap();
+        assert_eq!(task["schedule"]["expression"], "0 7 * * mon-fri");
+        // Friday 13:00 in Warsaw: next on Monday at 07:00 there.
+        assert_eq!(task["nextRunAt"], "2026-11-16T06:00:00.000Z");
+        let fixed = save_sent(
+            &store,
+            &input(json!({ "type": "fixed_time", "timeOfDay": "09:00", "timeZone": "Asia/Tokyo" })),
+            &now,
+        )
+        .unwrap();
+        assert_eq!(fixed["nextRunAt"], "2026-11-14T00:00:00.000Z");
+        for bad in [
+            json!({ "type": "cron", "expression": "0 7 * *" }),
+            json!({ "type": "cron", "expression": "0 0 31 2 *" }),
+            json!({ "type": "cron", "expression": "0 7 * * *", "timeZone": "Mars/Olympus" }),
+            json!({ "type": "fixed_time", "timeOfDay": "09:00", "timeZone": "Nowhere" }),
+        ] {
+            assert!(
+                save_sent(&store, &input(bad.clone()), &now).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_save_that_does_not_know_an_automation_setting_keeps_it() {
+        let store = Store::new(Db::open_in_memory().unwrap());
+        let now = at("2026-11-13T12:00:00Z");
+        let mut sent = input(json!({ "type": "interval", "everyMs": 3_600_000 }));
+        sent["precheckCommand"] = json!("test -f flag");
+        sent["precheckTimeoutSecs"] = json!(5000);
+        sent["resultsTo"] = json!("none");
+        let task = save_sent(&store, &sent, &now).unwrap();
+        assert_eq!(task["precheckTimeoutSecs"], 600, "capped");
+
+        let mut edit = input(json!({ "type": "interval", "everyMs": 7_200_000 }));
+        edit["id"] = task["id"].clone();
+        let kept = save_sent(&store, &edit, &now).unwrap();
+        assert_eq!(kept["precheckCommand"], "test -f flag");
+        assert_eq!(kept["resultsTo"], "none");
+
+        edit["precheckCommand"] = json!(null);
+        edit["resultsTo"] = json!(null);
+        let cleared = save_sent(&store, &edit, &now).unwrap();
+        assert!(cleared.get("precheckCommand").is_none() && cleared.get("resultsTo").is_none());
+
+        edit["resultsTo"] = json!("bot_chat");
+        assert!(save_sent(&store, &edit, &now).is_err(), "no bot");
+        for bad in [
+            json!({ "type": "event", "source": "linear", "events": ["assigned"] }),
+            json!({ "type": "event", "source": "pr", "events": [] }),
+            json!({ "type": "event", "source": "pr", "events": ["ci_broke"] }),
+        ] {
+            assert!(
+                save_sent(&store, &input(bad.clone()), &now).is_err(),
+                "{bad}"
+            );
+        }
+        let event = save_sent(
+            &store,
+            &input(json!({ "type": "event", "source": "pr", "events": ["ci_failed"] })),
+            &now,
+        )
+        .unwrap();
+        assert_eq!(event["nextRunAt"], json!(null));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_precheck_holds_a_run_back_unless_it_exits_zero() {
+        let dir = std::env::temp_dir();
+        let dir = dir.to_str().unwrap();
+        let limit = Duration::from_secs(10);
+        assert_eq!(precheck("exit 0", dir, limit).await, Ok(()));
+        assert_eq!(
+            precheck("exit 3", dir, limit).await,
+            Err("precheck exited 3".into())
+        );
+        assert_eq!(
+            precheck("sleep 5", dir, Duration::from_millis(100)).await,
+            Err("precheck timed out".into())
+        );
+        // Nothing of the server's own environment reaches it.
+        assert_eq!(
+            precheck("test -z \"$CARGO_MANIFEST_DIR\"", dir, limit).await,
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn webhook_secrets_live_in_the_secret_store() {
+        let userdata = std::env::temp_dir().join(format!(
+            "domovoi-webhook-secrets-{}",
+            crate::util::new_uuid()
+        ));
+        std::fs::create_dir_all(&userdata).unwrap();
+        let store = Store::new(Db::open_in_memory().unwrap()).with_blobs(&userdata);
+        let now = at("2026-11-13T12:00:00Z");
+        let column = |id: &str| -> (Option<String>, Option<String>) {
+            store
+                .db()
+                .with(|c| {
+                    c.query_row(
+                        "SELECT webhook_secret, webhook_secret_key FROM scheduled_tasks WHERE task_id = ?1",
+                        params![id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                })
+                .unwrap()
+        };
+        let hook = input(
+            json!({ "type": "webhook", "signature": { "header": "x-sig", "encoding": "hex", "prefix": "", "secret": "s3cret" } }),
+        );
+        let task = save_sent(&store, &hook, &now).unwrap();
+        assert_eq!(task["webhook"]["hasSecret"], true);
+        let name = crate::secrets::webhook_secret_name("task-1");
+        assert_eq!(
+            column("task-1"),
+            (None, Some(name.clone())),
+            "no plain text in the row"
+        );
+        assert_eq!(
+            webhook_credentials(&store, "task-1")
+                .unwrap()
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("s3cret")
+        );
+        // A re-save without a secret keeps the stored one.
+        let mut resave = hook.clone();
+        resave["schedule"]["signature"]
+            .as_object_mut()
+            .unwrap()
+            .remove("secret");
+        save_sent(&store, &resave, &now).unwrap();
+        assert_eq!(
+            crate::secrets::server_secret(&userdata, &name)
+                .unwrap()
+                .as_deref(),
+            Some("s3cret")
+        );
+        // Turning the check off forgets the secret.
+        let plain = input(json!({ "type": "webhook" }));
+        let task = save_sent(&store, &plain, &now).unwrap();
+        assert_eq!(task["webhook"]["hasSecret"], false);
+        assert_eq!(
+            crate::secrets::server_secret(&userdata, &name).unwrap(),
+            None
+        );
+
+        // A row an older server wrote moves at start, and its secret still verifies.
+        save_sent(&store, &hook, &now).unwrap();
+        store
+            .db()
+            .with(|c| {
+                c.execute(
+                    "UPDATE scheduled_tasks SET webhook_secret = 'old', webhook_secret_key = NULL WHERE task_id = 'task-1'",
+                    [],
+                )
+            })
+            .unwrap();
+        crate::secrets::remove_server_secret(&userdata, &name).unwrap();
+        assert_eq!(move_webhook_secrets(&store), 1);
+        assert_eq!(
+            move_webhook_secrets(&store),
+            0,
+            "moving twice moves nothing"
+        );
+        assert_eq!(column("task-1"), (None, Some(name.clone())));
+        assert_eq!(
+            webhook_credentials(&store, "task-1")
+                .unwrap()
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("old")
+        );
+        // A deleted task takes its secret along.
+        delete(&store, "task-1").unwrap();
+        assert_eq!(
+            crate::secrets::server_secret(&userdata, &name).unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&userdata);
     }
 
     #[test]
@@ -2788,13 +3751,13 @@ mod tests {
             );
         }
         // A kind of schedule this build does not know is kept as sent and never due.
-        let mut sent = input(json!({ "type": "cron", "expression": "0 9 * * *" }));
+        let mut sent = input(json!({ "type": "lunar", "expression": "0 9 * * *" }));
         sent["id"] = json!("task-cron");
         let task = save_sent(&store, &sent, &now).unwrap();
         assert_eq!(
             (task["schedule"].clone(), task["nextRunAt"].clone()),
             (
-                json!({ "type": "cron", "expression": "0 9 * * *" }),
+                json!({ "type": "lunar", "expression": "0 9 * * *" }),
                 json!(null)
             )
         );
@@ -2815,7 +3778,7 @@ mod tests {
             .with(|c| {
                 c.execute(
                     "INSERT INTO scheduled_tasks VALUES (?1, 'Old', 'Summarize', 1, ?2, 'p1', NULL, 'new_thread', ?3, ?4, 'full-access', 'plan', 'agent', 'mcp',
-                       '2025-03-01T08:00:00.000Z', '2025-03-02T09:30:00.500Z', '2999-01-01T00:00:00.000Z', NULL, 'never', NULL, 3, ?5, NULL)",
+                       '2025-03-01T08:00:00.000Z', '2025-03-02T09:30:00.500Z', '2999-01-01T00:00:00.000Z', NULL, 'never', NULL, 3, ?5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0)",
                     params![id, schedule, strategy, model, token],
                 )
             })
@@ -3055,7 +4018,7 @@ mod tests {
             ),
             (
                 "g",
-                r#"{"type":"cron","expression":"0 9 * * *"}"#,
+                r#"{"type":"lunar","expression":"0 9 * * *"}"#,
                 r#"{"type":"root"}"#,
             ),
         ];

@@ -13,6 +13,7 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Face
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
@@ -55,6 +56,7 @@ import com.crayen.domovoi.ui.theme.Space
 /** The icon for a row of the `@` list or a chip in a sent message. */
 fun mentionIcon(kind: String): ImageVector = when (kind) {
     "thread" -> Icons.Outlined.Forum
+    "bot" -> Icons.Outlined.Face
     "machine" -> Icons.Outlined.Computer
     "model" -> Icons.Outlined.AutoAwesome
     "directory" -> Icons.Outlined.Folder
@@ -65,6 +67,7 @@ fun mentionIcon(kind: String): ImageVector = when (kind) {
 fun MentionItemView.spoken(): String = when (kind) {
     "thread" -> "Thread $label" + (if (detail.isEmpty()) "" else ", in $detail")
     "machine" -> "Machine $label"
+    "bot" -> "Bot $label"
     "model" -> "Model $label" + (if (detail.isEmpty()) "" else ", $detail")
     "directory" -> "Folder $detail"
     else -> "File $detail"

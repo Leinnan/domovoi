@@ -11,7 +11,7 @@ use super::{Local, open};
 use crate::http::ModelServicesRequest;
 use crate::{Base, Fallible};
 use domovoi_model::typed::{
-    ModelService, ModelServiceAnthropicEndpoint, ModelServiceClaudeRoles,
+    DetectedModelServiceList, ModelService, ModelServiceAnthropicEndpoint, ModelServiceClaudeRoles,
     ModelServiceDiscoverInput, ModelServiceDiscovered, ModelServiceList, ModelServiceModel,
     ModelServiceRef, ModelServiceResponsesEndpoint, ModelServiceSaveInput,
     ModelServiceSetDefaultInput, ModelServiceTarget, ModelServiceTestResult,
@@ -37,9 +37,16 @@ pub enum ServicesCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Detect running local oMLX servers (probes port 8000, non-secret
+    /// ~/.omlx/settings.json, and saved local oMLX services).
+    Detect {
+        /// Print detected servers as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Add a service from a preset (`presets` lists them).
     Add {
-        /// The preset: deepseek, zai, local-anthropic, local-responses or custom.
+        /// The preset: deepseek, zai, omlx, local-anthropic, local-responses or custom.
         #[arg(long)]
         preset: String,
         #[command(flatten)]
@@ -225,6 +232,9 @@ impl Runner<'_> {
         let userdata = self.userdata;
         match request {
             ModelServicesRequest::List => passed(Ok(crate::model_services::list(userdata))),
+            ModelServicesRequest::Detect => {
+                passed(Ok(crate::model_services::detect_local(userdata).await))
+            }
             ModelServicesRequest::Save { input } => {
                 passed(crate::model_services::save(userdata, input))
             }
@@ -411,6 +421,86 @@ pub async fn services(
                 };
                 println!("{}  {} — for {agents}", preset.id, preset.label);
                 println!("    {}", preset.description);
+            }
+        }
+        ServicesCmd::Detect { json } => {
+            let found: DetectedModelServiceList =
+                runner.ask(ModelServicesRequest::Detect).await?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&found)?);
+                return Ok(());
+            }
+            if found.detected.is_empty() {
+                println!(
+                    "{}",
+                    found
+                        .message
+                        .as_deref()
+                        .unwrap_or("No running oMLX server found.")
+                );
+                return Ok(());
+            }
+            for service in &found.detected {
+                let source = service
+                    .source
+                    .as_deref()
+                    .map(|s| format!(" (from {s})"))
+                    .unwrap_or_default();
+                let auth = if service.auth_required {
+                    "API key required"
+                } else {
+                    "no key required"
+                };
+                println!("{}  {}{source}  ({auth})", service.label, service.base_url);
+                if let Some(id) = &service.configured_service_id {
+                    if service.new_models_count > 0 {
+                        println!(
+                            "    Already added as {id} ({} new model(s) available).",
+                            service.new_models_count
+                        );
+                    } else {
+                        println!("    Already added as {id}.");
+                    }
+                }
+                for (index, model) in service.models.iter().enumerate() {
+                    let mut tags = Vec::new();
+                    if let Some(window) = model.context_window {
+                        tags.push(format!("{window} tokens"));
+                    }
+                    if (index as u32) < service.loaded_model_count {
+                        tags.push("loaded".to_owned());
+                    }
+                    if service.default_model.as_deref() == Some(model.id.as_str()) {
+                        tags.push("default".to_owned());
+                    }
+                    if tags.is_empty() {
+                        println!("    {}", model.id);
+                    } else {
+                        println!("    {}  ({})", model.id, tags.join(", "));
+                    }
+                }
+                if service.configured_service_id.is_none() {
+                    let first = service
+                        .default_model
+                        .as_deref()
+                        .or_else(|| service.models.first().map(|m| m.id.as_str()));
+                    if let Some(model) = first {
+                        println!(
+                            "    Add with: domovoi-server services add --preset {} --claude-url {} --codex-url {}/v1 --model {}",
+                            service.preset_id, service.base_url, service.base_url, model
+                        );
+                    } else if service.auth_required {
+                        println!(
+                            "    Add with: domovoi-server services add --preset {} --claude-url {} --codex-url {}/v1 --key-stdin --model <id>",
+                            service.preset_id, service.base_url, service.base_url
+                        );
+                    } else {
+                        println!(
+                            "    Add with: domovoi-server services add --preset {} --claude-url {} --codex-url {}/v1 --model <id>",
+                            service.preset_id, service.base_url, service.base_url
+                        );
+                    }
+                }
             }
         }
         ServicesCmd::Add { preset, fields } => {

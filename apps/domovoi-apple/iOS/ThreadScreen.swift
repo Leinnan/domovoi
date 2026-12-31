@@ -23,9 +23,12 @@ struct ThreadScreen: View {
     @State private var slow = false
     /// A fork was asked for: its screen opens once the core selects it.
     @State private var forking = false
+    @State private var deletingBot: ThreadBotView?
+    @State private var renamingBot: ThreadBotView?
 
+    /// The thread without its rows: a streamed token redraws the transcript and nothing here.
     private var thread: ThreadPageView? {
-        core.view.thread.flatMap { $0.id == threadId ? $0 : nil }
+        core.view.page.flatMap { $0.id == threadId ? $0 : nil }
     }
 
     /// The thread's title; while its page loads, the one the thread list
@@ -38,16 +41,168 @@ struct ThreadScreen: View {
 
     /// A "No project" thread: only one with its own folder can become a project.
     private func isScratch(_ thread: ThreadPageView) -> Bool {
-        core.view.sidebar.allProjects.first { $0.id == thread.projectId }?.isScratch ?? false
+        core.view.sidebarScratchIds.contains(thread.projectId)
+    }
+
+    @ViewBuilder
+    private var threadMenu: some View {
+        if let thread, thread.artifactPresence == .present {
+            Button("Artifacts", systemImage: "sparkles.rectangle.stack") {
+                core.update(.showPanel(tab: "artifacts"))
+            }
+        }
+        Section {
+            Button { open(.diff) } label: { Label("Changes", systemImage: "plus.forwardslash.minus") }
+            if core.view.panelChrome.pullRequestTab != .absent {
+                Button {
+                    let key = thread?.pullRequestStatus?.prStatusKey ?? ""
+                    core.update(.inspectPullRequest(key: key))
+                    inspectingPr = true
+                } label: { Label("Pull Request", systemImage: "arrow.triangle.pull") }
+                if thread?.canCreatePullRequest == true {
+                    Button { core.update(.preparePullRequest) } label: { Label("Create Pull Request…", systemImage: "plus.circle") }
+                }
+            }
+            Button { open(.terminal) } label: { Label("Terminal", systemImage: "terminal") }
+            Button { open(.files) } label: { Label("Files", systemImage: "folder") }
+            if core.view.panelChrome.gitTab != .absent {
+                Button { open(.git) } label: { Label("Git", systemImage: "arrow.triangle.branch") }
+            }
+        }
+        if let thread {
+            Section {
+                // ⌘F is in the app's Thread menu (a hardware keyboard).
+                Button { core.update(.findInThread(query: "")) } label: { Label("Find in Thread", systemImage: "magnifyingglass") }
+                Button {
+                    newTitle = thread.title
+                    renaming = true
+                } label: { Label("Rename", systemImage: "pencil") }
+                if thread.tools != nil {
+                    Button("Tools…") { core.update(.threadTools(action: "open", name: "", value: "")) }
+                }
+                if thread.threadMove != nil {
+                    Button("Move to Project…") { core.update(.threadMove(action: "open", value: "")) }
+                }
+                if thread.machineHandoff?.canOpen == true, thread.machineHandoff?.locked == false {
+                    Button("Continue on Another Machine…") { core.update(.threadHandoff(action: "open", value: "")) }
+                }
+                Button(thread.pinned ? "Unpin" : "Pin") { core.update(.pinThread(threadId: thread.id, pinned: !thread.pinned)) }
+                let laPinned = PinnedThreadsStore.isPinned(thread.id)
+                Button {
+                    SystemSurfaces.shared.togglePin(threadId: thread.id, core: core)
+                } label: {
+                    Label(laPinned ? "Unpin from Live Activity" : "Pin to Live Activity", systemImage: laPinned ? "rectangle.badge.minus" : "rectangle.badge.plus")
+                }
+                let isMuted = DeviceNotificationPrefs.load().isMuted(threadId: thread.id, projectId: thread.projectId)
+                Button {
+                    var prefs = DeviceNotificationPrefs.load()
+                    prefs.toggleMute(threadId: thread.id)
+                    prefs.save()
+                    SystemSurfaces.shared.syncPreferences(core)
+                } label: {
+                    Label(isMuted ? "Unmute Notifications" : "Mute Notifications", systemImage: isMuted ? "bell" : "bell.slash")
+                }
+                Button(thread.settled ? "Unsettle" : "Settle") { core.update(.settleThread(threadId: thread.id, settled: !thread.settled)) }
+                Button(thread.archived ? "Unarchive" : "Archive") {
+                    core.update(.archiveThread(threadId: thread.id, archived: !thread.archived))
+                    if !thread.archived { dismiss() }
+                }
+                Button("Copy Thread ID") { Platform.copy(thread.id) }
+            }
+            Section {
+                let boundTasks = thread.scheduledTasks.filter(\.isBound)
+                if !boundTasks.isEmpty {
+                    ForEach(boundTasks, id: \.id) { task in
+                        Button {
+                            open(.scheduledTask(task.id))
+                        } label: {
+                            Label(task.enabled ? "Schedule: \(task.name)" : "Schedule: \(task.name) (Paused)", systemImage: task.statusIcon)
+                        }
+                    }
+                    Button {
+                        core.update(.loadSettings(section: "scheduled"))
+                        scheduling = ScheduledTaskEditor.new(thread: thread)
+                    } label: { Label("Add Another Schedule…", systemImage: "calendar.badge.plus") }
+                    .disabled(thread.archived)
+                } else {
+                    Button {
+                        core.update(.loadSettings(section: "scheduled"))
+                        scheduling = ScheduledTaskEditor.new(thread: thread)
+                    } label: { Label("Schedule This Thread…", systemImage: "calendar.badge.clock") }
+                    .disabled(thread.archived)
+                }
+                Button { core.update(.forgetThreadPermissions(threadId: thread.id)) } label: {
+                    Label("Forget Allowed Tools", systemImage: "hand.raised")
+                }
+            }
+            Section {
+                Button {
+                    forking = true
+                    core.update(.forkThread(threadId: thread.id))
+                } label: { Label("Fork Thread", systemImage: "arrow.branch") }
+                .disabled(!thread.canFork)
+                if thread.canContinueInClaudeCode {
+                    Button {
+                        core.update(.continueInClaudeCode)
+                        open(.terminal)
+                    } label: { Label("Continue in Claude Code", systemImage: "terminal") }
+                }
+                if thread.canAskSideChat {
+                    Button { core.update(.askInSideChat(itemId: nil, quote: "", question: nil)) } label: {
+                        Label("New Side Chat", systemImage: "text.bubble")
+                    }
+                }
+                if !thread.sideChats.isEmpty {
+                    Menu {
+                        ForEach(thread.sideChats, id: \.threadId) { side in
+                            Button(side.title) { core.update(.openSideChat(threadId: side.threadId)) }
+                        }
+                    } label: { Label("Side Chats", systemImage: "bubble.left.and.text.bubble.right") }
+                }
+                if thread.canMergeBack, let parent = thread.parent {
+                    Button { core.update(.mergeBack) } label: { Label("Merge Back into “\(parent.title)”", systemImage: "arrow.uturn.left") }
+                }
+                Button { core.update(.regenerateTitle(threadId: thread.id)) } label: { Label("Regenerate Title", systemImage: "sparkles") }
+                    .disabled(core.view.header?.hasItems != true)
+            }
+            if thread.worktreePath != nil, isScratch(thread) {
+                Button {
+                    core.update(.promoteScratchThread(threadId: thread.id))
+                } label: { Label("Make This Folder a Project", systemImage: "folder.badge.plus") }
+                .disabled(thread.working)
+            }
+            Button("Delete Thread", role: .destructive) { confirmDelete = true }
+        }
     }
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
+        if let bot = thread?.bot {
+            ToolbarItem(placement: .principal) {
+                Button {
+                    core.update(.bots(action: .open(id: bot.botId)))
+                    open(.bots)
+                } label: {
+                    HStack(spacing: Space.s) {
+                        BotPicture(look: bot.botLook, paused: bot.botPaused, size: 28)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(bot.botName).font(.headline)
+                            Text(bot.headerText).font(TypeRole.metaSmall).foregroundStyle(.secondary)
+                        }
+                        .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .combine)
+                .accessibilityHint("Shows what it does, plans and remembers")
+            }
+        }
         if let usage = thread?.usage {
             ToolbarItem(placement: .topBarTrailing) {
                 UsageMeter(usage: usage, showsLabel: true, compact: { core.update(.compact) },
                            inspectContext: { core.update(.inspectOpenCodeContext) }, closeContext: { core.update(.closeOpenCodeContext) },
-                           showAll: { open(.usage) })
+                           showLimits: { open(.limits) },
+                           showUsage: { open(.usage) })
             }
         }
         if let thread, thread.artifactPresence == .present {
@@ -70,132 +225,16 @@ struct ThreadScreen: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
-                if let thread, thread.artifactPresence == .present {
-                    Button("Artifacts", systemImage: "sparkles.rectangle.stack") {
-                        core.update(.showPanel(tab: "artifacts"))
-                    }
-                }
-                Section {
-                    Button { open(.diff) } label: { Label("Changes", systemImage: "plus.forwardslash.minus") }
-                    if core.view.panel.pullRequestTab != .absent {
-                        Button {
-                            let key = thread?.pullRequestStatus?.prStatusKey ?? ""
-                            core.update(.inspectPullRequest(key: key))
-                            inspectingPr = true
-                        } label: { Label("Pull Request", systemImage: "arrow.triangle.pull") }
-                        if thread?.canCreatePullRequest == true {
-                            Button { core.update(.preparePullRequest) } label: { Label("Create Pull Request…", systemImage: "plus.circle") }
+                if let thread, let bot = thread.bot {
+                    if thread.artifactPresence == .present {
+                        Button("Artifacts", systemImage: "sparkles.rectangle.stack") {
+                            core.update(.showPanel(tab: "artifacts"))
                         }
                     }
-                    Button { open(.terminal) } label: { Label("Terminal", systemImage: "terminal") }
-                    Button { open(.files) } label: { Label("Files", systemImage: "folder") }
-                    if core.view.panel.gitTab != .absent {
-                        Button { open(.git) } label: { Label("Git", systemImage: "arrow.triangle.branch") }
-                    }
-                }
-                if let thread {
-                    Section {
-                        // ⌘F is in the app's Thread menu (a hardware keyboard).
-                        Button { core.update(.findInThread(query: "")) } label: { Label("Find in Thread", systemImage: "magnifyingglass") }
-                        Button {
-                            newTitle = thread.title
-                            renaming = true
-                        } label: { Label("Rename", systemImage: "pencil") }
-                        if thread.tools != nil {
-                            Button("Tools…") { core.update(.threadTools(action: "open", name: "", value: "")) }
-                        }
-                        if thread.threadMove != nil {
-                            Button("Move to Project…") { core.update(.threadMove(action: "open", value: "")) }
-                        }
-                        if thread.machineHandoff?.canOpen == true, thread.machineHandoff?.locked == false {
-                            Button("Continue on Another Machine…") { core.update(.threadHandoff(action: "open", value: "")) }
-                        }
-                        Button(thread.pinned ? "Unpin" : "Pin") { core.update(.pinThread(threadId: thread.id, pinned: !thread.pinned)) }
-                        let laPinned = PinnedThreadsStore.isPinned(thread.id)
-                        Button {
-                            SystemSurfaces.shared.togglePin(threadId: thread.id, core: core)
-                        } label: {
-                            Label(laPinned ? "Unpin from Live Activity" : "Pin to Live Activity", systemImage: laPinned ? "rectangle.badge.minus" : "rectangle.badge.plus")
-                        }
-                        let isMuted = DeviceNotificationPrefs.load().isMuted(threadId: thread.id, projectId: thread.projectId)
-                        Button {
-                            var prefs = DeviceNotificationPrefs.load()
-                            prefs.toggleMute(threadId: thread.id)
-                            prefs.save()
-                            SystemSurfaces.shared.syncPreferences(core)
-                        } label: {
-                            Label(isMuted ? "Unmute Notifications" : "Mute Notifications", systemImage: isMuted ? "bell" : "bell.slash")
-                        }
-                        Button(thread.settled ? "Unsettle" : "Settle") { core.update(.settleThread(threadId: thread.id, settled: !thread.settled)) }
-                        Button(thread.archived ? "Unarchive" : "Archive") {
-                            core.update(.archiveThread(threadId: thread.id, archived: !thread.archived))
-                            if !thread.archived { dismiss() }
-                        }
-                        Button("Copy Thread ID") { Platform.copy(thread.id) }
-                    }
-                    Section {
-                        let boundTasks = thread.scheduledTasks.filter(\.isBound)
-                        if !boundTasks.isEmpty {
-                            ForEach(boundTasks, id: \.id) { task in
-                                Button {
-                                    open(.scheduledTask(task.id))
-                                } label: {
-                                    Label(task.enabled ? "Schedule: \(task.name)" : "Schedule: \(task.name) (Paused)", systemImage: task.statusIcon)
-                                }
-                            }
-                            Button {
-                                core.update(.loadSettings(section: "scheduled"))
-                                scheduling = ScheduledTaskEditor.new(thread: thread)
-                            } label: { Label("Add Another Schedule…", systemImage: "calendar.badge.plus") }
-                            .disabled(thread.archived)
-                        } else {
-                            Button {
-                                core.update(.loadSettings(section: "scheduled"))
-                                scheduling = ScheduledTaskEditor.new(thread: thread)
-                            } label: { Label("Schedule This Thread…", systemImage: "calendar.badge.clock") }
-                            .disabled(thread.archived)
-                        }
-                        Button { core.update(.forgetThreadPermissions(threadId: thread.id)) } label: {
-                            Label("Forget Allowed Tools", systemImage: "hand.raised")
-                        }
-                    }
-                    Section {
-                        Button {
-                            forking = true
-                            core.update(.forkThread(threadId: thread.id))
-                        } label: { Label("Fork Thread", systemImage: "arrow.branch") }
-                        .disabled(!thread.canFork)
-                        if thread.canContinueInClaudeCode {
-                            Button {
-                                core.update(.continueInClaudeCode)
-                                open(.terminal)
-                            } label: { Label("Continue in Claude Code", systemImage: "terminal") }
-                        }
-                        if thread.canAskSideChat {
-                            Button { core.update(.askInSideChat(itemId: nil, quote: "", question: nil)) } label: {
-                                Label("New Side Chat", systemImage: "text.bubble")
-                            }
-                        }
-                        if !thread.sideChats.isEmpty {
-                            Menu {
-                                ForEach(thread.sideChats, id: \.threadId) { side in
-                                    Button(side.title) { core.update(.openSideChat(threadId: side.threadId)) }
-                                }
-                            } label: { Label("Side Chats", systemImage: "bubble.left.and.text.bubble.right") }
-                        }
-                        if thread.canMergeBack, let parent = thread.parent {
-                            Button { core.update(.mergeBack) } label: { Label("Merge Back into “\(parent.title)”", systemImage: "arrow.uturn.left") }
-                        }
-                        Button { core.update(.regenerateTitle(threadId: thread.id)) } label: { Label("Regenerate Title", systemImage: "sparkles") }
-                            .disabled(thread.items.isEmpty)
-                    }
-                    if thread.worktreePath != nil, isScratch(thread) {
-                        Button {
-                            core.update(.promoteScratchThread(threadId: thread.id))
-                        } label: { Label("Make This Folder a Project", systemImage: "folder.badge.plus") }
-                        .disabled(thread.working)
-                    }
-                    Button("Delete Thread", role: .destructive) { confirmDelete = true }
+                    BotMenuItems(core: core, bot: bot, thread: thread.id, openBots: { open(.bots) },
+                                 openFiles: { open(.files) }, rename: { renamingBot = bot }, confirm: { deletingBot = bot })
+                } else {
+                    threadMenu
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
@@ -210,6 +249,10 @@ struct ThreadScreen: View {
         #endif
         VStack(spacing: 0) {
             if let thread {
+                if let from = thread.fromBot {
+                    BotOriginLink(from: from) { open(.thread($0)) }
+                        .padding(.vertical, Space.xs)
+                }
                 if let find = thread.find {
                     FindBar(core: core, find: find)
                     Divider()
@@ -229,10 +272,12 @@ struct ThreadScreen: View {
                         scheduling = ScheduledTaskEditor.from(task)
                     }
                 )
-                Transcript(core: core, thread: thread, artifactJump: artifactJump)
-                    .id(thread.id)
-                    .environment(\.openDiff) { open(.diff) }
-                    .environment(\.openThread) { open(.thread($0)) }
+                if let chrome = core.view.threadChrome, chrome.id == thread.id {
+                    Transcript(core: core, thread: chrome, artifactJump: artifactJump)
+                        .id(thread.id)
+                        .environment(\.openDiff) { open(.diff) }
+                        .environment(\.openThread) { open(.thread($0)) }
+                }
             } else if slow {
                 ContentUnavailableView {
                     Label("Couldn't load this thread", systemImage: "exclamationmark.bubble")
@@ -287,14 +332,14 @@ struct ThreadScreen: View {
                             .frame(maxWidth: Space.column)
                     }
                 }
-                if let thread, thread.plan != nil || thread.tasks != nil || thread.agents != nil {
+                if let thread, thread.showsWork || core.view.panelChrome.tasksTab == .present {
                     HStack(spacing: Space.s) {
-                        if thread.plan != nil || thread.tasks != nil {
+                        if thread.showsWork {
                             WorkProgressStrip(plan: thread.plan, tasks: thread.tasks) { progress = true }
                         }
                         Spacer(minLength: 0)
-                        if let agents = thread.agents {
-                            AgentsPillButton(agents: agents) { showAgents = true }
+                        if core.view.panelChrome.tasksTab == .present {
+                            TasksPillButton(tasks: thread.backgroundTasks) { showAgents = true }
                         }
                     }
                     .padding(.horizontal, Space.s)
@@ -306,6 +351,28 @@ struct ThreadScreen: View {
                 if let move = thread?.machineHandoff {
                     MachineHandoffCard(move: move, send: { core.update($0) }).padding(.horizontal, Space.gutter)
                 }
+                if let thread, let detected = thread.detectedWorkspace {
+                    HStack(spacing: Space.s) {
+                        Image(systemName: "arrow.triangle.branch").foregroundStyle(.secondary)
+                        Text("Working in \(detected.label)").lineLimit(1)
+                        Spacer(minLength: Space.s)
+                        Button("Switch") {
+                            core.update(.switchToDetectedWorkspace(threadId: thread.id, path: detected.path))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button("Dismiss") {
+                            core.update(.dismissDetectedWorkspace(threadId: thread.id))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .font(.footnote)
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, Space.s)
+                    .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: Radius.chip + 2, style: .continuous))
+                    .padding(.horizontal, Space.s)
+                }
                 if let thread, thread.isReadOnlySubagent {
                     ProviderSubagentBar(
                         thread: thread,
@@ -316,44 +383,62 @@ struct ThreadScreen: View {
                     .padding(.vertical, Space.s)
                     .frame(maxWidth: Space.column)
                 } else if thread?.machineHandoff?.locked != true {
+                    if let bot = thread?.bot {
+                        BotModelQuestion(core: core, bot: bot)
+                            .padding(.horizontal, Space.gutter)
+                            .frame(maxWidth: Space.column)
+                    }
                     MobileComposer(core: core).frame(maxWidth: Space.column)
                 }
             }
             .animation(.snappy, value: thread?.pendingRequests.map(\.id))
             .animation(.snappy, value: thread?.secretRequests.map(\.itemId))
-            .animation(.snappy, value: thread?.tasks == nil && thread?.plan == nil)
+            .animation(.snappy, value: thread?.showsWork)
             .animation(.snappy, value: thread?.waitingChildren.map(\.threadId))
         }
         .sheet(isPresented: $showAgents) {
             NavigationStack {
                 Group {
                     if let thread {
-                        AgentsRosterView(core: core, thread: thread) { id in
+                        BackgroundTasksView(core: core, thread: thread) { id in
                             showAgents = false
                             open(.thread(id))
                         }
                     }
                 }
-                .navigationTitle("Agents")
+                .navigationTitle("Tasks")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { showAgents = false }
+                        Button("Done") {
+                            core.update(.closeTaskInspector)
+                            showAgents = false
+                        }
                     }
                 }
             }
             .presentationDetents([.medium, .large])
         }
+        .onChange(of: core.view.panelChrome.open) { _, open in
+            if open, core.view.panelChrome.tab == .agents {
+                showAgents = true
+            }
+        }
+        .onChange(of: core.view.taskInspector?.taskId) { _, id in
+            if id != nil {
+                showAgents = true
+            }
+        }
         .task(id: threadId) {
             SystemSurfaces.shared.markThreadViewed(threadId, core: core)
             slow = false
             try? await Task.sleep(for: .seconds(15))
-            if thread == nil || thread?.loading == true && thread?.items.isEmpty == true { slow = true }
+            if thread == nil || thread?.loading == true && core.view.header?.hasItems != true { slow = true }
         }
         // Connection lost while the thread was still loading: say so now
         // rather than after the timer.
         .onChange(of: core.view.connection.state) { _, state in
-            if state != "connected", thread == nil || thread?.items.isEmpty == true && thread?.loading == true { slow = true }
+            if state != "connected", thread == nil || core.view.header?.hasItems != true && thread?.loading == true { slow = true }
         }
         .sheet(isPresented: $inspectingPr) {
             NavigationStack {
@@ -380,7 +465,7 @@ struct ThreadScreen: View {
         }
         .sheet(isPresented: $artifacts, onDismiss: {
             guard core.view.threadId == threadId else { return }
-            if core.view.panel.tab == .artifacts { core.update(.closePanel) }
+            if core.view.panelChrome.tab == .artifacts { core.update(.closePanel) }
             core.update(.closeArtifact)
             core.update(.closeArtifactFile)
         }) {
@@ -415,11 +500,11 @@ struct ThreadScreen: View {
         }
         // A side chat sits over the thread, which stays in view (and keeps going) above it.
         .sheet(isPresented: Binding(
-            get: { core.view.sideChat?.parentThreadId == threadId },
+            get: { core.view.sideChatChrome?.parentThreadId == threadId },
             set: { if !$0 { core.update(.closeSideChat) } }
         )) {
-            if let chat = core.view.sideChat {
-                SideChatPane(core: core, chat: chat)
+            if core.view.sideChatOpen {
+                SideChatPane(core: core)
                     .presentationDetents([.medium, .large])
                     .presentationBackgroundInteraction(.enabled(upThrough: .medium))
             }
@@ -433,9 +518,11 @@ struct ThreadScreen: View {
         }
         .navigationTitle(title)
         // Where it works: project and branch, under the title.
-        .navigationSubtitle(thread.map { [$0.projectTitle, $0.branch ?? ""].filter { !$0.isEmpty }.joined(separator: " · ") } ?? "")
+        .navigationSubtitle(thread.map { $0.bot?.headerText ?? [$0.projectTitle, $0.worktreeLabel ?? $0.branch ?? ""].filter { !$0.isEmpty }.joined(separator: " · ") } ?? "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
+        .modifier(BotDeletePrompt(core: core, bot: $deletingBot) { dismiss() })
+        .modifier(BotRenamePrompt(core: core, bot: $renamingBot))
         .confirmationDialog("Delete this thread?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
                 core.update(.deleteThread(threadId: threadId))
@@ -464,9 +551,9 @@ struct ThreadScreen: View {
             // Shown again (back from a thread pushed over it): not "couldn't
             // load" for the time it spent covered.
             slow = false
-            if core.view.sidebar.selectedThreadId != threadId { core.update(.selectThread(threadId: threadId)) }
+            if core.view.sidebarSelectedThreadId != threadId { core.update(.selectThread(threadId: threadId)) }
         }
-        .onChange(of: core.view.sidebar.selectedThreadId) { _, id in
+        .onChange(of: core.view.sidebarSelectedThreadId) { _, id in
             guard forking, let id, id != threadId else { return }
             forking = false
             open(.thread(id))
@@ -481,7 +568,7 @@ struct NewThreadScreen: View {
 
     private var composer: ComposerView { core.view.composer }
     private var project: SidebarProjectView? {
-        core.view.sidebar.allProjects.first { $0.id == core.view.sidebar.selectedProjectId }
+        core.view.sidebar.allProjects.first { $0.id == core.view.sidebarSelectedProjectId }
     }
 
     var body: some View {
@@ -539,7 +626,7 @@ struct NewThreadScreen: View {
         .safeAreaBar(edge: .bottom, spacing: 0) { MobileComposer(core: core, autofocus: true) }
         .navigationTitle(project.map { "New in \($0.title)" } ?? "New Thread")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: core.view.thread?.id) { _, id in
+        .onChange(of: core.view.threadId) { _, id in
             if let id, core.view.route == "thread" { launched(id) }
         }
         .sheet(isPresented: $pickingProject) {
@@ -558,7 +645,7 @@ struct NewThreadScreen: View {
         .font(.footnote.weight(.medium))
         .padding(.horizontal, Space.m)
         .frame(minHeight: Size.chip)
-        .glassChip()
+        .mevGlassPill()
     }
 
     private var projectMenu: some View {
@@ -577,7 +664,7 @@ struct NewThreadScreen: View {
             .font(.footnote.weight(.medium))
             .padding(.horizontal, Space.m)
             .frame(minHeight: Size.chip)
-            .glassChip()
+            .mevGlassPill()
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Project")
@@ -593,9 +680,34 @@ struct NewThreadScreen: View {
                 if composer.workspaceRequired { Text("Choose workspace").tag("").disabled(true) }
                 Label("Current checkout", systemImage: "folder").tag("local")
                 Label("New worktree", systemImage: "arrow.triangle.branch").tag("worktree")
+                Label("Existing worktree", systemImage: "square.stack.3d.up").tag("existing_worktree")
+            }
+            if composer.workspaceMode == "existing_worktree", !composer.existingWorktrees.isEmpty {
+                Divider()
+                ForEach(composer.existingWorktrees, id: \.path) { wt in
+                    let name = (wt.branch.isEmpty || wt.detached) ? "detached" : wt.branch
+                    Button {
+                        core.update(.setExistingWorktree(path: wt.path, branch: (wt.branch.isEmpty || wt.detached) ? nil : wt.branch))
+                    } label: {
+                        if wt.path == composer.existingWorktreePath {
+                            Label(name, systemImage: "checkmark")
+                        } else {
+                            Text(name)
+                        }
+                    }
+                }
             }
         } label: {
-            chipLabel(composer.workspaceRequired ? "Choose workspace" : composer.workspaceMode == "worktree" ? "New worktree" : "Current checkout", composer.workspaceMode == "worktree" ? "arrow.triangle.branch" : "folder")
+            let label: String = {
+                if composer.workspaceRequired { return "Choose workspace" }
+                if composer.workspaceMode == "existing_worktree" {
+                    let selected = composer.existingWorktrees.first { $0.path == composer.existingWorktreePath }
+                    return "Existing · \(selected.map { ($0.branch.isEmpty || $0.detached) ? "detached" : $0.branch } ?? "pick")"
+                }
+                return composer.workspaceMode == "worktree" ? "New worktree" : "Current checkout"
+            }()
+            let icon = composer.workspaceMode == "existing_worktree" ? "square.stack.3d.up" : composer.workspaceMode == "worktree" ? "arrow.triangle.branch" : "folder"
+            chipLabel(label, icon)
         }
         .accessibilityLabel("Workspace")
     }

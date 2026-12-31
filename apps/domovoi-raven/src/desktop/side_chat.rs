@@ -221,6 +221,8 @@ impl SideChat {
             });
             delta.thread_header = self.page.as_ref().is_none_or(|page| {
                 page.loading != view.loading
+                    || page.has_earlier != view.has_earlier
+                    || page.loading_earlier != view.loading_earlier
                     || page.working != view.working
                     || page.working_since_ms != view.working_since_ms
                     || page.working_activity != view.working_activity
@@ -241,6 +243,8 @@ impl SideChat {
                     id,
                     items: view.items.clone(),
                     loading: view.loading,
+                    has_earlier: view.has_earlier,
+                    loading_earlier: view.loading_earlier,
                     status: view.status.clone(),
                     working: view.working,
                     working_since_ms: view.working_since_ms,

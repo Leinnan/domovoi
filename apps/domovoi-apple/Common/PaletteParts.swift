@@ -2,28 +2,13 @@ import App
 import SwiftUI
 
 /// A shortcut such as "⌘⇧K" drawn as keys.
-struct KeyCaps: View {
-    let shortcut: String
-
-    var body: some View {
-        HStack(spacing: Space.xxs) {
-            ForEach(Array(shortcut.enumerated()), id: \.offset) { _, key in
-                Text(String(key))
-                    .font(TypeRole.meta.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: Size.rowIcon, minHeight: Size.rowIcon)
-                    // Half a chip's radius: a key is a small chip.
-                    .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: Radius.chip / 2, style: .continuous))
-            }
-        }
-        .accessibilityElement()
-        .accessibilityLabel(shortcut)
-    }
-}
+typealias KeyCaps = MevKeyCaps
 
 extension PaletteItemView {
     /// The command palette's symbol for the item's kind.
     var symbol: String {
+        if id == "action:bots" { return "person.2" }
+        if id == "action:new-bot" { return "plus" }
         if id == "action:scheduled-tasks" { return "calendar.badge.clock" }
         switch kind {
         case "thread": return "bubble.left"

@@ -29,14 +29,14 @@ const SIGN_OUT_LIMIT: Duration = Duration::from_secs(30);
 const CONSOLE: &str = "console";
 const SUBSCRIPTION: &str = "claudeai";
 
-/// The ways to sign in: a claude.ai subscription only where settings let
-/// Domovoi use one.
+/// The ways to sign in: a claude.ai subscription unless settings say Domovoi
+/// never uses one (not chosen yet, the clients ask once it is signed in).
 pub fn methods() -> Vec<ProviderSignInMethod> {
     let mut methods = vec![ProviderSignInMethod {
         id: CONSOLE.into(),
         label: "Anthropic Console (API billing)".into(),
     }];
-    if super::subscription_use() != SubscriptionUse::Never {
+    if super::chosen_subscription_use() != Some(SubscriptionUse::Never) {
         methods.push(ProviderSignInMethod {
             id: SUBSCRIPTION.into(),
             label: "Claude subscription".into(),
@@ -159,7 +159,7 @@ pub async fn start(id: &str, owner: &str, method: Option<&str>) -> Result<AuthSt
     let method = method.filter(|m| !m.is_empty()).unwrap_or(CONSOLE);
     if !methods().iter().any(|m| m.id == method) {
         return Err(refused(if method == SUBSCRIPTION {
-            account::subscription_refusal(&SubscriptionUse::Never)
+            account::subscription_refusal(Some(&SubscriptionUse::Never))
         } else {
             "Claude Code has no such way to sign in."
         }));

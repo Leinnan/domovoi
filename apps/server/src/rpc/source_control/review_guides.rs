@@ -401,6 +401,7 @@ async fn write(
         investigate: true,
         // A guide is written when someone asks for it.
         attended: true,
+        plan_allowed: false,
     };
     let answer = crate::text_gen::generate(req).await;
     let _ = git(root, &["worktree", "remove", "--force", &scratch_s]).await;

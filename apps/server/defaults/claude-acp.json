@@ -1,38 +1,38 @@
 {
- "version": "0.118.1",
+ "version": "0.119.2",
  "releases": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download",
  "platforms": {
   "darwin-aarch64": {
    "archive": "claude-agent-acp-darwin-arm64.zip",
-   "sha256": "70b58429c886114e06c808ae7f3fa5367999920d2859eceaff6321aa431cabf0"
+   "sha256": "0a17566de066e66845f328516ac9aa0bb9831c9abc3232efdf8762359d4ef294"
   },
   "darwin-x86_64": {
    "archive": "claude-agent-acp-darwin-x64.zip",
-   "sha256": "e3a36cbbeb9bd322ece5c8acd032a07858ad50a3a2f6b26a796caf1d8d7c54a5"
+   "sha256": "f6fe77f61ccb7c2e723fcd554c1c244cdce3332d2817c32ccbc7a6eb61d52021"
   },
   "linux-aarch64": {
    "archive": "claude-agent-acp-linux-arm64.tar.gz",
-   "sha256": "fe94ba58d0057920098b038c367af9ccf8bdc129cdaaf4f158876b22a54907bb"
+   "sha256": "aabd21e155e23adcc9ee79eb832ea5da3f7a5abf163638472b762c7c2a47cf64"
   },
   "linux-x86_64": {
    "archive": "claude-agent-acp-linux-x64.tar.gz",
-   "sha256": "803c87cf98d0b4e2b2ac14bf7d29b8c95618df77f6be6bf6b6d1170ec6b568d3"
+   "sha256": "ab2a823c1f5d6c724b2fdea075ee8c7998f4a0507357d574c94f01cd71d36979"
   },
   "linux-aarch64-musl": {
    "archive": "claude-agent-acp-linux-arm64-musl.tar.gz",
-   "sha256": "61078c8cdcb82e9ace63b7ab7ba6910e2b5d526069ca95c0ab8615f3d93d771b"
+   "sha256": "f608095ad8607143fdddb5b4ddb9153c0bebe5f8a3fa1f46e50aa973fe7000bf"
   },
   "linux-x86_64-musl": {
    "archive": "claude-agent-acp-linux-x64-musl.tar.gz",
-   "sha256": "a8da9bcf2ef1d717641e1f81a1a5b68747affe0fa0c4271a2a14eed629fd833c"
+   "sha256": "1dcbdc0f06caa7123a9ce8fc17dbed25965ce3e2b8ca01cc40af0ded644d0fd8"
   },
   "windows-aarch64": {
    "archive": "claude-agent-acp-windows-arm64.zip",
-   "sha256": "8736f2bed479f92ae9531d43a0fc47308d506ba5d456034cb2c4c7bbe1ac7019"
+   "sha256": "b74218b2e38484a026759e90464b0dbea2b882cc331461e4b9a494006cea40eb"
   },
   "windows-x86_64": {
    "archive": "claude-agent-acp-windows-x64.zip",
-   "sha256": "85c91056fc299783b94dbb2bf73589b8f13b5ed77320baefcf75f867ea39222b"
+   "sha256": "527cb9598971dd7121bb8dd374cde7ef70e192356e8454d59f73b2ddae9fff31"
   }
  }
 }

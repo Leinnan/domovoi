@@ -38,6 +38,14 @@ import androidx.compose.material3.Switch
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import com.crayen.domovoi.ui.common.run
+import com.crayen.domovoi.ui.common.icon
+import com.crayen.domovoi.ui.common.BotModelQuestion
+import com.crayen.domovoi.ui.common.BotOriginLink
+import com.crayen.domovoi.ui.common.headerText
+import com.crayen.domovoi.ui.common.DeleteBotDialog
+import com.crayen.domovoi.ui.common.BotPicture
+import com.crayen.domovoi.app.BotAction
 import com.crayen.domovoi.app.ArtifactPresence
 import com.crayen.domovoi.app.PlanProgressView
 import com.crayen.domovoi.app.TabAvailability
@@ -68,6 +76,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Close
@@ -175,22 +184,23 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
     // below (`ThreadTranscript`) is redrawn for it, not the bars and menus built here.
     val page by core.view.threadChrome.watch()
     val hasItems by core.view.threadHasItems.watch()
-    val connection by core.view.connection.watch()
-    val sidebar by core.view.sidebar.watch()
+    val connectionState by core.view.connection.watch { it.state }
+    // Of the thread list, only which thread is open and which project is the one without a folder:
+    // another thread at work changes the list all the time.
+    val selectedThreadId by core.view.sidebar.watch { it.selectedThreadId }
+    val scratchProjects by core.view.sidebar.watch { list -> list.projects.filter { it.isScratch }.map { it.id } }
     val retryBlocked by core.view.retryBlocked.watch()
     // Slices of the panel and the settings: neither redraws the thread for what it doesn't show.
-    val scripts by remember(core) { core.view.panel.map { it.git.scripts }.distinctUntilChanged() }
-        .collectAsState(remember(core) { core.view.panel.value.git.scripts })
-    val gitTab by remember(core) { core.view.panel.map { it.gitTab }.distinctUntilChanged() }
-        .collectAsState(remember(core) { core.view.panel.value.gitTab })
-    val pullRequestTab by remember(core) { core.view.panel.map { it.pullRequestTab }.distinctUntilChanged() }
-        .collectAsState(remember(core) { core.view.panel.value.pullRequestTab })
-    val scheduledTasks by remember(core) { core.view.settings.map { it.scheduledTasks }.distinctUntilChanged() }
-        .collectAsState(remember(core) { core.view.settings.value.scheduledTasks })
+    val scripts by core.view.panel.watch { it.git.scripts }
+    val gitTab by core.view.panel.watch { it.gitTab }
+    val pullRequestTab by core.view.panel.watch { it.pullRequestTab }
+    val tasksTab by core.view.panel.watch { it.tasksTab }
+    val scheduledTasks by core.view.settings.watch { it.scheduledTasks }
     val thread = page?.takeIf { it.id == threadId }
     var slow by remember(threadId) { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
+    var deletingBot by remember { mutableStateOf(false) }
     var forking by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     // A scheduled task for this thread, being set up.
@@ -206,7 +216,7 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
     val context = LocalContext.current
 
     LaunchedEffect(threadId) {
-        if (sidebar.selectedThreadId != threadId) {
+        if (core.view.sidebar.value.selectedThreadId != threadId) {
             // With artifacts beside the thread, the transcript lays out first
             // and the pane follows (`ThreadTranscriptPresented` below).
             val panel = core.view.panel.value
@@ -216,8 +226,8 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
         val t = core.view.thread.value
         if (t == null || t.id != threadId || (t.loading && t.items.isEmpty())) slow = true
     }
-    LaunchedEffect(connection.state) {
-        if (connection.state != "connected" && (thread == null || (!hasItems && thread.loading))) slow = true
+    LaunchedEffect(connectionState) {
+        if (connectionState != "connected" && (thread == null || (!hasItems && thread.loading))) slow = true
     }
     // The transcript's first frame: an artifacts pane the selection held back may load now.
     val transcriptShown = thread != null && hasItems
@@ -227,8 +237,8 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
         core.update(Event.ThreadTranscriptPresented(threadId))
     }
     // A fork opens once the core selects it.
-    LaunchedEffect(sidebar.selectedThreadId) {
-        val id = sidebar.selectedThreadId
+    LaunchedEffect(selectedThreadId) {
+        val id = selectedThreadId
         if (forking && id != null && id != threadId) { forking = false; nav.show(Screen.Thread(id)) }
     }
     val dark = isSystemInDarkTheme()
@@ -238,6 +248,8 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
             send = core::update,
             openThread = { nav.open(Screen.Thread(it)) },
             openDiff = { nav.open(Screen.Diff) },
+            openProviders = { nav.open(Screen.Providers) },
+            openTasks = { showAgents = true },
             openArtifact = { artifactId, version, codeMode ->
                 core.update(Event.OpenArtifact(threadId, artifactId, version, dark))
                 if (codeMode) core.update(Event.SetArtifactViewMode("code"))
@@ -255,7 +267,7 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
             askInSideChat = if (canAsk) { itemId, quote -> core.update(Event.AskInSideChat(itemId, quote, null)) } else null,
         )
     }
-    val isScratch = thread != null && sidebar.projects.firstOrNull { it.id == thread.projectId }?.isScratch == true
+    val isScratch = thread != null && thread.projectId in scratchProjects
 
     // A tap when the turn ends while this thread is watched (`Platform.turnFinished`), a firmer one when it failed.
     // Away from it, the core's notification says so instead. Collected here and not read from the page above:
@@ -298,12 +310,18 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                 title = {
                     // A tap shows where the thread works: project, branch, worktree, folder.
                     // The screen's heading, and a button, for a screen reader.
-                    Column(Modifier.semantics { heading() }.clickable(enabled = thread != null, role = Role.Button, onClickLabel = "Thread info") { info = true }) {
+                    val bot = thread?.bot
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    if (bot != null) BotPicture(bot.botLook, bot.botPaused, 32.dp)
+                    Column(Modifier.semantics { heading() }.clickable(enabled = thread != null, role = Role.Button, onClickLabel = if (bot == null) "Thread info" else "What it does, plans and remembers") {
+                        if (bot == null) info = true else { core.update(Event.Bots(BotAction.Open(bot.botId))); nav.open(Screen.Bots) }
+                    }) {
                         Text(thread?.title ?: "Thread", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
                         thread?.let { t ->
-                            val sub = listOfNotNull(t.projectTitle.ifEmpty { null }, t.branch).joinToString(" · ")
+                            val sub = bot?.headerText ?: listOfNotNull(t.projectTitle.ifEmpty { null }, t.branch).joinToString(" · ")
                             if (sub.isNotEmpty()) Text(sub, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                    }
                     }
                 },
                 actions = {
@@ -329,6 +347,26 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                     Box {
                         IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Thread actions") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            val bot = thread?.bot
+                            if (thread != null && bot != null) {
+                                bot.botMenu.forEach { item ->
+                                    if (item.entry == "delete") HorizontalDivider()
+                                    DropdownMenuItem(
+                                        text = { Text(item.entryLabel, color = if (item.entry == "delete") MaterialTheme.colorScheme.error else Color.Unspecified) },
+                                        leadingIcon = { Icon(item.icon, null) },
+                                        onClick = {
+                                            menu = false
+                                            item.run(
+                                                bot, core::update, openBots = { nav.open(Screen.Bots) }, openFiles = { nav.open(Screen.Files) },
+                                                archive = { core.update(Event.ArchiveThread(thread.id, true)) },
+                                                copyId = { copyText(context, thread.id) }, rename = { renaming = true }, confirm = { deletingBot = true },
+                                            )
+                                        },
+                                    )
+                                }
+                                DropdownMenuItem(text = { Text("Find in chat") }, leadingIcon = { Icon(Icons.Outlined.Search, null) }, onClick = { menu = false; core.update(Event.FindInThread("")) })
+                                return@DropdownMenu
+                            }
                             DropdownMenuItem(text = { Text("Files") }, leadingIcon = { Icon(Icons.Outlined.Folder, null) }, onClick = { menu = false; nav.open(Screen.Files) })
                             if (gitTab != TabAvailability.ABSENT) {
                                 DropdownMenuItem(text = { Text("Git") }, leadingIcon = { Icon(Icons.AutoMirrored.Outlined.CallSplit, null) }, onClick = { menu = false; nav.open(Screen.Git) })
@@ -505,23 +543,41 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                 AnimatedVisibility(secrets.isNotEmpty(), enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
                     SecretRequestBar(secrets, core::update, Modifier.widthIn(max = Space.column))
                 }
-                if (thread != null && (thread.plan != null || thread.tasks != null || thread.agents != null)) {
+                if (thread != null && (thread.showsWork || tasksTab == TabAvailability.PRESENT)) {
                     Row(
                         modifier = Modifier.widthIn(max = Space.column).fillMaxWidth().padding(horizontal = Space.m, vertical = Space.xxs),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(Space.s),
                     ) {
-                        if (thread.plan != null || thread.tasks != null) {
+                        if (thread.showsWork) {
                             WorkProgressStrip(thread.plan, thread.tasks, Modifier.weight(1f)) { progress = true }
                         } else {
                             Spacer(Modifier.weight(1f))
                         }
-                        thread.agents?.let { agents ->
-                            AgentsPillButton(agents, onClick = { showAgents = true })
+                        if (tasksTab == TabAvailability.PRESENT) {
+                            TasksPillButton(thread.backgroundTasks, onClick = { showAgents = true })
                         }
                     }
                 }
                 thread?.machineHandoff?.let { MachineHandoffCard(it, core::update) }
+                thread?.detectedWorkspace?.let { detected ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.widthIn(max = Space.column).fillMaxWidth().padding(horizontal = Space.m, vertical = Space.xs),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = Space.m, vertical = Space.s),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Space.s),
+                        ) {
+                            Icon(Icons.AutoMirrored.Outlined.CallSplit, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Working in ${detected.label}", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { core.update(Event.SwitchToDetectedWorkspace(thread.id, detected.path)) }) { Text("Switch") }
+                            TextButton(onClick = { core.update(Event.DismissDetectedWorkspace(thread.id)) }) { Text("Dismiss") }
+                        }
+                    }
+                }
                 thread?.threadMove?.takeIf { it.picker }?.let { ThreadMoveDialog(it, core::update) }
                 thread?.tools?.takeIf { it.open }?.let { ThreadToolsDialog(it, core::update) }
                 thread?.delegates?.takeIf { it.isNotEmpty() }?.let { delegates ->
@@ -530,12 +586,14 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                 if (thread?.isReadOnlySubagent == true) {
                     ProviderSubagentBar(thread, core::update, actions.openThread, Modifier.widthIn(max = Space.column))
                 } else if (thread?.machineHandoff?.locked != true) {
+                    thread?.bot?.let { BotModelQuestion(it, core::update, Modifier.widthIn(max = Space.column)) }
                     Composer(core, Modifier.widthIn(max = Space.column).fillMaxWidth()) { nav.open(Screen.Models) }
                 }
             }
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding())) {
+            thread?.fromBot?.let { BotOriginLink(it, actions.openThread) }
             ConnectionBanner(core)
             thread?.find?.let { FindBar(it, core::update) }
             thread?.let { t ->
@@ -569,7 +627,7 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
                     artifactJump = artifactJump,
                 )
                 slow -> Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                    val connected = connection.state == "connected"
+                    val connected = connectionState == "connected"
                     EmptyState(Icons.Outlined.CommentsDisabled, "Couldn't load this thread", if (connected) "The server hasn't sent it yet." else "Not connected to the server.") {
                         Button(onClick = { slow = false; core.update(if (connected) Event.ReloadThread else Event.Reconnect) }) { Text(if (connected) "Try again" else "Reconnect") }
                     }
@@ -587,8 +645,10 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
         }
     }
     if (showAgents && thread != null) {
+        val taskInspector by core.view.taskInspector.watch()
         AgentsRosterSheet(
             thread = thread,
+            inspector = taskInspector,
             send = core::update,
             openThread = actions.openThread,
             onDismiss = { showAgents = false },
@@ -610,7 +670,8 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
             usage,
             onCompact = { if (!usage.canInspectContext) contextDetails = false; core.update(Event.Compact) },
             onInspect = { core.update(Event.InspectOpenCodeContext) },
-            onShowAll = { contextDetails = false; core.update(Event.CloseOpenCodeContext); nav.open(Screen.Usage) },
+            onShowLimits = { contextDetails = false; core.update(Event.CloseOpenCodeContext); nav.open(Screen.Limits) },
+            onShowUsage = { contextDetails = false; core.update(Event.CloseOpenCodeContext); nav.open(Screen.Usage) },
         ) { contextDetails = false; core.update(Event.CloseOpenCodeContext) }
     }
     if (info && thread != null) ThreadInfoDialog(thread) { info = false }
@@ -665,9 +726,16 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
         )
     }
     if (renaming && thread != null) {
-        NameDialog(title = "Rename thread", label = "Title", confirm = "Rename", initial = thread.title, onDismiss = { renaming = false }) {
+        NameDialog(title = if (thread.bot == null) "Rename thread" else "Rename bot", label = "Title", confirm = "Rename", initial = thread.title, onDismiss = { renaming = false }) {
             renaming = false
             core.update(Event.RenameThread(threadId, it))
+        }
+    }
+    thread?.bot?.takeIf { deletingBot }?.let { bot ->
+        DeleteBotDialog(bot, onDismiss = { deletingBot = false }) {
+            deletingBot = false
+            core.update(Event.Bots(BotAction.Delete(bot.botId)))
+            nav.back()
         }
     }
     if (deleting) {
@@ -688,8 +756,8 @@ fun ThreadScreen(core: Core, threadId: String, nav: Navigator, snackbars: Snackb
  */
 @Composable
 private fun ThreadTranscript(core: Core, threadId: String, retryBlocked: Boolean, actions: TranscriptActions, modifier: Modifier, contentPadding: PaddingValues, artifactJump: String?) {
-    val page by core.view.thread.watch()
-    val thread = page?.takeIf { it.id == threadId }
+    val loaded by core.view.transcript.watch()
+    val thread = loaded?.takeIf { it.page.id == threadId }
     // Between two reads the page can be another thread's for a frame: its place is kept.
     if (thread == null) Box(modifier) else Transcript(thread, retryBlocked, actions, modifier = modifier, contentPadding = contentPadding, artifactJump = artifactJump)
 }
@@ -701,7 +769,7 @@ private fun ThreadInfoDialog(thread: ThreadPageView, onDismiss: () -> Unit) {
     val rows = listOfNotNull(
         thread.projectTitle.ifEmpty { null }?.let { "Project" to it },
         thread.branch?.let { "Branch" to it },
-        thread.worktreePath?.let { "Worktree" to it },
+        thread.worktreeLabel?.let { "Worktree" to it } ?: thread.worktreePath?.let { "Worktree" to it },
         thread.cwd.ifEmpty { null }?.let { "Folder" to it },
         thread.modelLabel.ifEmpty { null }?.let { "Model" to it },
     )
@@ -808,7 +876,7 @@ private fun usageSummary(usage: SessionUsageView): List<String> = buildList {
     val provider = usage.limits?.provider
     val fullest = usage.fullest
     if (provider != null && fullest != null) {
-        add("$provider ${fullest.label}: ${fullest.percent}% used" + if (fullest.resets.isNotEmpty()) ", resets ${fullest.resets}" else "")
+        add("$provider ${fullest.label}: ${fullest.remainingPercent}% remaining (${fullest.percent}% used)" + if (fullest.resets.isNotEmpty()) ", resets ${fullest.resets}" else "")
     } else if (provider != null && usage.limitsNotice.isNotEmpty()) {
         add("$provider limits: ${usage.limitsNotice}")
     }
@@ -828,7 +896,14 @@ private fun usageSummary(usage: SessionUsageView): List<String> = buildList {
  * runs on, and the way to the Usage tab.
  */
 @Composable
-private fun UsageDetailsSheet(usage: SessionUsageView, onCompact: () -> Unit, onInspect: () -> Unit, onShowAll: () -> Unit, onDismiss: () -> Unit) {
+private fun UsageDetailsSheet(
+    usage: SessionUsageView,
+    onCompact: () -> Unit,
+    onInspect: () -> Unit,
+    onShowLimits: () -> Unit,
+    onShowUsage: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     val uriHandler = LocalUriHandler.current
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -933,7 +1008,10 @@ private fun UsageDetailsSheet(usage: SessionUsageView, onCompact: () -> Unit, on
                 }
             }
             HorizontalDivider()
-            TextButton(onClick = onShowAll, modifier = Modifier.fillMaxWidth()) { Text("All usage") }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                TextButton(onClick = onShowLimits, modifier = Modifier.weight(1f)) { Text("Limits") }
+                TextButton(onClick = onShowUsage, modifier = Modifier.weight(1f)) { Text("Usage") }
+            }
             Spacer(Modifier.height(Space.xl))
         }
     }
@@ -1031,7 +1109,8 @@ fun NewThreadScreen(core: Core, nav: Navigator, snackbars: SnackbarHostState, sh
     val sidebar by core.view.sidebar.watch()
     val route by core.view.route.watch()
     val threadId by core.view.threadId.watch()
-    val project = sidebar.projects.firstOrNull { it.id == sidebar.selectedProjectId }
+    val known = sidebar.projects + sidebar.hiddenProjects
+    val project = known.firstOrNull { it.id == sidebar.selectedProjectId }
     val notifications = rememberNotificationAccess()
     val startId = remember { threadId }
     // Sent: the thread's own screen takes over, and now hearing it finished makes sense.
@@ -1062,25 +1141,49 @@ fun NewThreadScreen(core: Core, nav: Navigator, snackbars: SnackbarHostState, sh
         ) {
             // The project's own icon: which project this starts in, at a glance.
             Crossfade(project?.id, label = "projectIcon") { id ->
-                val shown = sidebar.projects.firstOrNull { it.id == id }
+                val shown = known.firstOrNull { it.id == id }
                 if (shown != null) ProjectIconTile(shown.icon, core, size = 64.dp)
                 else Icon(Icons.Outlined.AutoAwesome, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(44.dp))
             }
             Text(project?.let { "What should we do in ${it.title}?" } ?: "Pick a project to start", style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.s, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(Space.s)) {
-                ChoiceChip(project?.title ?: "Project", Icons.Outlined.Folder, sidebar.projects.map { it.id to it.title }, what = "Project") { core.update(Event.NewThread(it)) }
+                var revealed by remember { mutableStateOf(false) }
+                val offered = if (revealed) known else sidebar.projects
+                val choices = offered.map { it.id to it.title } +
+                    listOfNotNull(("" to "Show hidden projects (${sidebar.hiddenProjects.size})").takeIf { !revealed && sidebar.hiddenProjects.isNotEmpty() })
+                ChoiceChip(project?.title ?: "Project", Icons.Outlined.Folder, choices, what = "Project") {
+                    if (it.isEmpty()) revealed = true else core.update(Event.NewThread(it))
+                }
                 if (composer.prWorktree.isEmpty()) {
                     val worktree = composer.workspaceMode == "worktree"
+                    val existing = composer.workspaceMode == "existing_worktree"
                     if (!composer.workspaceRequired) {
                         ChoiceChip(
-                            if (worktree) "New worktree" else "Current checkout",
-                            if (worktree) Icons.AutoMirrored.Outlined.CallSplit else Icons.Outlined.Laptop,
-                            listOf("local" to "Current checkout", "worktree" to "New worktree"),
+                            when {
+                                existing -> "Existing worktree"
+                                worktree -> "New worktree"
+                                else -> "Current checkout"
+                            },
+                            if (worktree || existing) Icons.AutoMirrored.Outlined.CallSplit else Icons.Outlined.Laptop,
+                            listOf("local" to "Current checkout", "worktree" to "New worktree", "existing_worktree" to "Existing worktree"),
                             what = "Workspace",
                         ) { core.update(Event.SetWorkspaceMode(it)) }
                     }
                     if (worktree && composer.branches.isNotEmpty()) {
                         ChoiceChip("from ${composer.baseBranch ?: "HEAD"}", Icons.AutoMirrored.Outlined.CallSplit, composer.branches.map { it to it }, what = "Start from branch") { core.update(Event.SetBaseBranch(it)) }
+                    }
+                    if (existing && composer.existingWorktrees.isNotEmpty()) {
+                        val selected = composer.existingWorktrees.firstOrNull { it.path == composer.existingWorktreePath }
+                        val label = selected?.let { if (it.branch.isEmpty() || it.detached) "detached" else it.branch } ?: "Pick worktree"
+                        ChoiceChip(
+                            label,
+                            Icons.Outlined.AccountTree,
+                            composer.existingWorktrees.map { wt -> wt.path to (if (wt.branch.isEmpty() || wt.detached) "detached" else wt.branch) },
+                            what = "Existing worktree",
+                        ) { picked ->
+                            val wt = composer.existingWorktrees.firstOrNull { it.path == picked }
+                            core.update(Event.SetExistingWorktree(picked, wt?.branch?.takeIf { it.isNotEmpty() && !wt.detached }))
+                        }
                     }
                 } else {
                     Surface(
@@ -1101,6 +1204,7 @@ fun NewThreadScreen(core: Core, nav: Navigator, snackbars: SnackbarHostState, sh
             if (!composer.workspaceRequired) Text(
                 when {
                     composer.prWorktree.isNotEmpty() -> "This thread will open in the pull request's worktree."
+                    composer.workspaceMode == "existing_worktree" -> "The agent works inside the existing worktree you pick."
                     composer.workspaceMode == "worktree" -> "A new worktree keeps the agent's changes apart from your checkout."
                     else -> "The agent works in your current checkout."
                 },
@@ -1207,7 +1311,10 @@ private fun IssueComposerControls(core: Core, composer: com.crayen.domovoi.app.C
             }
         }
     } else if (composer.issueAvailable) {
-        TextButton(onClick = { open(composer.issueReferenceInDraft) }) {
+        composer.issueDisabledReason?.let {
+            Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = Space.l))
+        }
+        TextButton(onClick = { open(composer.issueReferenceInDraft) }, enabled = composer.issueDisabledReason == null) {
             Text(if (composer.issueReferenceInDraft) "Attach issue from draft" else "Attach issue")
         }
     }
@@ -1215,8 +1322,8 @@ private fun IssueComposerControls(core: Core, composer: com.crayen.domovoi.app.C
 
 @Composable
 fun IssuePickerDialog(core: Core) {
-    val composer by core.view.composer.watch()
-    val picker = composer.issuePicker ?: return
+    val open by core.view.composer.watch { it.issuePicker }
+    val picker = open ?: return
     var query by remember(picker.issuePickerProject) { mutableStateOf(picker.issuePickerQuery) }
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     fun search() {
@@ -1472,8 +1579,8 @@ private fun ThreadWorkBar(
 
 @Composable
 fun PullRequestReviewDialog(core: Core) {
-    val thread by core.view.threadChrome.watch()
-    val sheet = thread?.pullRequestSheet ?: return
+    val open by core.view.threadChrome.watch { it?.pullRequestSheet }
+    val sheet = open ?: return
     val uri = LocalUriHandler.current
     fun field(field: String, value: String) = core.update(Event.SetPullRequestSheetField(field, value))
     val subtitle = listOfNotNull(

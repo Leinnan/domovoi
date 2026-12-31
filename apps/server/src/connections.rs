@@ -9,10 +9,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Connections(Arc<Inner>);
 
-#[derive(Default)]
+impl Default for Connections {
+    fn default() -> Self {
+        Self::new(Arc::new(tokio::sync::Notify::new()))
+    }
+}
+
 struct Inner {
     next: AtomicU64,
     /// Token hash -> open sockets (id, cancel).
@@ -21,6 +26,9 @@ struct Inner {
     last_seen: Mutex<HashMap<String, i64>>,
     /// Poked whenever a socket opens or closes.
     pulse: Arc<tokio::sync::Notify>,
+    /// Broadcasts token hashes whose sessions were revoked so non-registered
+    /// sockets (preview tunnels) close immediately instead of polling SQLite.
+    revoked: tokio::sync::broadcast::Sender<String>,
 }
 
 /// One open socket; dropping it unregisters it.
@@ -34,10 +42,19 @@ pub struct Live {
 impl Connections {
     /// Connections that poke `pulse` whenever a socket opens or closes.
     pub fn new(pulse: Arc<tokio::sync::Notify>) -> Self {
+        let (revoked, _) = tokio::sync::broadcast::channel(64);
         Connections(Arc::new(Inner {
+            next: AtomicU64::new(0),
+            open: Mutex::new(HashMap::new()),
+            last_seen: Mutex::new(HashMap::new()),
             pulse,
-            ..Default::default()
+            revoked,
         }))
+    }
+
+    /// Subscribes to token hashes closed by revocation.
+    pub fn subscribe_revoked(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.0.revoked.subscribe()
     }
 
     /// Forgets when sessions that no longer exist were last seen.
@@ -73,6 +90,7 @@ impl Connections {
 
     /// Closes every socket of a session (after it was revoked).
     pub fn close_all(&self, token_hash: &str) {
+        let _ = self.0.revoked.send(token_hash.to_owned());
         if let Some(sockets) = locked(&self.0.open).remove(token_hash) {
             for (_, cancel) in sockets {
                 cancel.cancel();

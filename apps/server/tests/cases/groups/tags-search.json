@@ -1,0 +1,49 @@
+{
+  "fixture": true,
+  "cases": [
+    { "tag": "server.updateSettings", "payload": { "patch": {
+        "tags": [
+          { "id": "tag-a", "name": "bug", "color": "#e5484d" },
+          { "id": "tag-b", "name": "wip", "color": "#46a758" }
+        ],
+        "tagColors": ["#e5484d", "#46a758"],
+        "defaultThreadQuery": "-status:archived -tag:wip"
+      } },
+      "want": {
+        "/tags/0/id": "tag-a",
+        "/tags/1/name": "wip",
+        "/tagColors/1": "#46a758",
+        "/defaultThreadQuery": "-status:archived -tag:wip"
+      } },
+    { "tag": "server.updateSettings", "payload": { "patch": { "tags": [], "defaultThreadQuery": "" } },
+      "want": { "/tags": [], "/defaultThreadQuery": "" } },
+
+    { "tag": "orchestration.dispatchCommand", "payload": { "type": "thread.tags.set", "commandId": "tags-set", "threadId": "$THREAD", "tagIds": ["tag-a", "tag-b", "tag-a"] } },
+    { "tag": "orchestration.getThreadProjection", "payload": { "threadId": "$THREAD" },
+      "want": { "/thread/tagIds": ["tag-a", "tag-b"] } },
+    { "tag": "orchestration.dispatchCommand", "payload": { "type": "thread.tags.set", "commandId": "tags-bad", "threadId": "$THREAD", "tagIds": ["   "] }, "expect": "failure", "error": "OrchestrationV2DispatchCommandError" },
+    { "tag": "orchestration.dispatchCommand", "payload": { "type": "thread.tags.set", "commandId": "tags-clear", "threadId": "$THREAD", "tagIds": [] } },
+    { "tag": "orchestration.getThreadProjection", "payload": { "threadId": "$THREAD" },
+      "want": { "/thread/tagIds": null } },
+    { "tag": "orchestration.dispatchCommand", "payload": { "type": "thread.tags.set", "commandId": "tags-set-2", "threadId": "$THREAD", "tagIds": ["tag-a", "tag-b"] } },
+
+    { "tag": "orchestration.searchThreads", "payload": { "query": "where", "limit": 10, "threadIds": ["$THREAD"] },
+      "want": { "/matches/0/threadId": "$THREAD" } },
+    { "tag": "orchestration.searchThreads", "payload": { "query": "where", "limit": 10, "threadIds": ["not-this-thread"] },
+      "want": { "/matches": [] } },
+
+    { "tag": "orchestration.dispatchCommand", "payload": { "type": "thread.archive", "commandId": "archive-for-search", "threadId": "$THREAD" } },
+    { "tag": "orchestration.getThreadProjection", "payload": { "threadId": "$THREAD" },
+      "want": { "/thread/tagIds": ["tag-a", "tag-b"] } },
+    { "tag": "orchestration.searchThreads", "payload": { "query": "where", "limit": 10, "threadIds": ["$THREAD"] },
+      "want": { "/matches": [] } },
+    { "tag": "orchestration.searchThreads", "payload": { "query": "where", "limit": 10, "threadIds": ["$THREAD"], "includeArchived": true },
+      "want": { "/matches/0/threadId": "$THREAD" } },
+    { "tag": "orchestration.dispatchCommand", "payload": { "type": "thread.unarchive", "commandId": "unarchive-for-search", "threadId": "$THREAD" } },
+
+    { "tag": "projects.mutate", "payload": { "type": "project.update", "commandId": "project-tags", "projectId": "$PROJECT", "tagIds": ["tag-a", " tag-b ", "tag-a"] },
+      "want": { "/tagIds": ["tag-a", "tag-b"] } },
+    { "tag": "projects.mutate", "payload": { "type": "project.update", "commandId": "project-tags-clear", "projectId": "$PROJECT", "tagIds": [] },
+      "want": { "/tagIds": null } }
+  ]
+}

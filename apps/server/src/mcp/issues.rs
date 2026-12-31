@@ -176,14 +176,14 @@ struct Target {
 
 /// Where a key-only reference is read: the named project's tracker, or the caller's.
 async fn project_scope(c: &Call<'_>, requested: Option<String>) -> Result<IssueScopeRef, String> {
-    let project_id = requested.unwrap_or_else(|| c.caller.project_id.clone());
+    let project_id = requested.unwrap_or_else(|| c.caller.work_project().to_owned());
     issues::project_scope(c.state, &project_id).await.map_err(|_| format!("IssueProjectNotFoundError: Project {project_id} was not found or has no issue tracker."))
 }
 
 /// Whichever shape the agent passed, as one reference (`resolveTarget`).
 async fn resolve_target(c: &Call<'_>, project_id: Option<String>) -> Result<Target, String> {
     if let Some(url) = c.str("url") {
-        let preferred = project_id.unwrap_or_else(|| c.caller.project_id.clone());
+        let preferred = project_id.unwrap_or_else(|| c.caller.work_project().to_owned());
         let resolved = issues::resolve_url(c.state, &url, Some(&preferred))
             .await
             .map_err(failed)?;

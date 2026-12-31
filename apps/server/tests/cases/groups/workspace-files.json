@@ -88,6 +88,8 @@
     { "tag": "projects.writeFile", "payload": { "cwd": "$DIR/tree", "relativePath": "notes/deep/todo.md", "contents": "- [ ] test\n" }, "note": "a new file in new folders" },
     { "tag": "projects.readFile", "payload": { "cwd": "$DIR/tree", "relativePath": "notes/deep/todo.md" } },
     { "tag": "projects.writeFile", "payload": { "cwd": "$DIR/tree", "relativePath": "notes/deep/todo.md", "contents": "- [x] test\n" }, "note": "a file that exists is replaced" },
+    { "tag": "projects.writeFile", "payload": { "cwd": "$DIR/tree", "relativePath": "notes/deep/todo.md", "contents": "- [x] mine\n", "expectedSha256": "54d031f839f405e39660b8cac0cf5491deb5a43d94a9febfb5def161c36b906b" }, "note": "an edit of what the file holds" },
+    { "tag": "projects.writeFile", "payload": { "cwd": "$DIR/tree", "relativePath": "notes/deep/todo.md", "contents": "- [ ] stale\n", "expectedSha256": "54d031f839f405e39660b8cac0cf5491deb5a43d94a9febfb5def161c36b906b" }, "expect": "failure", "error": "ProjectWriteFileError", "note": "contents_changed" },
     { "tag": "projects.writeFile", "payload": { "cwd": "$DIR/tree", "relativePath": "notes\\win.md", "contents": "" }, "note": "backslashes are separators; empty contents" },
     { "tag": "projects.writeFile", "payload": { "cwd": "$DIR/tree", "relativePath": "link-file", "contents": "# Tree\n\nAdd things here.\n\nThrough the link.\n" }, "note": "through a symlink to a file inside the tree: the file it names is replaced" },
     { "tag": "projects.writeFile", "payload": { "cwd": "$DIR/tree", "relativePath": "wt-feature/new.txt", "contents": "in the worktree\n" }, "note": "a nested worktree's files are not git metadata" },

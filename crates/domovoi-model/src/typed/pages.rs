@@ -110,6 +110,24 @@ pub struct ScheduledTask {
     /// Why the task cannot run whatever `enabled` says, such as a managed policy refusing webhooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by_policy: Option<String>,
+    /// The bot the task is an automation of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    /// A shell command run before an unattended run: it starts only when this exits 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precheck_command: Option<String>,
+    /// 60 seconds when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precheck_timeout_secs: Option<u64>,
+    /// How late a fixed time or cron run may still start; 10 minutes when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_run_grace_minutes: Option<u64>,
+    /// A bot's task goes to its chat when this is left out, any other to its thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results_to: Option<ScheduledTaskResultsTo>,
+    /// A person let its runs use their claude.ai plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub may_use_plan: Option<bool>,
 }
 
 string_enum! {
@@ -143,6 +161,8 @@ pub enum ScheduledTaskSchedule {
     FixedTime(FixedTimeSchedule),
     Once(OnceSchedule),
     Webhook(WebhookSchedule),
+    Cron(CronSchedule),
+    Event(EventSchedule),
     #[serde(untagged)]
     Other(UnknownSchedule),
 }
@@ -153,6 +173,8 @@ tagged_union_deserialize! {
         "fixed_time" => FixedTime,
         "once" => Once,
         "webhook" => Webhook,
+        "cron" => Cron,
+        "event" => Event,
         _ => Other,
     }
 }
@@ -165,8 +187,34 @@ impl ScheduledTaskSchedule {
             Self::FixedTime(_) => "fixed_time",
             Self::Once(_) => "once",
             Self::Webhook(_) => "webhook",
+            Self::Cron(_) => "cron",
+            Self::Event(_) => "event",
             Self::Other(unknown) => unknown.tag(),
         }
+    }
+}
+
+/// A task that runs when something happens in its project.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventSchedule {
+    /// `pr`: its repository's pull requests.
+    pub source: String,
+    /// Which of the source's events, such as `ci_failed`.
+    pub events: Vec<String>,
+    /// All must pass, on paths such as `body.title`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<WebhookFilter>,
+}
+
+string_enum! {
+    /// Where what a task's run says goes.
+    ScheduledTaskResultsTo {
+        Thread = "thread",
+        BotChat = "bot_chat",
+        /// Run history only: no notification, nothing unread.
+        None = "none",
+        OwnerInbox = "owner_inbox",
     }
 }
 
@@ -177,7 +225,7 @@ pub struct IntervalSchedule {
     pub every_ms: u64,
 }
 
-/// A schedule that runs at a time of day, in the server's zone.
+/// A schedule that runs at a time of day, in its zone or the server's.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FixedTimeSchedule {
@@ -186,6 +234,21 @@ pub struct FixedTimeSchedule {
     /// The weekdays it runs on, 0 for Sunday to 6 for Saturday; every day when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weekdays: Option<Vec<u64>>,
+    /// The IANA zone the time is read in, such as `Europe/Warsaw`; the server's when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
+}
+
+/// A schedule that runs when a five-field cron expression matches
+/// (`minute hour day-of-month month day-of-week`), in its zone or the server's.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CronSchedule {
+    /// Such as `0 7 * * mon-fri`.
+    pub expression: String,
+    /// The IANA zone the expression is read in; the server's when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
 }
 
 /// A schedule that runs once.
@@ -266,6 +329,8 @@ pub enum WebhookFilter {
     StartsWith(WebhookTextFilter),
     In(WebhookListFilter),
     Exists(WebhookPresenceFilter),
+    Contains(WebhookTextFilter),
+    NotExists(WebhookPresenceFilter),
     #[serde(untagged)]
     Other(UnknownWebhookFilter),
 }
@@ -277,6 +342,8 @@ tagged_union_deserialize! {
         "startsWith" => StartsWith,
         "in" => In,
         "exists" => Exists,
+        "contains" => Contains,
+        "notExists" => NotExists,
         _ => Other,
     }
 }

@@ -6,7 +6,7 @@ import SwiftUI
 enum MacSidebarEntry: Identifiable {
     case searchHit(index: Int, hit: SearchHitView, row: ThreadRowView?)
     case terminalAttention(TerminalDetailView)
-    case sectionHeader(title: String, kind: String, count: UInt32, expanded: Bool, isStatic: Bool)
+    case sectionHeader(title: String, kind: String, count: UInt32, expanded: Bool, isStatic: Bool, topGap: Bool = false)
     case projectHeader(SidebarProjectView)
     case thread(row: ThreadRowView, showsProject: Bool, sectionKind: String?, dimmed: Bool, tag: String)
     case utilityRow(id: String, title: String, slotWidth: CGFloat, count: UInt32?, expanded: Bool?, action: MacSidebarUtilityAction)
@@ -15,21 +15,21 @@ enum MacSidebarEntry: Identifiable {
         switch self {
         case .searchHit(let index, let hit, _): return "hit:\(index):\(hit.threadId)"
         case .terminalAttention(let terminal): return "term:\(terminal.instanceId)"
-        case .sectionHeader(_, let kind, _, _, let isStatic): return isStatic ? "static-sec:\(kind)" : "sec:\(kind)"
+        case .sectionHeader(_, let kind, _, _, let isStatic, _): return isStatic ? "static-sec:\(kind)" : "sec:\(kind)"
         case .projectHeader(let project): return "proj:\(project.id)"
-        case .thread(_, _, _, _, let tag): return "thr:\(tag)"
+        case .thread(_, _, let sectionKind, _, let tag): return "thr:\(sectionKind ?? "proj"):\(tag)"
         case .utilityRow(let id, _, _, _, _, _): return "util:\(id)"
         }
     }
 
     var rowHeight: CGFloat {
         switch self {
-        case .sectionHeader: return 26
-        case .projectHeader: return 28
-        case .searchHit: return 46
-        case .terminalAttention: return 50
-        case .utilityRow: return 24
-        case .thread: return 40
+        case .sectionHeader(_, _, _, _, _, let topGap): return topGap ? 32 : 26
+        case .projectHeader: return 30
+        case .searchHit: return 54
+        case .terminalAttention: return 46
+        case .utilityRow: return 26
+        case .thread: return 44
         }
     }
 
@@ -68,6 +68,7 @@ enum MacSidebarEntry: Identifiable {
             h.combine(hit.title)
             h.combine(hit.projectTitle)
             h.combine(hit.snippet)
+            h.combine(hit.hitLook)
             h.combine(row?.status)
             h.combine(row?.unread)
             h.combine(row?.projectIcon.imageUrl)
@@ -82,13 +83,15 @@ enum MacSidebarEntry: Identifiable {
             h.combine(t.reportedCwd)
             h.combine(t.cwd)
             h.combine(t.agentThreadId)
-        case .sectionHeader(let title, let kind, let count, let expanded, _):
+        case .sectionHeader(let title, let kind, let count, let expanded, _, let topGap):
             h.combine(title)
             h.combine(kind)
             h.combine(count)
             h.combine(expanded)
+            h.combine(topGap)
         case .projectHeader(let p):
             h.combine(p.title)
+            h.combine(p.tags)
             h.combine(p.expanded)
             h.combine(p.pinned)
             h.combine(p.hidden)
@@ -107,6 +110,7 @@ enum MacSidebarEntry: Identifiable {
             h.combine(sectionKind)
             h.combine(dimmed)
             h.combine(r.title)
+            h.combine(r.tags)
             h.combine(r.projectTitle)
             h.combine(r.modelLabel)
             h.combine(r.branch)
@@ -128,6 +132,7 @@ enum MacSidebarEntry: Identifiable {
             h.combine(r.waitingChildCount)
             h.combine(r.scheduledTaskCount)
             h.combine(r.scheduledActive)
+            h.combine(r.bot)
             h.combine(r.inWorktree)
             h.combine(r.issueBadge)
             h.combine(r.pullRequest)
@@ -153,6 +158,9 @@ enum MacSidebarUtilityAction {
     case showAllInSection(String)
     case showAllThreads(String)
     case toggleEarlier(String)
+    case showAllSearchResults
+    /// A line of text, not a button.
+    case nothing
 }
 
 // MARK: - Helpers
@@ -182,6 +190,21 @@ private func projectBackgroundNSColor(_ key: String) -> NSColor {
     }
 }
 
+/// `text` with a dot in each tag's colour after it, named unless `names` is off.
+private func tagged(_ text: String, tags: [TagRefView], font: NSFont, color: NSColor, names: Bool = true) -> NSAttributedString {
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineBreakMode = .byTruncatingTail
+    let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]
+    let out = NSMutableAttributedString(string: text, attributes: base)
+    for tag in tags {
+        var dot = base
+        dot[.foregroundColor] = NSColor(tagHexColor(tag.color))
+        out.append(NSAttributedString(string: out.length == 0 ? "●" : "  ●", attributes: dot))
+        if names { out.append(NSAttributedString(string: " \(tag.name)", attributes: base)) }
+    }
+    return out
+}
+
 private func statusNSColor(_ status: String) -> NSColor {
     switch status {
     case "approval": return .systemOrange
@@ -193,11 +216,23 @@ private func statusNSColor(_ status: String) -> NSColor {
 private func sectionNSColor(_ kind: String) -> NSColor {
     switch kind {
     case "inbox": return .controlAccentColor
+    case "bots": return .systemTeal
+    case "plan-ready": return .systemPurple
     case "running": return .systemGreen
     case "inactive": return .systemIndigo
     case "snoozed": return .systemPurple
     case "needs-you": return .systemOrange
     default: return .secondaryLabelColor
+    }
+}
+
+private func sectionBadgeNSColor(_ kind: String) -> NSColor? {
+    switch kind {
+    case "needs-you": return .systemOrange
+    case "plan-ready": return .systemPurple
+    case "running": return .systemGreen
+    case "inbox": return .controlAccentColor
+    default: return nil
     }
 }
 
@@ -235,6 +270,12 @@ private func makeSymbolImage(_ name: String, size: CGFloat, weight: NSFont.Weigh
     }
     img.isTemplate = (color == nil)
     return img
+}
+
+private func singleLineSize(of field: NSTextField) -> CGSize {
+    guard let cell = field.cell else { return field.fittingSize }
+    let raw = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude))
+    return CGSize(width: ceil(raw.width), height: ceil(raw.height))
 }
 
 private func makeLabel(_ text: String = "", size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor = .labelColor) -> NSTextField {
@@ -303,27 +344,33 @@ final class SidebarCapsuleView: NSView {
             hasIcon = false
         }
         layer?.backgroundColor = background.cgColor
+        invalidateIntrinsicContentSize()
         needsLayout = true
     }
 
+    override var intrinsicContentSize: NSSize { preferredSize }
+
     var preferredSize: CGSize {
-        let textSize = label.intrinsicContentSize
+        let textSize = singleLineSize(of: label)
+        let insets = label.alignmentRectInsets
+        let textVisualW = max(0, textSize.width - insets.left - insets.right)
         let iconW: CGFloat = hasIcon ? (label.font?.pointSize ?? 10) + spacing : 0
         let h = max(textSize.height, hasIcon ? (label.font?.pointSize ?? 10) : 0) + verticalPad * 2
-        return CGSize(width: ceil(textSize.width + iconW + horizontalPad * 2), height: ceil(h))
+        return CGSize(width: ceil(textVisualW + iconW + horizontalPad * 2), height: ceil(h))
     }
 
     override func layout() {
         super.layout()
         layer?.cornerRadius = bounds.height / 2
-        let textSize = label.intrinsicContentSize
+        let textSize = singleLineSize(of: label)
+        let insets = label.alignmentRectInsets
         var x = horizontalPad
         if hasIcon {
             let iconSide = min(bounds.height - verticalPad * 2, label.font?.pointSize ?? 10)
             iconView.frame = NSRect(x: x, y: (bounds.height - iconSide) / 2, width: iconSide, height: iconSide)
             x += iconSide + spacing
         }
-        label.frame = NSRect(x: x, y: (bounds.height - textSize.height) / 2, width: ceil(textSize.width), height: ceil(textSize.height))
+        label.frame = NSRect(x: x - insets.left, y: (bounds.height - textSize.height) / 2, width: textSize.width, height: textSize.height)
     }
 }
 
@@ -358,6 +405,26 @@ final class MacProjectIconView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("built in code") }
+
+    /// A bot's picture, in the place of a project's icon.
+    func configure(look: CompanionLook, paused: Bool, size: CGFloat) {
+        iconSide = size
+        tile.frame = NSRect(x: 0, y: 0, width: size, height: size)
+        tile.layer?.cornerRadius = 0
+        tile.layer?.masksToBounds = false
+        tile.layer?.backgroundColor = NSColor.clear.cgColor
+        imageView.image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            let dark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let pose = CompanionPose.pose(mood: paused ? .offline : .idle, time: 0, look: look, seed: 0, still: true)
+            CompanionPainter(look: look, dark: dark).draw(in: context, size: rect.size, pose: pose)
+            return true
+        }
+        imageView.frame = tile.bounds
+        imageView.isHidden = false
+        glyphImageView.isHidden = true
+        glyphLabel.isHidden = true
+    }
 
     func configure(icon: ProjectIconView, size: CGFloat) {
         iconSide = size
@@ -459,6 +526,16 @@ final class MacStatusSlotView: NSView {
         }
     }
 
+    func configurePlanReady(selected: Bool, slotSize: CGFloat) {
+        setSpinning(false)
+        frame.size = NSSize(width: slotSize, height: slotSize)
+        dotView.isHidden = true
+        symbolView.image = makeSymbolImage("list.bullet.clipboard.fill", size: max(8, slotSize * 0.62), weight: .semibold)
+        symbolView.contentTintColor = selected ? .white : .systemPurple
+        symbolView.frame = NSRect(x: 0, y: 0, width: slotSize, height: slotSize)
+        symbolView.isHidden = false
+    }
+
     func configure(status: String, unread: Bool, selected: Bool, quietIdleDot: Bool, slotSize: CGFloat) {
         frame.size = NSSize(width: slotSize, height: slotSize)
         if status == "working" {
@@ -517,13 +594,25 @@ final class MacSidebarSectionHeaderCell: NSTableCellView {
     private let spinner = NSProgressIndicator()
     private let titleLabel = makeLabel(size: 12, weight: .semibold, color: .secondaryLabelColor)
     private let countBadge = SidebarCapsuleView()
+    private let addButton = NSButton()
     private var onToggle: (() -> Void)?
+    private var onAdd: (() -> Void)?
+    private var hasTopGap = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         chevron.imageScaling = .scaleProportionallyDown
         chevron.contentTintColor = .tertiaryLabelColor
         addSubview(chevron)
+
+        addButton.isBordered = false
+        addButton.image = makeSymbolImage("plus", size: 12, weight: .medium)
+        addButton.contentTintColor = .secondaryLabelColor
+        addButton.toolTip = "New Bot"
+        addButton.setAccessibilityLabel("New Bot")
+        addButton.target = self
+        addButton.action = #selector(handleAdd)
+        addSubview(addButton)
 
         glyph.imageScaling = .scaleProportionallyDown
         addSubview(glyph)
@@ -542,8 +631,11 @@ final class MacSidebarSectionHeaderCell: NSTableCellView {
 
     required init?(coder: NSCoder) { fatalError("built in code") }
 
-    func configure(title: String, kind: String, count: UInt32, expanded: Bool, onToggle: @escaping () -> Void) {
+    func configure(title: String, kind: String, count: UInt32, expanded: Bool, topGap: Bool = false, onAdd: (() -> Void)? = nil, onToggle: @escaping () -> Void) {
         self.onToggle = onToggle
+        self.onAdd = onAdd
+        self.hasTopGap = topGap
+        addButton.isHidden = onAdd == nil
         chevron.image = makeSymbolImage(expanded ? "chevron.down" : "chevron.right", size: 9, weight: .bold)
         titleLabel.stringValue = title
         if kind == "running", count > 0 {
@@ -556,13 +648,14 @@ final class MacSidebarSectionHeaderCell: NSTableCellView {
             glyph.isHidden = false
         }
         if count > 0 {
+            let tint = sectionBadgeNSColor(kind)
             countBadge.configure(
                 text: "\(count)",
                 fontSize: 10,
-                weight: .medium,
+                weight: .semibold,
                 monospacedDigits: true,
-                foreground: .secondaryLabelColor,
-                background: NSColor.labelColor.withAlphaComponent(0.08),
+                foreground: tint ?? .secondaryLabelColor,
+                background: tint?.withAlphaComponent(0.14) ?? NSColor.labelColor.withAlphaComponent(0.08),
                 hPad: 6,
                 vPad: 1.5
             )
@@ -577,13 +670,19 @@ final class MacSidebarSectionHeaderCell: NSTableCellView {
 
     override func layout() {
         super.layout()
-        let x0: CGFloat = 10
-        let midY = (bounds.height - 2) / 2
+        let x0: CGFloat = ThreadListMetrics.rowHorizontalInset
+        let topPad: CGFloat = hasTopGap ? ThreadListMetrics.sectionTopGap : 0
+        let midY = (bounds.height - topPad) / 2
         chevron.frame = NSRect(x: x0, y: midY - 5, width: ThreadListMetrics.chevronWidth, height: 10)
         let glyphX = x0 + ThreadListMetrics.chevronWidth + ThreadListMetrics.headerGap
         glyph.frame = NSRect(x: glyphX, y: midY - 7, width: ThreadListMetrics.sectionHeaderIcon, height: 14)
         spinner.frame = NSRect(x: glyphX + 2, y: midY - 6, width: 12, height: 12)
-        var rightX = bounds.width - 10
+        var rightX = bounds.width - ThreadListMetrics.rowHorizontalInset
+        if !addButton.isHidden {
+            let side: CGFloat = 20
+            addButton.frame = NSRect(x: rightX - side + 4, y: midY - side / 2, width: side, height: side)
+            rightX -= side
+        }
         if !countBadge.isHidden {
             let cs = countBadge.preferredSize
             countBadge.frame = NSRect(x: rightX - cs.width, y: midY - cs.height / 2, width: cs.width, height: cs.height)
@@ -595,6 +694,7 @@ final class MacSidebarSectionHeaderCell: NSTableCellView {
     }
 
     @objc private func handleClick() { onToggle?() }
+    @objc private func handleAdd() { onAdd?() }
 }
 
 // MARK: - Project Header Cell
@@ -684,7 +784,8 @@ final class MacSidebarProjectHeaderCell: NSTableCellView {
 
         chevron.image = makeSymbolImage(project.expanded ? "chevron.down" : "chevron.right", size: 9, weight: .bold)
         iconTile.configure(icon: project.icon, size: ThreadListMetrics.projectHeaderIcon)
-        titleLabel.stringValue = project.title
+        titleLabel.attributedStringValue = tagged(
+            project.title, tags: project.tags, font: titleLabel.font ?? .systemFont(ofSize: 11), color: titleLabel.textColor ?? .labelColor, names: false)
         titleLabel.alphaValue = project.hidden ? 0.55 : 1.0
         iconTile.alphaValue = project.hidden ? 0.55 : 1.0
         toolTip = project.hidden ? "\(project.workspaceRoot) (Hidden)" : project.workspaceRoot
@@ -757,13 +858,13 @@ final class MacSidebarProjectHeaderCell: NSTableCellView {
 
     override func layout() {
         super.layout()
-        let x0: CGFloat = 10
-        let midY = (bounds.height - 2) / 2
+        let x0: CGFloat = ThreadListMetrics.rowHorizontalInset
+        let midY = bounds.height / 2
         chevron.frame = NSRect(x: x0, y: midY - 5, width: ThreadListMetrics.chevronWidth, height: 10)
         let iconX = x0 + ThreadListMetrics.chevronWidth + ThreadListMetrics.headerGap
         iconTile.frame = NSRect(x: iconX, y: midY - ThreadListMetrics.projectHeaderIcon / 2, width: ThreadListMetrics.projectHeaderIcon, height: ThreadListMetrics.projectHeaderIcon)
 
-        var rightX = bounds.width - 10
+        var rightX = bounds.width - ThreadListMetrics.rowHorizontalInset
         let slotW: CGFloat = max(countBadge.isHidden && (project?.displayCount ?? 0) == 0 ? 0 : countBadge.preferredSize.width, 22)
         if !countBadge.isHidden {
             let cs = countBadge.preferredSize
@@ -788,7 +889,7 @@ final class MacSidebarProjectHeaderCell: NSTableCellView {
         let pinW: CGFloat = pinIcon.isHidden ? 0 : 14
         let hiddenW: CGFloat = hiddenIcon.isHidden ? 0 : 14
         let avail = max(10, rightX - titleX - pinW - hiddenW)
-        let naturalTitleW = ceil(titleLabel.intrinsicContentSize.width)
+        let naturalTitleW = singleLineSize(of: titleLabel).width
         let titleW = min(avail, naturalTitleW)
         titleLabel.frame = NSRect(x: titleX, y: midY - th / 2, width: titleW, height: th)
         var badgeX = titleX + titleW + Space.xs
@@ -821,14 +922,16 @@ final class MacSidebarThreadRowCell: NSTableCellView {
     private let statusBadge = MacStatusSlotView()
     private let statusSlot = MacProjectStatusSlotContainer()
     private let titleLabel = makeLabel(size: 13, weight: .regular, color: .labelColor)
-    private let timeLabel = makeLabel(size: 10, weight: .regular, color: .secondaryLabelColor)
+    private let timeLabel = makeLabel(size: 10.5, weight: .regular, color: .secondaryLabelColor)
     private let planningPill = SidebarCapsuleView()
-    private let subtitleLabel = makeLabel(size: 10, weight: .regular, color: .secondaryLabelColor)
+    private let subtitleLabel = makeLabel(size: 11, weight: .regular, color: .secondaryLabelColor)
     private let trailingStack = NSStackView()
 
     private var boundThread: ThreadRowView?
     private var menuProvider: ((ThreadRowView) -> NSMenu)?
     private var showsProject = false
+    private var isBesideBot: Bool { boundThread?.bot?.besideChat == true }
+    private var showsAvatar: Bool { showsProject && !isBesideBot }
     private var isAccentSelected = false
     private var hasPlanningPill = false
     private var hasTime = false
@@ -892,10 +995,14 @@ final class MacSidebarThreadRowCell: NSTableCellView {
             selectionPill.isHidden = true
         }
 
-        if showsProject {
+        if showsAvatar {
             statusSlot.isHidden = true
             avatarTile.isHidden = false
-            avatarTile.configure(icon: thread.projectIcon, size: ThreadListMetrics.avatar)
+            if let bot = thread.bot {
+                avatarTile.configure(look: bot.botLook, paused: bot.botPaused, size: ThreadListMetrics.avatar)
+            } else {
+                avatarTile.configure(icon: thread.projectIcon, size: ThreadListMetrics.avatar)
+            }
             unreadBadge.isHidden = !thread.unread
             if thread.unread {
                 unreadBadge.layer?.backgroundColor = (accentSelected ? NSColor.white : .controlAccentColor).cgColor
@@ -904,6 +1011,12 @@ final class MacSidebarThreadRowCell: NSTableCellView {
             if StatusStyle.symbol(thread.status) != nil {
                 let badgeSide = max(12, ThreadListMetrics.avatar * 0.52)
                 statusBadge.configure(status: thread.status, unread: false, selected: accentSelected, quietIdleDot: false, slotSize: badgeSide)
+                statusBadge.layer?.backgroundColor = (accentSelected ? NSColor.controlAccentColor : NSColor.windowBackgroundColor).cgColor
+                statusBadge.layer?.cornerRadius = badgeSide / 2
+                statusBadge.isHidden = false
+            } else if thread.planReady, sectionKind != "plan-ready" {
+                let badgeSide = max(12, ThreadListMetrics.avatar * 0.52)
+                statusBadge.configurePlanReady(selected: accentSelected, slotSize: badgeSide)
                 statusBadge.layer?.backgroundColor = (accentSelected ? NSColor.controlAccentColor : NSColor.windowBackgroundColor).cgColor
                 statusBadge.layer?.cornerRadius = badgeSide / 2
                 statusBadge.isHidden = false
@@ -924,18 +1037,21 @@ final class MacSidebarThreadRowCell: NSTableCellView {
         titleLabel.textColor = (dimmed && !accentSelected) ? titleColor.withAlphaComponent(0.78) : titleColor
 
         let label = thread.displayStatusLabel(inSection: sectionKind)
+        let showPlanPill = thread.isPlanning || (thread.isPlanReadyLabel && sectionKind != "plan-ready")
+        let showCautionPill = thread.isNeedsChildInput
         hasTime = !label.isEmpty
-        hasPlanningPill = hasTime && thread.isPlanning
+        hasPlanningPill = hasTime && (showPlanPill || showCautionPill)
         if hasPlanningPill {
             timeLabel.isHidden = true
             planningPill.isHidden = false
+            let pillColor: NSColor = showCautionPill ? .systemOrange : .systemPurple
             planningPill.configure(
                 text: label,
                 fontSize: 10,
-                weight: .medium,
+                weight: .semibold,
                 monospacedDigits: true,
-                foreground: accentSelected ? .white : .systemPurple,
-                background: accentSelected ? NSColor.white.withAlphaComponent(0.22) : NSColor.systemPurple.withAlphaComponent(0.15),
+                foreground: accentSelected ? .white : pillColor,
+                background: accentSelected ? NSColor.white.withAlphaComponent(0.22) : pillColor.withAlphaComponent(0.15),
                 hPad: 6,
                 vPad: 1.5
             )
@@ -943,11 +1059,15 @@ final class MacSidebarThreadRowCell: NSTableCellView {
             planningPill.isHidden = true
             timeLabel.isHidden = false
             timeLabel.stringValue = label
-            timeLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+            timeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: thread.statusLabel.isEmpty ? .regular : .medium)
             if accentSelected {
                 timeLabel.textColor = thread.statusLabel.isEmpty ? NSColor.white.withAlphaComponent(0.75) : .white
             } else if thread.statusLabel.isEmpty {
-                timeLabel.textColor = NSColor.secondaryLabelColor.withAlphaComponent(0.7)
+                timeLabel.textColor = NSColor.secondaryLabelColor.withAlphaComponent(0.72)
+            } else if thread.isPlanReadyLabel {
+                timeLabel.textColor = .systemPurple
+            } else if thread.isNeedsChildInput {
+                timeLabel.textColor = .systemOrange
             } else {
                 timeLabel.textColor = statusNSColor(thread.status)
             }
@@ -957,8 +1077,10 @@ final class MacSidebarThreadRowCell: NSTableCellView {
         }
 
         let subtitle = thread.subtitle(showsProject: showsProject)
-        subtitleLabel.stringValue = subtitle
-        subtitleLabel.textColor = accentSelected ? NSColor.white.withAlphaComponent(0.8) : .secondaryLabelColor
+        let subtitleColor = accentSelected ? NSColor.white.withAlphaComponent(0.8) : thread.bot?.hasFailed == true ? .systemRed : .secondaryLabelColor
+        subtitleLabel.textColor = subtitleColor
+        subtitleLabel.attributedStringValue = tagged(
+            subtitle, tags: thread.tags, font: .systemFont(ofSize: 11), color: subtitleColor)
 
         rebuildBadgesIfNeeded(thread: thread, selected: accentSelected)
 
@@ -1024,10 +1146,15 @@ final class MacSidebarThreadRowCell: NSTableCellView {
             c.setFrameSize(c.preferredSize)
             trailingStack.addArrangedSubview(c)
         }
-        if thread.scheduledTaskCount > 0 {
-            addIcon("calendar.badge.clock", color: selected ? NSColor.white.withAlphaComponent(0.9) : (thread.scheduledActive ? .controlAccentColor : .secondaryLabelColor), tip: "Scheduled task")
+        if thread.scheduledTaskCount > 1 {
+            let c = SidebarCapsuleView()
+            c.configure(text: "\(thread.scheduledTaskCount)", symbol: "calendar.badge.clock", fontSize: 9.5, monospacedDigits: true, foreground: selected ? NSColor.white.withAlphaComponent(0.9) : (thread.scheduledActive ? .controlAccentColor : .secondaryLabelColor), background: .clear, hPad: 1, vPad: 0)
+            c.setFrameSize(c.preferredSize)
+            trailingStack.addArrangedSubview(c)
+        } else if thread.scheduledTaskCount == 1 {
+            addIcon("calendar.badge.clock", color: selected ? NSColor.white.withAlphaComponent(0.9) : (thread.scheduledActive ? .controlAccentColor : .secondaryLabelColor), tip: thread.scheduledActive ? "Scheduled task active on this thread" : "Scheduled task paused on this thread")
         }
-        if thread.inWorktree { addIcon("square.stack.3d.up", color: quiet, tip: "In its own worktree") }
+        if thread.inWorktree { addIcon("square.stack.3d.up", color: quiet, tip: thread.worktreeTooltip ?? "In its own worktree") }
         if thread.planReady, thread.statusLabel != "Plan ready" {
             addIcon("list.bullet.clipboard", color: selected ? .white : .systemPurple, tip: "Plan ready")
         }
@@ -1090,11 +1217,12 @@ final class MacSidebarThreadRowCell: NSTableCellView {
 
     override func layout() {
         super.layout()
-        selectionPill.frame = bounds.insetBy(dx: 8, dy: 1)
+        selectionPill.frame = bounds.insetBy(dx: 6, dy: 2)
 
-        let leadingX: CGFloat = 14
+        // A bot's run stands under the bot's name.
+        let leadingX: CGFloat = isBesideBot ? ThreadListMetrics.rowHorizontalInset + ThreadListMetrics.avatar + ThreadListMetrics.leadingGap : ThreadListMetrics.rowHorizontalInset
         let contentLeading: CGFloat
-        if showsProject {
+        if showsAvatar {
             let av = ThreadListMetrics.avatar
             let avY = (bounds.height - av) / 2
             avatarTile.frame = NSRect(x: leadingX, y: avY, width: av, height: av)
@@ -1108,18 +1236,25 @@ final class MacSidebarThreadRowCell: NSTableCellView {
             }
             contentLeading = leadingX + av + ThreadListMetrics.leadingGap
         } else {
-            let slot = ThreadListMetrics.projectStatusSlot
-            let topLineY = bounds.height - 6 - slot
-            statusSlot.frame = NSRect(x: leadingX, y: topLineY, width: slot, height: slot)
-            contentLeading = leadingX + slot + ThreadListMetrics.leadingGap
+            contentLeading = leadingX + ThreadListMetrics.projectStatusSlot + ThreadListMetrics.leadingGap
         }
 
-        let rightEdge = bounds.width - 14
+        let rightEdge = bounds.width - ThreadListMetrics.rowHorizontalInset
         let titleSize = titleLabel.intrinsicContentSize
         let subSize = subtitleLabel.intrinsicContentSize
-        let totalTextH = ceil(titleSize.height) + ThreadListMetrics.titleMetaGap + ceil(subSize.height)
+        let hasSubtitle = !subtitleLabel.stringValue.isEmpty
+        let hasBadges = !trailingStack.arrangedSubviews.isEmpty
+        let totalTextH: CGFloat = (hasSubtitle || hasBadges)
+            ? ceil(titleSize.height) + ThreadListMetrics.titleMetaGap + ceil(subSize.height)
+            : ceil(titleSize.height)
         let blockBottomY = floor((bounds.height - totalTextH) / 2)
-        let titleY = blockBottomY + ceil(subSize.height) + ThreadListMetrics.titleMetaGap
+        let titleY = (hasSubtitle || hasBadges) ? blockBottomY + ceil(subSize.height) + ThreadListMetrics.titleMetaGap : blockBottomY
+
+        if !showsAvatar {
+            let slot = ThreadListMetrics.projectStatusSlot
+            let slotY = titleY + (ceil(titleSize.height) - slot) / 2
+            statusSlot.frame = NSRect(x: leadingX, y: slotY, width: slot, height: slot)
+        }
 
         var titleRight = rightEdge
         if hasPlanningPill {
@@ -1127,13 +1262,22 @@ final class MacSidebarThreadRowCell: NSTableCellView {
             planningPill.frame = NSRect(x: rightEdge - ps.width, y: titleY + (ceil(titleSize.height) - ps.height) / 2, width: ps.width, height: ps.height)
             titleRight -= ps.width + Space.xs
         } else if hasTime {
-            let ts = timeLabel.intrinsicContentSize
-            timeLabel.frame = NSRect(x: rightEdge - ceil(ts.width), y: titleY + 1, width: ceil(ts.width), height: ceil(ts.height))
-            titleRight -= ceil(ts.width) + Space.xs
+            let ts = singleLineSize(of: timeLabel)
+            let rightInset = timeLabel.alignmentRectInsets.right
+            timeLabel.frame = NSRect(
+                x: rightEdge - ts.width + rightInset,
+                y: titleY + (ceil(titleSize.height) - ts.height) / 2,
+                width: ts.width,
+                height: ts.height
+            )
+            titleRight -= max(0, ts.width - rightInset) + Space.xs
         }
         titleLabel.frame = NSRect(x: contentLeading, y: titleY, width: max(10, titleRight - contentLeading), height: ceil(titleSize.height))
 
-        let badgesW = trailingStack.arrangedSubviews.isEmpty ? 0 : ceil(trailingStack.fittingSize.width)
+        let availRowW = max(20, rightEdge - contentLeading)
+        let rawBadgesW = hasBadges ? ceil(trailingStack.fittingSize.width) : 0
+        let maxBadgesW = hasSubtitle ? max(40, availRowW - 72) : availRowW
+        let badgesW = min(rawBadgesW, maxBadgesW)
         let badgesH = max(12, ceil(subSize.height))
         if badgesW > 0 {
             trailingStack.frame = NSRect(x: rightEdge - badgesW, y: blockBottomY, width: badgesW, height: badgesH)
@@ -1196,7 +1340,11 @@ final class MacSidebarSearchHitCell: NSTableCellView {
         } else {
             selectionPill.isHidden = true
         }
-        if let row {
+        if let look = hit.hitLook {
+            searchIcon.isHidden = true
+            avatar.isHidden = false
+            avatar.configure(look: look, paused: false, size: ThreadListMetrics.avatar)
+        } else if let row {
             searchIcon.isHidden = true
             avatar.isHidden = false
             avatar.configure(icon: row.projectIcon, size: ThreadListMetrics.avatar)
@@ -1328,19 +1476,22 @@ final class MacSidebarUtilityRowCell: NSTableCellView {
 final class MacSidebarTerminalAttentionCell: NSTableCellView {
     static let reuseId = NSUserInterfaceItemIdentifier("MacSidebar.TerminalAttention")
 
+    private let iconView = NSImageView()
     private let titleLabel = makeLabel(size: 13, weight: .regular, color: .labelColor)
     private let statusLabel = makeLabel(size: 11, weight: .regular, color: .secondaryLabelColor)
-    private let placeLabel = makeLabel(size: 10, weight: .regular, color: .tertiaryLabelColor)
     private let convoButton = NSButton()
     private var onOpen: (() -> Void)?
     private var onOpenConversation: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        iconView.image = makeSymbolImage("terminal", size: 12, weight: .medium)
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.contentTintColor = .secondaryLabelColor
+        addSubview(iconView)
         addSubview(titleLabel)
+        statusLabel.lineBreakMode = .byTruncatingMiddle
         addSubview(statusLabel)
-        placeLabel.lineBreakMode = .byTruncatingHead
-        addSubview(placeLabel)
 
         convoButton.isBordered = false
         convoButton.image = makeSymbolImage("bubble.left", size: 13, weight: .medium)
@@ -1371,28 +1522,36 @@ final class MacSidebarTerminalAttentionCell: NSTableCellView {
         case "finished": "Finished"
         default: "Working"
         }
-        statusLabel.stringValue = status
+        iconView.contentTintColor = switch terminal.agent?.activity {
+        case "needsInput": .systemOrange
+        case "finished": .controlAccentColor
+        default: .systemGreen
+        }
         let path = terminal.reportedCwd ?? terminal.cwd
         let parts = path.split(separator: "/")
-        placeLabel.stringValue = parts.count > 2 ? "…/" + parts.suffix(2).joined(separator: "/") : path
+        let place = parts.count > 2 ? "…/" + parts.suffix(2).joined(separator: "/") : path
+        statusLabel.stringValue = place.isEmpty ? status : "\(status) · \(place)"
         needsLayout = true
     }
 
     override func layout() {
         super.layout()
-        let x0: CGFloat = 14
-        var rightX = bounds.width - 14
+        let x0: CGFloat = ThreadListMetrics.rowHorizontalInset
+        let av = ThreadListMetrics.avatar
+        iconView.frame = NSRect(x: x0 + (av - 16) / 2, y: (bounds.height - 16) / 2, width: 16, height: 16)
+        let textX = x0 + av + ThreadListMetrics.leadingGap
+        var rightX = bounds.width - ThreadListMetrics.rowHorizontalInset
         if !convoButton.isHidden {
             convoButton.frame = NSRect(x: rightX - 24, y: (bounds.height - 24) / 2, width: 24, height: 24)
             rightX -= 28
         }
-        let w = max(10, rightX - x0)
-        let ph = ceil(placeLabel.intrinsicContentSize.height)
+        let w = max(10, rightX - textX)
         let sh = ceil(statusLabel.intrinsicContentSize.height)
         let th = ceil(titleLabel.intrinsicContentSize.height)
-        placeLabel.frame = NSRect(x: x0, y: 4, width: w, height: ph)
-        statusLabel.frame = NSRect(x: x0, y: 4 + ph + 1, width: w, height: sh)
-        titleLabel.frame = NSRect(x: x0, y: 4 + ph + sh + 2, width: w, height: th)
+        let totalH = th + ThreadListMetrics.titleMetaGap + sh
+        let bottomY = floor((bounds.height - totalH) / 2)
+        statusLabel.frame = NSRect(x: textX, y: bottomY, width: w, height: sh)
+        titleLabel.frame = NSRect(x: textX, y: bottomY + sh + ThreadListMetrics.titleMetaGap, width: w, height: th)
     }
 
     @objc private func handleOpen(_ recognizer: NSClickGestureRecognizer) {

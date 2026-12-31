@@ -33,6 +33,16 @@ pub struct ThreadShell {
     pub interaction_mode: InteractionMode,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
+    /// True when the worktree was entered by the agent (not created by Domovoi).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_adopted: Option<bool>,
+    /// Weakly detected workspace checkout offered as Switch / Dismiss.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub detected_workspace: Option<Option<super::thread::DetectedWorkspace>>,
     #[serde(
         default,
         deserialize_with = "double_option",
@@ -214,6 +224,9 @@ pub struct ThreadShell {
     pub active_order_key: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
+    /// Ids of the user tags on this thread (`TagDefinition.id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_ids: Option<Vec<String>>,
     #[serde(
         default,
         deserialize_with = "double_option",

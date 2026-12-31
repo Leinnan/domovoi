@@ -161,7 +161,11 @@ fn discover_manifest(
                 continue;
             }
             let p = Path::new(item);
-            let target = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
+            let target = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base.join(p)
+            };
             discover_manifest(&target, scope, depth + 1, seen_manifests, budget, found);
         }
     }
@@ -169,11 +173,18 @@ fn discover_manifest(
         return;
     };
     for entry in entries {
-        let Some(raw_path) = entry["path"].as_str().filter(|s| !s.is_empty() && !s.starts_with('~')) else {
+        let Some(raw_path) = entry["path"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.starts_with('~'))
+        else {
             continue;
         };
         let p = Path::new(raw_path);
-        let dir = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
+        let dir = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base.join(p)
+        };
         let include: Option<Vec<&str>> = entry["include_only"]
             .as_array()
             .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect());
@@ -188,7 +199,9 @@ fn discover_manifest(
         if before < found.len() && (include.is_some() || !exclude.is_empty()) {
             let mut kept = found.split_off(before);
             kept.retain(|s| {
-                let inc = include.as_ref().is_none_or(|list| list.contains(&s.name.as_str()));
+                let inc = include
+                    .as_ref()
+                    .is_none_or(|list| list.contains(&s.name.as_str()));
                 let exc = exclude.contains(&s.name.as_str());
                 inc && !exc
             });
@@ -199,28 +212,25 @@ fn discover_manifest(
 
 /// Discovers skills from installed plugins in `<gemini_home>/config/plugins`,
 /// skipping plugins disabled via `<gemini_home>/config/config.json`.
-fn discover_plugins(
-    gemini_home: &Path,
-    budget: &mut Budget,
-    found: &mut Vec<ServerProviderSkill>,
-) {
+fn discover_plugins(gemini_home: &Path, budget: &mut Budget, found: &mut Vec<ServerProviderSkill>) {
     let config_dir = gemini_home.join("config");
     let plugins_dir = config_dir.join("plugins");
     if !plugins_dir.is_dir() {
         return;
     }
-    let disabled: std::collections::HashSet<String> = std::fs::read_to_string(config_dir.join("config.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| {
-            v["plugins"].as_object().map(|map| {
-                map.iter()
-                    .filter(|(_, val)| val["enabled"] == false)
-                    .map(|(k, _)| k.clone())
-                    .collect()
+    let disabled: std::collections::HashSet<String> =
+        std::fs::read_to_string(config_dir.join("config.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| {
+                v["plugins"].as_object().map(|map| {
+                    map.iter()
+                        .filter(|(_, val)| val["enabled"] == false)
+                        .map(|(k, _)| k.clone())
+                        .collect()
+                })
             })
-        })
-        .unwrap_or_default();
+            .unwrap_or_default();
     let Ok(entries) = std::fs::read_dir(&plugins_dir) else {
         return;
     };
@@ -361,10 +371,8 @@ mod tests {
 
     #[test]
     fn root_skill_md_does_not_hide_children_and_manifests_and_plugins_load() {
-        let dir = std::env::temp_dir().join(format!(
-            "domovoi-ag-skills-ext-{}",
-            crate::util::new_uuid()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("domovoi-ag-skills-ext-{}", crate::util::new_uuid()));
         let (home, project, extra) = (dir.join("home"), dir.join("p"), dir.join("extra"));
         let write_skill = |at: PathBuf, name: &str| {
             std::fs::create_dir_all(&at).unwrap();

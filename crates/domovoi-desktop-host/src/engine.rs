@@ -38,10 +38,10 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 const WS_PONG_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
-const TUNNEL_POLL_INTERVAL: Duration = Duration::from_secs(3);
-/// How often the descriptor of the server on this machine is read again: a
-/// server started after the app is offered within this long.
+const TUNNEL_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often the descriptor of the server on this machine is read again (safety fallback).
 const LOCAL_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// The UI is slower than the core: this many events waiting is a stuck UI, and
 /// later deltas are queued behind them, not dropped.
@@ -241,12 +241,15 @@ fn hello_of(url: &str, port: u16) -> Option<domovoi_rpc::message::Hello> {
     Some(domovoi_rpc::message::Hello {
         protocol: named("protocol")?.parse().ok()?,
         ticket: named("wsTicket")?.to_owned(),
+        bearer: None,
         pack: named("pack").is_some(),
+        capabilities: vec![domovoi_rpc::message::CAP_WINDOWED_ACK.to_owned()],
     })
 }
 
 struct ActiveSocket {
     outbound: mpsc::Sender<String>,
+    probe: Arc<Notify>,
     task: JoinHandle<()>,
 }
 
@@ -290,6 +293,14 @@ struct Engine {
     socket_gen: AtomicU64,
     tunnel: Mutex<Option<ActiveTunnel>>,
     client_endpoint: tokio::sync::OnceCell<ClientEndpoint>,
+    /// Last bound loopback port per remote ticket key, reused across tunnel restarts
+    /// so open WebViews and image URLs stay valid.
+    preferred_ports: Mutex<std::collections::HashMap<String, u16>>,
+    /// Reusable redirect-free client for terminal probes.
+    probe_http: reqwest::Client,
+    /// Cached tunnel bridges for terminal probes on non-active remote servers.
+    probe_bridges:
+        Mutex<std::collections::HashMap<String, (String, Arc<Bridge>, tokio::time::Instant)>>,
     tunnel_gen: AtomicU64,
     /// Numbers the watch of this machine's server: a new one ends the last.
     local_gen: AtomicU64,
@@ -311,6 +322,11 @@ impl Engine {
             .timeout(HTTP_TIMEOUT)
             .build()
             .expect("build reqwest client");
+        let probe_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build probe reqwest client");
         Arc::new(Self {
             core: Core::new(),
             store,
@@ -323,6 +339,9 @@ impl Engine {
             socket_gen: AtomicU64::new(0),
             tunnel: Mutex::new(None),
             client_endpoint: tokio::sync::OnceCell::new(),
+            preferred_ports: Mutex::new(std::collections::HashMap::new()),
+            probe_http,
+            probe_bridges: Mutex::new(std::collections::HashMap::new()),
             tunnel_gen: AtomicU64::new(0),
             local_gen: AtomicU64::new(0),
             focus: Mutex::new(FocusContext {
@@ -495,13 +514,23 @@ impl Engine {
                 let gen_id = self.socket_gen.fetch_add(1, Ordering::AcqRel) + 1;
                 self.close_socket().await;
                 let (outbound_tx, mut outbound_rx) = mpsc::channel::<String>(256);
+                let probe = Arc::new(Notify::new());
+                let task_probe = Arc::clone(&probe);
                 let engine = Arc::clone(self);
                 let trace = self.trace_ws.clone();
                 let task = tokio::spawn(async move {
                     match engine.direct_socket(&url).await {
                         Direct::Opened(reader, writer) => {
                             return engine
-                                .run_direct_socket(req, gen_id, reader, writer, outbound_rx, trace)
+                                .run_direct_socket(
+                                    req,
+                                    gen_id,
+                                    reader,
+                                    writer,
+                                    outbound_rx,
+                                    task_probe,
+                                    trace,
+                                )
                                 .await;
                         }
                         Direct::Refused(reason) => {
@@ -557,9 +586,15 @@ impl Engine {
                     let (mut writer, mut reader) = ws_stream.split();
                     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
                     ping_interval.tick().await;
-                    let mut waiting_pong_since: Option<tokio::time::Instant> = None;
+                    let mut pong_deadline: Option<tokio::time::Instant> = None;
 
                     let close_reason = loop {
+                        let deadline_sleep = async {
+                            match pong_deadline {
+                                Some(at) => tokio::time::sleep_until(at).await,
+                                None => std::future::pending().await,
+                            }
+                        };
                         tokio::select! {
                             biased;
                             maybe_out = outbound_rx.recv() => {
@@ -580,12 +615,21 @@ impl Engine {
                                     }
                                 }
                             }
+                            () = deadline_sleep => {
+                                break "The connection stopped answering.".into();
+                            }
+                            () = task_probe.notified() => {
+                                if pong_deadline.is_none() {
+                                    pong_deadline = Some(tokio::time::Instant::now() + PROBE_TIMEOUT);
+                                }
+                                if let Err(err) = writer.send(WsMessage::Ping(Bytes::new())).await {
+                                    break format!("The connection dropped: {err}");
+                                }
+                            }
                             _ = ping_interval.tick() => {
-                                if let Some(since) = waiting_pong_since
-                                    && since.elapsed() >= WS_PONG_TIMEOUT {
-                                        break "The connection stopped answering.".into();
-                                    }
-                                waiting_pong_since = Some(tokio::time::Instant::now());
+                                if pong_deadline.is_none() {
+                                    pong_deadline = Some(tokio::time::Instant::now() + WS_PONG_TIMEOUT);
+                                }
                                 if let Err(err) = writer.send(WsMessage::Ping(Bytes::new())).await {
                                     break format!("The connection dropped: {err}");
                                 }
@@ -593,7 +637,7 @@ impl Engine {
                             maybe_in = reader.next() => {
                                 match maybe_in {
                                     Some(Ok(WsMessage::Text(text))) => {
-                                        waiting_pong_since = None;
+                                        pong_deadline = None;
                                         let text_str = text.to_string();
                                         if let Some(filter) = trace.as_deref()
                                             && text_str.contains(filter) {
@@ -602,16 +646,16 @@ impl Engine {
                                         engine.resolve(&mut req, SocketEvent::Message { text: text_str });
                                     }
                                     Some(Ok(WsMessage::Binary(bin))) => {
-                                        waiting_pong_since = None;
+                                        pong_deadline = None;
                                         let text_str = String::from_utf8_lossy(&bin).into_owned();
                                         engine.resolve(&mut req, SocketEvent::Message { text: text_str });
                                     }
                                     Some(Ok(WsMessage::Ping(payload))) => {
-                                        waiting_pong_since = None;
+                                        pong_deadline = None;
                                         let _ = writer.send(WsMessage::Pong(payload)).await;
                                     }
                                     Some(Ok(WsMessage::Pong(_))) => {
-                                        waiting_pong_since = None;
+                                        pong_deadline = None;
                                     }
                                     Some(Ok(WsMessage::Close(frame))) => {
                                         let reason = frame
@@ -642,6 +686,7 @@ impl Engine {
                 });
                 *self.socket.lock().await = Some(ActiveSocket {
                     outbound: outbound_tx,
+                    probe,
                     task,
                 });
             }
@@ -708,6 +753,7 @@ impl Engine {
         mut reader: domovoi_remote::frames::FrameReader,
         writer: domovoi_remote::frames::FrameWriter,
         mut outbound_rx: mpsc::Receiver<String>,
+        probe: Arc<Notify>,
         trace: Option<String>,
     ) {
         if self.socket_gen.load(Ordering::Acquire) != gen_id {
@@ -715,7 +761,14 @@ impl Engine {
         }
         self.resolve(&mut req, SocketEvent::Opened);
         let mut writer = Some(writer);
+        let mut pong_deadline: Option<tokio::time::Instant> = None;
         let close_reason: String = loop {
+            let deadline_sleep = async {
+                match pong_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 maybe_out = outbound_rx.recv() => match (maybe_out, writer.as_mut()) {
@@ -736,8 +789,22 @@ impl Engine {
                         break "Closed".into();
                     }
                 },
+                () = deadline_sleep => {
+                    break "The connection stopped answering.".into();
+                }
+                () = probe.notified() => {
+                    if let Some(writer) = writer.as_mut() {
+                        if pong_deadline.is_none() {
+                            pong_deadline = Some(tokio::time::Instant::now() + PROBE_TIMEOUT);
+                        }
+                        if let Err(err) = writer.send(br#"{"_tag":"Ping"}"#).await {
+                            break format!("The connection dropped: {err}");
+                        }
+                    }
+                }
                 frame = reader.next() => match frame {
                     Ok(Some(frame)) => {
+                        pong_deadline = None;
                         // Unpacking megabytes takes milliseconds: not on a thread that serves the app.
                         let unpacked = if frame.len() < domovoi_rpc::packed::PACK_APART_FROM {
                             domovoi_rpc::packed::unpack_bytes(frame)
@@ -801,20 +868,31 @@ impl Engine {
                         return;
                     }
                 };
-                let bridge = match Bridge::start_on(endpoint, parsed_ticket, 0).await {
-                    Ok(b) => Arc::new(b),
-                    Err(err) => {
-                        if self.tunnel_gen.load(Ordering::Acquire) == gen_id {
-                            self.resolve(
-                                &mut req,
-                                TunnelOutput::Failed {
-                                    reason: err.to_string(),
-                                },
-                            );
+                let endpoint_key = parsed_ticket.endpoint_addr().id.to_string();
+                let preferred_port = self
+                    .preferred_ports
+                    .lock()
+                    .await
+                    .get(&endpoint_key)
+                    .copied()
+                    .unwrap_or(0);
+                let bridge =
+                    match Bridge::start_on_prefer_port(endpoint, parsed_ticket, preferred_port)
+                        .await
+                    {
+                        Ok(b) => Arc::new(b),
+                        Err(err) => {
+                            if self.tunnel_gen.load(Ordering::Acquire) == gen_id {
+                                self.resolve(
+                                    &mut req,
+                                    TunnelOutput::Failed {
+                                        reason: err.to_string(),
+                                    },
+                                );
+                            }
+                            return;
                         }
-                        return;
-                    }
-                };
+                    };
                 if self.tunnel_gen.load(Ordering::Acquire) != gen_id {
                     if let Ok(b) = Arc::try_unwrap(bridge) {
                         b.stop().await;
@@ -822,17 +900,13 @@ impl Engine {
                     return;
                 }
                 let port = bridge.port();
+                self.preferred_ports.lock().await.insert(endpoint_key, port);
                 self.resolve(&mut req, TunnelOutput::Started { port });
-                let poll_bridge = Arc::clone(&bridge);
+                let mut status_rx = bridge.subscribe_status();
                 let engine = Arc::clone(self);
                 let poll_task = tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(TUNNEL_POLL_INTERVAL);
                     loop {
-                        interval.tick().await;
-                        if engine.tunnel_gen.load(Ordering::Acquire) != gen_id {
-                            break;
-                        }
-                        let st = poll_bridge.status();
+                        let st = status_rx.borrow().clone();
                         let path = st
                             .path
                             .map(|p| match p {
@@ -851,6 +925,15 @@ impl Engine {
                                 listening: st.listening,
                             },
                         );
+                        if !st.listening {
+                            break;
+                        }
+                        // Wake immediately on status changes, or refresh RTT every few seconds.
+                        let _ =
+                            tokio::time::timeout(TUNNEL_WAIT_TIMEOUT, status_rx.changed()).await;
+                        if engine.tunnel_gen.load(Ordering::Acquire) != gen_id {
+                            break;
+                        }
                     }
                 });
                 *self.tunnel.lock().await = Some(ActiveTunnel { bridge, poll_task });
@@ -864,6 +947,9 @@ impl Engine {
                     .map(|t| Arc::clone(&t.bridge));
                 if let Some(b) = bridge {
                     b.network_change().await;
+                }
+                if let Some(sock) = self.socket.lock().await.as_ref() {
+                    sock.probe.notify_one();
                 }
             }
             TunnelOperation::Stop => {
@@ -1073,35 +1159,56 @@ impl Engine {
         let Some(environment) = environments.iter().find(|saved| saved.id == environment_id) else {
             return TerminalProbe::Unauthorized;
         };
-        let _bridge;
         let url = if let Some(ticket) =
             Some(environment.ticket.as_str()).filter(|ticket| !ticket.is_empty())
         {
-            let Ok(ticket) = domovoi_remote::parse_ticket(ticket) else {
+            let Ok(parsed) = domovoi_remote::parse_ticket(ticket) else {
                 return TerminalProbe::Unavailable;
             };
-            let Ok(endpoint) = self.client_endpoint().await else {
-                return TerminalProbe::Unavailable;
+            let reused = {
+                let mut map = self.probe_bridges.lock().await;
+                let now = tokio::time::Instant::now();
+                map.retain(|_, (_, b, last)| {
+                    b.status().listening && now.duration_since(*last) < Duration::from_secs(300)
+                });
+                map.get_mut(environment_id)
+                    .and_then(|(saved_ticket, b, last)| {
+                        (*saved_ticket == ticket && b.status().listening).then(|| {
+                            *last = now;
+                            Arc::clone(b)
+                        })
+                    })
             };
-            let Ok(remote) = Bridge::start_on(endpoint, ticket, 0).await else {
-                return TerminalProbe::Unavailable;
+            let remote = match reused {
+                Some(bridge) => bridge,
+                None => {
+                    let Ok(endpoint) = self.client_endpoint().await else {
+                        return TerminalProbe::Unavailable;
+                    };
+                    let Ok(bridge) = Bridge::start_on(endpoint, parsed, 0).await else {
+                        return TerminalProbe::Unavailable;
+                    };
+                    let bridge = Arc::new(bridge);
+                    self.probe_bridges.lock().await.insert(
+                        environment_id.to_owned(),
+                        (
+                            ticket.to_owned(),
+                            Arc::clone(&bridge),
+                            tokio::time::Instant::now(),
+                        ),
+                    );
+                    bridge
+                }
             };
-            let port = remote.port();
-            _bridge = remote;
-            format!("http://127.0.0.1:{port}")
+            format!("http://127.0.0.1:{}", remote.port())
         } else {
             let Some(url) = Some(environment.url.as_str()).filter(|url| !url.is_empty()) else {
                 return TerminalProbe::Unavailable;
             };
             url.trim_end_matches('/').to_owned()
         };
-        let Ok(client) = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        else {
-            return TerminalProbe::Unavailable;
-        };
-        let Ok(mut response) = client
+        let Ok(mut response) = self
+            .probe_http
             .get(format!("{url}/api/domovoi/terminals"))
             .bearer_auth(token)
             .send()
@@ -1287,6 +1394,18 @@ pub fn start(
         // Shut down, or every handle is gone: nobody can use the host now.
         engine.close_socket().await;
         engine.stop_tunnel().await;
+        let drained: Vec<_> = engine
+            .probe_bridges
+            .lock()
+            .await
+            .drain()
+            .map(|(_, (_, bridge, _))| bridge)
+            .collect();
+        for bridge in drained {
+            if let Ok(bridge) = Arc::try_unwrap(bridge) {
+                bridge.stop().await;
+            }
+        }
         // Ends the watch of this machine's server at its next look.
         engine.local_gen.fetch_add(1, Ordering::AcqRel);
         render_task.abort();

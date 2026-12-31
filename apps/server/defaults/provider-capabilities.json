@@ -479,8 +479,8 @@
    "canCreateEmptyThread": true,
    "canReadThreadSnapshot": false,
    "canRollbackThread": true,
-   "canForkThread": false,
-   "canForkFromTurn": false,
+   "canForkThread": true,
+   "canForkFromTurn": true,
    "canForkFromSubagentThread": false,
    "exposesNativeThreadId": true
   },
@@ -489,7 +489,7 @@
    "emitsTurnStarted": true,
    "emitsTurnCompleted": true,
    "supportsInterrupt": true,
-   "supportsActiveSteering": false,
+   "supportsActiveSteering": true,
    "supportsSteeringByInterruptRestart": true,
    "supportsQueuedMessages": true,
    "terminalStatusQuality": "strong"
@@ -516,7 +516,7 @@
    "supportsApplyPatchApproval": false,
    "approvalsHaveNativeRequestIds": false,
    "approvalCallbacksAreLiveOnly": true,
-   "approvalsCanOriginateFromSubagents": false
+   "approvalsCanOriginateFromSubagents": true
   },
   "planning": {
    "emitsPlanUpdated": true,

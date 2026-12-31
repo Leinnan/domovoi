@@ -712,6 +712,59 @@ async fn steer_queue_and_stop(p: Live) {
     assert_eq!(status_of(&all, "t1", 3).as_deref(), Some("interrupted"));
 }
 
+/// After an undo the agent still knows what came before it, and not what was undone.
+async fn undo_keeps_context(p: Live) {
+    let server = start_live(&format!("undo-{}", p.instance));
+    let (mut ws, _) = ready(&server, &p).await;
+    launch(
+        &mut ws,
+        &p,
+        "t1",
+        "Remember the code word HERON. Reply with OK only.",
+        "full-access",
+        "default",
+    )
+    .await;
+    settle(&mut ws, "t1", 1).await;
+    send(
+        &mut ws,
+        "t1",
+        2,
+        "Remember the code word BADGER too. Reply with OK only.",
+        json!({}),
+    )
+    .await;
+    let (all, _) = settle(&mut ws, "t1", 2).await;
+    let first = all
+        .iter()
+        .find(|e| e["type"] == "checkpoint.captured" && e["payload"]["appRunOrdinal"] == 1)
+        .expect("the first run's checkpoint");
+    let r = call(&mut ws, &fresh_id("back"), "orchestration.dispatchCommand", json!({ "type": "checkpoint.rollback", "commandId": "back-1", "threadId": "t1",
+        "scopeId": first["payload"]["scopeId"], "checkpointId": first["payload"]["id"], "restoreFiles": false })).await;
+    assert_eq!(r["exit"]["_tag"], "Success", "{r}");
+    until_within(TURN, &mut ws, "t1", "the rollback", |all| {
+        status_of(all, "t1", 2).as_deref() == Some("rolled_back")
+    })
+    .await;
+    send(
+        &mut ws,
+        "t1",
+        3,
+        "List every code word I asked you to remember, and nothing else.",
+        json!({}),
+    )
+    .await;
+    let (all, _) = settle(&mut ws, "t1", 3).await;
+    let said = reply(&all, "t1", 3);
+    assert!(said.contains("HERON") && !said.contains("BADGER"), "{said}");
+    assert!(
+        !all.iter().any(|e| e["payload"]
+            .to_string()
+            .contains("Antigravity started a new session here")),
+        "it went on in a copy of its session"
+    );
+}
+
 /// A fork remembers what its source was told, through the provider's own
 /// fork (no text handoff).
 async fn native_fork(p: Live) {
@@ -1362,8 +1415,8 @@ pub fn keep_antigravity_logs_of(dir: &std::path::Path, name: &str) {
     }
 }
 
-/// The scenarios Antigravity shares with the others (it has no steering,
-/// native forks or plan toggle), and its own.
+/// The scenarios Antigravity shares with the others (it has no plan
+/// toggle), and its own.
 mod antigravity {
     macro_rules! scenarios {
         ($($name:ident),* $(,)?) => {
@@ -1380,7 +1433,60 @@ mod antigravity {
         scheduled_run,
         edits_and_reads,
         stop_then_resume,
-        subagent_batch
+        subagent_batch,
+        steer_queue_and_stop,
+        native_fork,
+        undo_keeps_context
+    );
+}
+
+mod claude_plan {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn account_limits() {
+        // An API key has no plan limits to read.
+        if std::env::var("DOMOVOI_LIVE_CLAUDE_SUBSCRIPTION").is_ok_and(|v| !v.is_empty()) {
+            if let Some(p) = super::live("claudeAgent") {
+                super::claude_plan_limits(p).await
+            }
+        }
+    }
+}
+
+/// A turn on a Claude plan leaves the plan's own windows under Claude, read
+/// through the session it opened. `just live claude` leaves it out; run it with
+/// that recipe's variables and the filter `live::claude_plan::`.
+async fn claude_plan_limits(p: Live) {
+    let server = start_live("claude-limits");
+    let (mut ws, _) = ready(&server, &p).await;
+    launch(
+        &mut ws,
+        &p,
+        "t1",
+        "Reply with the word LIMITS and nothing else.",
+        "approval-required",
+        "default",
+    )
+    .await;
+    let (all, _) = settle(&mut ws, "t1", 1).await;
+    assert!(
+        reply(&all, "t1", 1).contains("LIMITS"),
+        "{}",
+        transcript(&all)
+    );
+    let config = call(&mut ws, &fresh_id("c"), "server.getConfig", json!({})).await;
+    let limits = config["exit"]["value"]["providers"]
+        .as_array()
+        .and_then(|all| all.iter().find(|x| x["instanceId"] == p.instance))
+        .map(|x| x["usageLimits"].clone())
+        .unwrap_or_default();
+    eprintln!(
+        "Claude's limits: {}",
+        serde_json::to_string_pretty(&limits).unwrap()
+    );
+    let windows = limits["windows"].as_array().cloned().unwrap_or_default();
+    assert!(
+        windows.len() >= 2 && windows.iter().all(|w| w["usedPercent"].is_number()),
+        "the plan's 5-hour and weekly limits arrived: {limits}"
     );
 }
 

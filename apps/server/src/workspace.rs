@@ -7,6 +7,7 @@
 //! `grep-searcher` search contents, and `nucleo-matcher` (Helix's fuzzy
 //! matcher) ranks paths. Index entries are cached briefly per workspace.
 
+pub use domovoi_media::mime::sniff_mime;
 use domovoi_model::typed::{ProjectEntriesResult, ProjectEntry, ProjectEntryKind};
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
@@ -20,7 +21,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const MAX_ENTRIES: usize = 25_000;
-const INDEX_TTL: Duration = Duration::from_secs(5);
+const INDEX_TTL_WATCHED: Duration = Duration::from_secs(60);
+const INDEX_TTL_UNWATCHED: Duration = Duration::from_secs(10);
+const PREFIX_TTL_WATCHED: Duration = Duration::from_secs(60);
+const PREFIX_TTL_UNWATCHED: Duration = Duration::from_secs(10);
 const IGNORED_FILES_LIMIT: usize = 200;
 const CONTENT_SEARCH_BUDGET: Duration = Duration::from_millis(250);
 const CONTENT_MAX_MATCHES_PER_FILE: usize = 100;
@@ -95,6 +99,8 @@ pub enum FileFailure {
     ResolvedPathOutsideRoot,
     PathNotFile,
     BinaryFile,
+    /// A save of an edit that the file no longer matches.
+    ContentsChanged,
     OperationFailed,
 }
 
@@ -220,17 +226,69 @@ pub fn normalize_root(cwd: &str) -> Result<PathBuf, EntriesError> {
     }
 }
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, (Instant, Arc<Index>)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Arc<Index>)>>> = OnceLock::new();
+struct IndexSlot {
+    building: Mutex<()>,
+    value: Mutex<Option<(Instant, Arc<Index>)>>,
+}
+
+fn cache() -> &'static Mutex<HashMap<PathBuf, Arc<IndexSlot>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<IndexSlot>>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
-/// Drops the cached index (after a write created a file).
-pub fn invalidate(root: &Path) {
-    cache()
+fn watched_roots() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static WATCHED: OnceLock<Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    WATCHED.get_or_init(Default::default)
+}
+
+pub fn set_watched(root: &Path, active: bool) {
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    let mut set = watched_roots()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if active {
+        set.insert(key);
+    } else {
+        set.remove(&key);
+    }
+}
+
+fn is_watched(root: &Path) -> bool {
+    watched_roots()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(root);
+        .contains(root)
+}
+
+fn prefix_cache() -> &'static Mutex<HashMap<PathBuf, (Instant, Option<String>)>> {
+    static PREFIX_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Option<String>)>>> =
+        OnceLock::new();
+    PREFIX_CACHE.get_or_init(Default::default)
+}
+
+/// Drops the cached file index for `root`.
+pub fn invalidate_index(root: &Path) {
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    if let Some(slot) = cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&canonical)
+    {
+        *slot
+            .value
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// Drops the cached index and repo prefix (after a write or watcher reset).
+pub fn invalidate(root: &Path) {
+    invalidate_index(root);
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    prefix_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&canonical);
 }
 
 fn walker(root: &Path) -> ignore::Walk {
@@ -255,15 +313,49 @@ fn relative(root: &Path, p: &Path) -> Option<String> {
 }
 
 /// Every visible (not git-ignored) file and directory under `root`.
+/// Single-flight per root: concurrent callers after expiry share one walk.
 pub fn index(root: &Path) -> Arc<Index> {
-    if let Some((at, idx)) = cache()
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    let ttl = if is_watched(&canonical) {
+        INDEX_TTL_WATCHED
+    } else {
+        INDEX_TTL_UNWATCHED
+    };
+    let slot = {
+        let mut slots = cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots
+            .entry(canonical)
+            .or_insert_with(|| {
+                Arc::new(IndexSlot {
+                    building: Mutex::new(()),
+                    value: Mutex::new(None),
+                })
+            })
+            .clone()
+    };
+    if let Some((at, idx)) = slot
+        .value
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(root)
+        .as_ref()
+        && at.elapsed() < ttl
     {
-        if at.elapsed() < INDEX_TTL {
-            return idx.clone();
-        }
+        return idx.clone();
+    }
+    let _build_guard = slot
+        .building
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, idx)) = slot
+        .value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        && at.elapsed() < ttl
+    {
+        return idx.clone();
     }
     let mut entries = vec![];
     let mut truncated = false;
@@ -281,10 +373,10 @@ pub fn index(root: &Path) -> Arc<Index> {
         });
     }
     let idx = Arc::new(Index { entries, truncated });
-    cache()
+    *slot
+        .value
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(root.to_owned(), (Instant::now(), idx.clone()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((Instant::now(), idx.clone()));
     idx
 }
 
@@ -643,20 +735,42 @@ fn nul_separated(out: &[u8]) -> impl Iterator<Item = String> {
         .map(|s| String::from_utf8_lossy(s).into_owned())
 }
 
+fn git_repo_prefix(root: &Path) -> Option<String> {
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    let ttl = if is_watched(&key) {
+        PREFIX_TTL_WATCHED
+    } else {
+        PREFIX_TTL_UNWATCHED
+    };
+    if let Some((at, cached)) = prefix_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        && at.elapsed() < ttl
+    {
+        return cached.clone();
+    }
+    let found = git_stdin(root, &["rev-parse", "--show-prefix"], &[]).and_then(|(code, out)| {
+        (code == 0).then(|| {
+            let prefix = String::from_utf8_lossy(&out);
+            crate::util::without_line_ending(&prefix).to_owned()
+        })
+    });
+    prefix_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, (Instant::now(), found.clone()));
+    found
+}
+
 /// Which of `paths` git ignores, each read as the name it is. `git status`
 /// takes its paths as arguments, so they go in batches a command line holds.
-fn ignored_literally(root: &Path, paths: &[&str]) -> Vec<String> {
+fn ignored_literally(root: &Path, paths: &[&str], prefix: &str) -> Vec<String> {
     const BATCH_BYTES: usize = 16_000;
     let mut ignored = vec![];
     if paths.is_empty() {
         return ignored;
     }
-    // Status names files from the top of the repository.
-    let Some((0, prefix)) = git_stdin(root, &["rev-parse", "--show-prefix"], &[]) else {
-        return ignored;
-    };
-    let prefix = String::from_utf8_lossy(&prefix);
-    let prefix = crate::util::without_line_ending(&prefix);
     let mut rest = paths;
     while !rest.is_empty() {
         let mut bytes = 0;
@@ -763,27 +877,30 @@ pub fn list_directory(root: &Path, directory: &str) -> Result<ProjectEntriesResu
     }
     entries.sort_by(|a, b| path_order(&a.path, &b.path));
     let mut ignored = std::collections::HashSet::new();
-    // `check-ignore` takes each path for a pattern when it looks for tracked
-    // files: `[id]/a.txt` counts as tracked when `i/a.txt` is.
-    let (patterns, plain): (Vec<&str>, Vec<&str>) = entries
-        .iter()
-        .map(|e| e.path.as_str())
-        .partition(|path| path.contains(['*', '?', '[', '\\']));
-    for chunk in plain.chunks(1000) {
-        let stdin: Vec<u8> = chunk.iter().flat_map(|p| p.bytes().chain([0])).collect();
-        let args = [
-            "-c",
-            "core.fsmonitor=false",
-            "check-ignore",
-            "-z",
-            "--stdin",
-        ];
-        match git_stdin(root, &args, &stdin) {
-            Some((0 | 1, out)) => ignored.extend(nul_separated(&out)),
-            _ => break,
+    // Skip git ignore subprocesses entirely outside git repositories.
+    if let Some(prefix) = git_repo_prefix(&real_root) {
+        // `check-ignore` takes each path for a pattern when it looks for tracked
+        // files: `[id]/a.txt` counts as tracked when `i/a.txt` is.
+        let (patterns, plain): (Vec<&str>, Vec<&str>) = entries
+            .iter()
+            .map(|e| e.path.as_str())
+            .partition(|path| path.contains(['*', '?', '[', '\\']));
+        for chunk in plain.chunks(1000) {
+            let stdin: Vec<u8> = chunk.iter().flat_map(|p| p.bytes().chain([0])).collect();
+            let args = [
+                "-c",
+                "core.fsmonitor=false",
+                "check-ignore",
+                "-z",
+                "--stdin",
+            ];
+            match git_stdin(root, &args, &stdin) {
+                Some((0 | 1, out)) => ignored.extend(nul_separated(&out)),
+                _ => break,
+            }
         }
+        ignored.extend(ignored_literally(root, &patterns, &prefix));
     }
-    ignored.extend(ignored_literally(root, &patterns));
     let entries = entries
         .iter()
         .map(|e| ProjectEntry {
@@ -884,9 +1001,35 @@ fn in_git_folder(p: &Path) -> bool {
     false
 }
 
+/// The largest file an editor can have started from: the reads it edits are
+/// whole only up to 1 MiB.
+const EDITABLE_BYTES: u64 = 4 << 20;
+
+/// Whether the file still holds what an editor started from: those very bytes,
+/// or the LFS pointer that names them.
+fn still_holds(path: &Path, sha256: &str) -> std::io::Result<bool> {
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || meta.len() > EDITABLE_BYTES {
+        return Ok(false);
+    }
+    let bytes = std::fs::read(path)?;
+    Ok(crate::util::sha256_hex(&bytes) == sha256
+        || domovoi_vcs::lfs::parse_pointer(&bytes).is_some_and(|p| p.oid == sha256))
+}
+
 /// `WorkspaceFileSystem.writeFile`: a workspace-relative path that stays
-/// inside the root (symlinks included) and outside git metadata.
-pub fn write_file(cwd: &str, relative_path: &str, contents: &str) -> Result<String, WriteError> {
+/// inside the root (symlinks included) and outside git metadata. With
+/// `expected_sha256`, a file that no longer hashes to it is left as it is.
+pub fn write_file(
+    cwd: &str,
+    relative_path: &str,
+    contents: &str,
+    expected_sha256: Option<&str>,
+) -> Result<String, WriteError> {
     let outside = |m: &str| WriteError {
         failure: FileFailure::WorkspacePathOutsideRoot,
         operation: None,
@@ -938,6 +1081,15 @@ pub fn write_file(cwd: &str, relative_path: &str, contents: &str) -> Result<Stri
             message: "Path is a directory.".into(),
         });
     }
+    if let Some(expected) = expected_sha256
+        && !still_holds(&real_target, expected).map_err(|e| op(FileOperation::WriteFile, e))?
+    {
+        return Err(WriteError {
+            failure: FileFailure::ContentsChanged,
+            operation: None,
+            message: "The file changed on disk since it was opened.".into(),
+        });
+    }
     let replaces = real_target.exists();
     if let Some(parent) = real_target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| op(FileOperation::MakeDirectory, e))?;
@@ -986,26 +1138,6 @@ fn libc_nofollow() -> i32 {
     {
         0
     }
-}
-
-/// `fileHeaderMimeType`: sniffs common formats from a file's first bytes.
-pub fn sniff_mime(head: &[u8]) -> Option<&'static str> {
-    let starts = |sig: &[u8]| head.starts_with(sig);
-    Some(if starts(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if starts(b"\xff\xd8\xff") {
-        "image/jpeg"
-    } else if starts(b"GIF87a") || starts(b"GIF89a") {
-        "image/gif"
-    } else if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
-        "image/webp"
-    } else if starts(b"%PDF-") {
-        "application/pdf"
-    } else if starts(b"PK\x03\x04") {
-        "application/zip"
-    } else {
-        return None;
-    })
 }
 
 /// What a path on the machine is.
@@ -1293,7 +1425,7 @@ mod tests {
         let d = repo();
         let root = d.to_str().unwrap();
         assert_eq!(
-            write_file(root, "docs/new.md", "hi").ok(),
+            write_file(root, "docs/new.md", "hi", None).ok(),
             Some("docs/new.md".into())
         );
         assert_eq!(
@@ -1301,7 +1433,7 @@ mod tests {
             "hi"
         );
         assert_eq!(
-            write_file(root, "docs/new.md", "again").ok(),
+            write_file(root, "docs/new.md", "again", None).ok(),
             Some("docs/new.md".into()),
             "a file that exists is replaced"
         );
@@ -1310,13 +1442,13 @@ mod tests {
             "again"
         );
         assert_eq!(
-            write_file(root, "../escape.txt", "x")
+            write_file(root, "../escape.txt", "x", None)
                 .err()
                 .map(|e| e.failure),
             Some(FileFailure::WorkspacePathOutsideRoot)
         );
         assert_eq!(
-            write_file(root, ".git/config", "x")
+            write_file(root, ".git/config", "x", None)
                 .err()
                 .map(|e| e.failure),
             Some(FileFailure::WorkspacePathOutsideRoot)
@@ -1325,12 +1457,31 @@ mod tests {
         {
             std::os::unix::fs::symlink(std::env::temp_dir(), d.join("out")).unwrap();
             assert_eq!(
-                write_file(root, "out/x.txt", "x").err().map(|e| e.failure),
+                write_file(root, "out/x.txt", "x", None)
+                    .err()
+                    .map(|e| e.failure),
                 Some(FileFailure::ResolvedPathOutsideRoot)
             );
         }
+        let seen = crate::util::sha256_hex(b"again");
+        std::fs::write(d.join("docs/new.md"), "theirs").unwrap();
+        for path in ["docs/new.md", "docs/gone.md"] {
+            assert_eq!(
+                write_file(root, path, "mine", Some(&seen))
+                    .err()
+                    .map(|e| e.failure),
+                Some(FileFailure::ContentsChanged)
+            );
+        }
         assert_eq!(
-            write_file(root, "src", "x").err().map(|e| e.failure),
+            std::fs::read_to_string(d.join("docs/new.md")).unwrap(),
+            "theirs"
+        );
+        assert!(!d.join("docs/gone.md").exists());
+        let seen = crate::util::sha256_hex(b"theirs");
+        assert!(write_file(root, "docs/new.md", "mine", Some(&seen)).is_ok());
+        assert_eq!(
+            write_file(root, "src", "x", None).err().map(|e| e.failure),
             Some(FileFailure::PathNotFile)
         );
         std::fs::remove_dir_all(d).unwrap();
@@ -1440,6 +1591,7 @@ mod tests {
             ),
             (FileFailure::PathNotFile, "path_not_file"),
             (FileFailure::BinaryFile, "binary_file"),
+            (FileFailure::ContentsChanged, "contents_changed"),
             (FileFailure::OperationFailed, "operation_failed"),
         ];
         for (failure, spelled) in files {
@@ -1548,6 +1700,35 @@ mod tests {
         // The project can be a folder inside the repository, and the folder listed ignored itself.
         assert_eq!(marked(&app, "[id]"), ["[id]/build", "[id]/page.log"]);
         assert_eq!(marked(&app, "[id]/build"), ["[id]/build/out.txt"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_listing_shows_what_is_on_disk_now() {
+        let d = repo();
+        let names = || -> Vec<String> {
+            let listed = list_directory(&d, "src").unwrap().entries;
+            listed.into_iter().map(|e| e.path).collect()
+        };
+        assert!(!names().contains(&"src/new.rs".to_owned()));
+        std::fs::write(d.join("src/new.rs"), "").unwrap();
+        assert!(names().contains(&"src/new.rs".to_owned()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_index_read_through_a_link_is_dropped_with_the_folder_it_points_to() {
+        let d = repo();
+        let link = d.with_extension("link");
+        std::os::unix::fs::symlink(&d, &link).unwrap();
+        let has_new = || index(&link).entries.iter().any(|e| e.path == "new.txt");
+        assert!(!has_new());
+        std::fs::write(d.join("new.txt"), "").unwrap();
+        // The watcher names the folder by its real path.
+        invalidate_index(&d);
+        assert!(has_new());
+        let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

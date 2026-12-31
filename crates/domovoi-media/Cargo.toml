@@ -1,0 +1,39 @@
+[package]
+name = "domovoi-media"
+description = "What the server renders and reads for its clients: blobs, diagrams, file images and document text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# The doc comments' code blocks are examples to read, not tests.
+doctest = false
+
+[dependencies]
+domovoi-sys.workspace = true
+domovoi-vcs.workspace = true
+domovoi-model.workspace = true
+base64.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+hmac.workspace = true
+imagesize.workspace = true
+image = { workspace = true, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+resvg = { workspace = true, features = ["text", "system-fonts", "raster-images"] }
+roxmltree = "0.21.2"
+# Mermaid diagrams drawn for the clients (`diagrams.rs`); bundled fonts, so a
+# diagram looks the same on every server.
+merman = { version = "=0.10.0", default-features = false, features = ["all-diagrams", "native-fonts", "png"] }
+merman-export = { version = "=0.10.0", default-features = false, features = ["bundled-fonts"] }
+# Attachment document text (`document_text.rs`): OOXML archives (deflate only,
+# pure Rust) and PDF text (no rayon or chrono).
+zip = { version = "9.4.2", default-features = false, features = ["deflate-flate2"] }
+lopdf = { version = "0.46.0", default-features = false }
+
+[dev-dependencies]
+uuid = { workspace = true, features = ["v4", "v5"] }

@@ -4,7 +4,7 @@ Domovoi does **not** ship an Electron wrapper or a shared web view. Every operat
 
 ## Shared Rust core and enforced feature parity
 
-Every Domovoi client shares **`domovoi_core`** (`apps/domovoi-core`), a deterministic Rust core built on [Crux](https://github.com/redbadger/crux) that owns connection management, the iroh QUIC bridge, RPC framing, thread transcripts, syntax highlighting, `vt100` terminal emulation, approvals, usage analytics, and Git/PR/issue workflows:
+Every Domovoi client shares **`domovoi_core`** (`crates/domovoi-core`), a deterministic Rust core built on [Crux](https://github.com/redbadger/crux) that owns connection management, the iroh QUIC bridge, RPC framing, thread transcripts, syntax highlighting, `vt100` terminal emulation, approvals, usage analytics, and Git/PR/issue workflows:
 
 - **Apple (macOS, iOS, iPadOS)** and **Android** call `domovoi_core` through **BoltFFI** native Swift and Kotlin bindings.
 - **Domovoi Raven (`domovoi-raven`)**, the Windows and Linux app, links `domovoi_core` directly in Rust and uses `crates/domovoi-desktop-host` for Tokio async effects, OS keychain storage, and `domovoi://` link hand-off.

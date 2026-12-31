@@ -1,12 +1,15 @@
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::rc::Rc;
 
 use domovoi_core::Event;
-use domovoi_core::view::{DiffFileView, DiffPanelView, ImageView, ViewModel};
+use domovoi_core::client::DiffChangeKind;
+use domovoi_core::view::{DiffFileEntryView, DiffPanelView, ImageView, ViewModel};
 use domovoi_raven::Changes;
 use raven::*;
 
 use super::agents::AgentsPane;
 use super::artifacts::Artifacts;
+use super::bots::BotsPane;
 use super::files::FilesPane;
 use super::git::GitPane;
 use super::host_terminals::HostTerminals;
@@ -20,6 +23,7 @@ use super::settings::SettingsPane;
 use super::terminal::Terminal;
 use super::tools::Tools;
 use super::ui::Action;
+use super::limits::LimitsPane;
 use super::usage::UsagePane;
 use super::viewer::{GalleryTarget, GalleryViewer};
 use super::widgets::*;
@@ -40,7 +44,11 @@ pub enum Pane {
     Settings,
     Issues,
     PullRequests,
+    Limits,
     Usage,
+    Bots,
+    /// The bot of the open chat.
+    Bot,
     Image,
 }
 
@@ -53,6 +61,7 @@ impl Pane {
             Self::Terminal => Some("terminal"),
             Self::Files => Some("files"),
             Self::Git => Some("git"),
+            Self::Bot => Some("bot"),
             _ => None,
         }
     }
@@ -65,6 +74,7 @@ impl Pane {
             "terminal" => Self::Terminal,
             "artifacts" => Self::Artifacts,
             "agents" => Self::Agents,
+            "bot" => Self::Bot,
             _ => return None,
         })
     }
@@ -74,13 +84,15 @@ impl Pane {
         match self {
             Self::Issues => Some("issues"),
             Self::PullRequests => Some("pull-requests"),
+            Self::Limits => Some("limits"),
             Self::Usage => Some("usage"),
+            Self::Bots => Some("bots"),
             _ => None,
         }
     }
 
     pub fn of_route(route: &str) -> Option<Self> {
-        [Self::Issues, Self::PullRequests, Self::Usage]
+        [Self::Issues, Self::PullRequests, Self::Limits, Self::Usage, Self::Bots]
             .into_iter()
             .find(|pane| pane.route() == Some(route))
     }
@@ -93,7 +105,9 @@ impl Pane {
             Self::Tools => Some("Tools"),
             Self::Issues => Some("Issues"),
             Self::PullRequests => Some("Pull Requests"),
+            Self::Limits => Some("Limits & Credits"),
             Self::Usage => Some("Usage"),
+            Self::Bots => Some("Bots"),
             Self::HostTerminals => Some("Terminals"),
             _ => None,
         }
@@ -122,16 +136,18 @@ pub struct Workspace {
     settings_icons: ProjectIcons,
     pub issues: IssuesPane,
     pub pull_requests: PullRequestsPane,
+    limits: LimitsPane,
     usage: UsagePane,
+    bots: BotsPane,
     viewer: GalleryViewer,
-    tabs: [(Pane, Rid); 8],
+    tabs: [(Pane, Rid); 9],
 }
 
 impl Workspace {
     pub fn new(
         parent: Rid,
         chat: Rid,
-        tabs: [(Pane, Rid); 8],
+        tabs: [(Pane, Rid); 9],
         headers: (Rid, Rid, Rid),
         actions: &Actions,
     ) -> Self {
@@ -150,7 +166,9 @@ impl Workspace {
         let settings = SettingsPane::new(root, actions);
         let issues = IssuesPane::new(root, actions);
         let pull_requests = PullRequestsPane::new(root, actions);
+        let limits = LimitsPane::new(root, actions);
         let usage = UsagePane::new(root, actions);
+        let bots = BotsPane::new(root, actions);
         let viewer = GalleryViewer::new(root, actions);
         let workspace = Self {
             root: outer,
@@ -174,7 +192,9 @@ impl Workspace {
             settings_icons: ProjectIcons::default(),
             issues,
             pull_requests,
+            limits,
             usage,
+            bots,
             viewer,
             tabs,
         };
@@ -223,7 +243,12 @@ impl Workspace {
         visible(self.settings.root, self.active == Pane::Settings);
         visible(self.issues.root, self.active == Pane::Issues);
         visible(self.pull_requests.root, self.active == Pane::PullRequests);
+        visible(self.limits.root, self.active == Pane::Limits);
         visible(self.usage.root, self.active == Pane::Usage);
+        visible(
+            self.bots.root,
+            matches!(self.active, Pane::Bots | Pane::Bot),
+        );
         visible(self.viewer.root(), self.active == Pane::Image);
         for (pane, widget) in self.tabs {
             if pane == self.active {
@@ -259,9 +284,11 @@ impl Workspace {
             || changed.panel
             || changed.settings
             || changed.workspace_terminals
+            || changed.bots
             || changed.thread_header
             || self.active == Pane::Issues
             || self.active == Pane::PullRequests
+            || self.active == Pane::Limits
             || self.active == Pane::Usage
             || (self.active == Pane::Settings && changed.sidebar)
         {
@@ -274,7 +301,11 @@ impl Workspace {
             || view.thread.as_ref().is_some_and(|thread| {
                 thread.artifact_presence == domovoi_core::client::ArtifactPresence::Present
             });
+        let has_bot = view.thread.as_ref().is_some_and(|page| page.bot.is_some());
         for (pane, widget) in self.tabs {
+            if pane == Pane::Bot {
+                visible(widget, has_bot);
+            }
             if pane == Pane::Git {
                 visible(
                     widget,
@@ -295,15 +326,16 @@ impl Workspace {
                 unsafe { Rwidget_set_tooltip(widget, string(&tip).as_ptr()) };
             }
             if pane == Pane::Agents {
-                let count = view
-                    .thread
-                    .as_ref()
-                    .and_then(|t| t.agents.as_ref())
-                    .map_or(0, |a| a.active_count + a.waiting_count);
+                let has_tasks =
+                    view.panel.tasks_tab == domovoi_core::client::TabAvailability::Present;
+                visible(widget, has_tasks || self.active == Pane::Agents);
+                let count = view.thread.as_ref().map_or(0, |t| {
+                    t.background_tasks.iter().filter(|x| x.running).count()
+                });
                 let tip = if count == 0 {
-                    "Agents".to_owned()
+                    "Tasks".to_owned()
                 } else {
-                    format!("Agents ({count} active)")
+                    format!("Tasks ({count} running)")
                 };
                 unsafe { Rwidget_set_tooltip(widget, string(&tip).as_ptr()) };
             }
@@ -325,9 +357,17 @@ impl Workspace {
             );
         }
         match self.active {
-            Pane::Diff => self.diff.update(&view.panel.diff),
+            Pane::Diff => self.diff.update(
+                &view.panel.diff,
+                &view.panel.files.root,
+                view.connection.same_device,
+            ),
             Pane::Artifacts => self.artifacts.update(view, &self.actions, dark),
-            Pane::Agents => self.agents.update(view.thread.as_ref(), &self.actions),
+            Pane::Agents => self.agents.update(
+                view.thread.as_ref(),
+                view.task_inspector.as_ref(),
+                &self.actions,
+            ),
             Pane::Terminal => {
                 self.terminal
                     .update(&view.panel.terminal, view.thread.is_some(), &self.actions)
@@ -337,7 +377,7 @@ impl Workspace {
                 .update(&view.workspace_terminals, &self.actions),
             Pane::Providers => self.providers.update(
                 &view.settings,
-                &view.usage.limits,
+                &view.limits.providers,
                 view.connection.state == "connected",
                 &self.actions,
             ),
@@ -355,12 +395,26 @@ impl Workspace {
                 self.settings
                     .update(view, &self.actions, &mut self.settings_icons, dark)
             }
-            Pane::Files => self.files.update(&view.panel.files, &self.actions),
-            Pane::Git => self.git.update(&view.panel.git, &self.actions),
+            Pane::Files => self.files.update(
+                &view.panel.files,
+                view.connection.same_device,
+                &self.actions,
+            ),
+            Pane::Git => self.git.update(
+                &view.panel.git,
+                &view.panel.files.root,
+                view.connection.same_device,
+                &self.actions,
+            ),
             Pane::Issues => self
                 .issues
                 .update(&view.issues, &view.sidebar.projects, &self.actions),
+            Pane::Limits => self.limits.update(&view.limits, &self.actions),
             Pane::Usage => self.usage.update(&view.usage, &self.actions),
+            Pane::Bots | Pane::Bot => {
+                let panel = self.active == Pane::Bot;
+                self.bots.update(&view.bots, panel, dark, &self.actions);
+            }
             Pane::PullRequests => self.pull_requests.update(
                 &view.pull_requests,
                 &view.sidebar.projects,
@@ -478,21 +532,28 @@ impl Workspace {
         self.viewer.opener()
     }
 
-    pub fn toggle_diff_file(&mut self, path: &str) {
-        self.diff.toggle(path);
-    }
-
-    pub fn image_loaded(&mut self, url: &str, bytes: &[u8]) -> Vec<FetchImage> {
+    pub fn image_loaded(&mut self, url: &str, bytes: &[u8]) -> (Vec<FetchImage>, bool) {
         let requests = self.viewer.loaded(url, bytes);
         self.artifacts.image_loaded(url, bytes);
         self.files.image_loaded(url, Some(bytes));
-        requests
+        let diff_hit = super::diff_body::record_image(url, Some(bytes));
+        if diff_hit {
+            self.diff.last = None;
+            self.git.invalidate();
+        }
+        (requests, diff_hit)
     }
 
-    pub fn image_failed(&mut self, url: &str) {
+    pub fn image_failed(&mut self, url: &str) -> bool {
         self.viewer.failed(url);
         self.artifacts.image_failed(url);
         self.files.image_loaded(url, None);
+        let diff_hit = super::diff_body::record_image(url, None);
+        if diff_hit {
+            self.diff.last = None;
+            self.git.invalidate();
+        }
+        diff_hit
     }
 }
 
@@ -504,10 +565,15 @@ struct Diff {
     count_label: Rid,
     add_label: Rid,
     del_label: Rid,
+    ws_btn: Rid,
+    expand_btn: Rid,
+    /// What the expand button asks for.
+    expand_all: Rc<Cell<bool>>,
+    filter: Rid,
     scroll: Rid,
     list: Rid,
     last: Option<DiffPanelView>,
-    collapsed: HashSet<String>,
+    last_context: (String, bool),
 }
 
 impl Diff {
@@ -533,6 +599,34 @@ impl Diff {
             Rslot_set_valign(summary, R_VALIGN_CENTER);
         }
         fill(toolbar, unsafe { Rwidget_create(R_WIDGET_SPACER) });
+        let ws_btn = chip(
+            toolbar,
+            "Ignore whitespace",
+            actions,
+            Action::core(Event::ToggleDiffIgnoreWhitespace),
+        );
+        // What a click does follows the label, set on each update.
+        let expand_all = Rc::new(Cell::new(true));
+        let wanted = Rc::clone(&expand_all);
+        let expand_btn = add(
+            toolbar,
+            empty_button(R_BUTTON_DEFAULT, actions, move |_| {
+                Action::core(Event::SetAllDiffFilesExpanded {
+                    expanded: wanted.get(),
+                })
+            }),
+        );
+        class(expand_btn, "chip");
+        unsafe {
+            Rbutton_set_text(expand_btn, c"Expand all".as_ptr());
+            Rslot_set_valign(expand_btn, R_VALIGN_CENTER);
+        }
+        chip(
+            toolbar,
+            "Refresh",
+            actions,
+            Action::core(Event::RefreshDiff),
+        );
         let source_menu = add(
             toolbar,
             empty_button(R_BUTTON_DEFAULT, actions, |anchor| {
@@ -553,6 +647,11 @@ impl Diff {
         }
         let chevron = icon(source_row, "chevron-down", 12.0);
         unsafe { Rslot_set_valign(chevron, R_VALIGN_CENTER) };
+        let filter = add(root, input("Filter files…", ""));
+        name(filter, "diff-filter");
+        on_text(filter, actions, |query| {
+            Action::core(Event::SetDiffFilter { query })
+        });
         let scroll = fill(root, unsafe { Rwidget_create(R_WIDGET_SCROLL_BOX) });
         unsafe { Rscroll_box_set_scroll_both(scroll, 1) };
         let list = add(scroll, panel(R_WIDGET_VBOX, 12.0));
@@ -564,25 +663,20 @@ impl Diff {
             count_label,
             add_label,
             del_label,
+            ws_btn,
+            expand_btn,
+            expand_all,
+            filter,
             scroll,
             list,
             last: None,
-            collapsed: HashSet::new(),
+            last_context: (String::new(), false),
         }
     }
 
-    fn toggle(&mut self, path: &str) {
-        if !self.collapsed.remove(path) {
-            self.collapsed.insert(path.to_owned());
-        }
-        if let Some(view) = self.last.clone() {
-            self.last = None;
-            self.update(&view);
-        }
-    }
-
-    fn update(&mut self, diff: &DiffPanelView) {
-        if self.last.as_ref() == Some(diff) {
+    fn update(&mut self, diff: &DiffPanelView, workspace_root: &str, same_device: bool) {
+        let context = (workspace_root.to_owned(), same_device);
+        if self.last.as_ref() == Some(diff) && self.last_context == context {
             return;
         }
         let same_source = self
@@ -603,12 +697,54 @@ impl Diff {
         set_label(self.source_label, &selected_label);
         visible(self.source_menu, !diff.sources.is_empty());
 
-        let files = diff.files.len();
-        let additions: u32 = diff.files.iter().map(|file| file.additions).sum();
-        let deletions: u32 = diff.files.iter().map(|file| file.deletions).sum();
+        unsafe {
+            Rbutton_set_text(
+                self.ws_btn,
+                string(if diff.ignore_whitespace {
+                    "Whitespace hidden"
+                } else {
+                    "Ignore whitespace"
+                })
+                .as_ptr(),
+            );
+            let any_collapsed = diff.files.iter().any(|f| !f.expanded);
+            self.expand_all.set(any_collapsed);
+            Rbutton_set_text(
+                self.expand_btn,
+                string(if any_collapsed {
+                    "Expand all"
+                } else {
+                    "Collapse all"
+                })
+                .as_ptr(),
+            );
+        }
+        visible(self.expand_btn, !diff.files.is_empty());
+        // The field is written when the core changed the filter itself (another
+        // thread or folder), never over text that is still on its way there.
+        let typed = input_text(self.filter);
+        let reset = self.last.as_ref().is_none_or(|last| {
+            self.last_context.0 != workspace_root
+                || last.filter != diff.filter && typed == last.filter
+        });
+        if reset && typed != diff.filter {
+            set_input(self.filter, &diff.filter);
+        }
+
+        let files = diff.total_files;
+        let additions = diff.total_additions;
+        let deletions = diff.total_deletions;
         set_label(
             self.count_label,
-            &format!("{files} {}", if files == 1 { "file" } else { "files" }),
+            &format!(
+                "{files} {}{}",
+                if files == 1 { "file" } else { "files" },
+                if diff.refreshing {
+                    " · refreshing…"
+                } else {
+                    ""
+                }
+            ),
         );
         set_label(self.add_label, &format!("+{additions}"));
         set_label(self.del_label, &format!("-{deletions}"));
@@ -629,19 +765,26 @@ impl Diff {
             },
         );
 
+        let can_expand_ctx = diff.selected_source == "working" || diff.selected_source == "branch";
         unsafe { Rwidget_clear_children(self.list) };
-        if diff.loading {
+        if diff.loading && diff.files.is_empty() {
             let loading = add(self.list, label("Loading changes…", 14.0, false));
             class(loading, "muted");
-        } else if let Some(error) = &diff.error {
+        } else if let Some(error) = diff.error.as_ref().filter(|_| diff.files.is_empty()) {
             let notice = add(self.list, label(error, 14.0, false));
             class(notice, "error-text");
-        } else if diff.files.is_empty() {
+        } else if diff.total_files == 0 && diff.files.is_empty() {
             let empty = add(self.list, label("No changes in this range.", 14.0, false));
             class(empty, "muted");
+        } else if diff.files.is_empty() && !diff.filter.is_empty() {
+            let empty = add(
+                self.list,
+                label(&format!("No files match “{}”.", diff.filter), 14.0, false),
+            );
+            class(empty, "muted");
         }
-        for file in &diff.files {
-            self.file_card(file);
+        for entry in &diff.files {
+            self.file_card(entry, workspace_root, same_device, can_expand_ctx);
         }
         if diff.truncated {
             let truncated = add(
@@ -652,22 +795,29 @@ impl Diff {
         }
         unsafe { Rscroll_box_set_offset(self.scroll, 0.0, scroll) };
         self.last = Some(diff.clone());
+        self.last_context = context;
     }
 
-    fn file_card(&self, file: &DiffFileView) {
+    fn file_card(
+        &self,
+        entry: &DiffFileEntryView,
+        workspace_root: &str,
+        same_device: bool,
+        can_expand_ctx: bool,
+    ) {
         let card = add(self.list, unsafe { Rwidget_create(R_WIDGET_BORDER) });
         class(card, "diff-card");
         unsafe { Rborder_set_padding(card, 0.0, 0.0, 0.0, 0.0) };
         outline_from_theme(card, 1.0);
         let card_body = add(card, panel(R_WIDGET_VBOX, 0.0));
 
-        let collapsed = self.collapsed.contains(&file.path);
+        let expanded = entry.expanded;
         let header = add(card_body, unsafe { Rwidget_create(R_WIDGET_BORDER) });
         class(header, "diff-file-header");
         unsafe { Rborder_set_padding(header, 12.0, 8.0, 12.0, 8.0) };
         outline_from_theme(header, 1.0);
         let header_row = add(header, panel(R_WIDGET_HBOX, 6.0));
-        let path = file.path.clone();
+        let path = entry.path.clone();
         let toggle = add(
             header_row,
             empty_button(R_BUTTON_DEFAULT, &self.actions, move |_| {
@@ -683,10 +833,10 @@ impl Diff {
         }
         let chevron = icon(
             toggle,
-            if collapsed {
-                "chevron-right"
-            } else {
+            if expanded {
                 "chevron-down"
+            } else {
+                "chevron-right"
             },
             12.0,
         );
@@ -695,23 +845,44 @@ impl Diff {
             Rslot_set_valign(chevron, R_VALIGN_CENTER);
         }
         let file_icon = icon(header_row, "file-text", 13.0);
-        let path_label = fill(header_row, label(&file.path, 12.5, true));
+        let display_path = match &entry.old_path {
+            Some(old) => format!("{old} → {}", entry.path),
+            None => entry.path.clone(),
+        };
+        let path_label = fill(header_row, label(&display_path, 12.5, true));
         class(path_label, "row-title");
         unsafe {
             Rlabel_set_wrap(path_label, 0);
             Rlabel_set_font(path_label, Rfont_get_monospace());
-            Rwidget_set_tooltip(path_label, string(&file.path).as_ptr());
+            Rwidget_set_tooltip(path_label, string(&entry.path).as_ptr());
             Rwidget_set_clipping(path_label, 1);
             Rslot_set_valign(file_icon, R_VALIGN_CENTER);
             Rslot_set_valign(path_label, R_VALIGN_CENTER);
         }
+        if entry.loading || entry.expanding_context {
+            let spin = add(header_row, label("…", 11.5, false));
+            class(spin, "muted");
+            unsafe { Rslot_set_valign(spin, R_VALIGN_CENTER) };
+        }
+        if entry.change != DiffChangeKind::Modified {
+            let change_label = match entry.change {
+                DiffChangeKind::Added => "added",
+                DiffChangeKind::Deleted => "deleted",
+                DiffChangeKind::Renamed => "renamed",
+                DiffChangeKind::Binary => "binary",
+                DiffChangeKind::Modified => "modified",
+            };
+            let badge = add(header_row, label(change_label, 10.5, false));
+            class(badge, "muted");
+            unsafe { Rslot_set_valign(badge, R_VALIGN_CENTER) };
+        }
         let add_label = add(
             header_row,
-            label(&format!("+{}", file.additions), 11.5, true),
+            label(&format!("+{}", entry.additions), 11.5, true),
         );
         class(
             add_label,
-            if file.additions > 0 {
+            if entry.additions > 0 {
                 "diff-add"
             } else {
                 "diff-meta-zero"
@@ -719,11 +890,11 @@ impl Diff {
         );
         let del_label = add(
             header_row,
-            label(&format!("-{}", file.deletions), 11.5, true),
+            label(&format!("-{}", entry.deletions), 11.5, true),
         );
         class(
             del_label,
-            if file.deletions > 0 {
+            if entry.deletions > 0 {
                 "diff-del"
             } else {
                 "diff-meta-zero"
@@ -735,15 +906,77 @@ impl Diff {
             Rslot_set_valign(add_label, R_VALIGN_CENTER);
             Rslot_set_valign(del_label, R_VALIGN_CENTER);
         }
-        if collapsed {
+        let mut menu_items = Vec::new();
+        if can_expand_ctx && !entry.expanded_context {
+            menu_items.push((
+                "Expand full context".to_owned(),
+                Action::core(Event::ExpandDiffFileContext {
+                    path: entry.path.clone(),
+                }),
+            ));
+        }
+        menu_items.push((
+            "Open in Files".to_owned(),
+            Action::OpenInFiles(entry.path.clone()),
+        ));
+        menu_items.push(("Copy path".to_owned(), Action::CopyText(entry.path.clone())));
+        let full = super::local_files::resolve(workspace_root, &entry.path);
+        if !workspace_root.is_empty() {
+            menu_items.push((
+                "Copy full path".to_owned(),
+                Action::CopyText(full.to_string_lossy().into_owned()),
+            ));
+        }
+        if super::local_files::can_reveal(same_device, &full) {
+            menu_items.push((
+                "Reveal in file manager".to_owned(),
+                Action::LocalReveal(full.clone()),
+            ));
+            menu_items.push(("Open in default app".to_owned(), Action::LocalOpen(full)));
+        }
+        more_button(header_row, "File diff actions", &self.actions, menu_items);
+
+        if !expanded {
             return;
         }
+        if let Some(error) = &entry.error {
+            let err_row = add(card_body, panel(R_WIDGET_HBOX, 8.0));
+            padding(err_row, 12.0, 8.0);
+            let msg = fill(err_row, label(error, 12.5, false));
+            class(msg, "error-text");
+            chip(
+                err_row,
+                "Retry",
+                &self.actions,
+                Action::core(Event::ReloadDiffFile {
+                    path: entry.path.clone(),
+                }),
+            );
+            return;
+        }
+        if entry.loading && entry.file.is_none() {
+            let loading = add(card_body, label("Loading diff…", 12.5, false));
+            class(loading, "muted");
+            padding(loading, 12.0, 8.0);
+            return;
+        }
+        let Some(file) = &entry.file else {
+            return;
+        };
         let code = add(card_body, unsafe { Rwidget_create(R_WIDGET_BORDER) });
         class(code, "diff-code");
         unsafe { Rborder_set_padding(code, 0.0, 0.0, 0.0, 0.0) };
         outline_from_theme(code, 1.0);
         let code_body = add(code, panel(R_WIDGET_VBOX, 0.0));
-        super::diff_body::file_body(code_body, file, false);
+        super::diff_body::file_body_with_actions(code_body, file, false, Some(&self.actions));
+        if entry.truncated {
+            let note = add(
+                card_body,
+                label("This file's diff was truncated.", 12.0, false),
+            );
+            class(note, "muted");
+            padding(note, 12.0, 6.0);
+        }
     }
 
     pub fn source_event(view: &ViewModel, index: i32) -> Option<Event> {

@@ -197,7 +197,7 @@ struct ThreadWorkBar: View {
             }
             .padding(.horizontal, Space.gutter)
             .padding(.vertical, Space.xs)
-            .frame(maxWidth: Space.column, alignment: .leading)
+            .frame(maxWidth: Space.page, alignment: .leading)
             .frame(maxWidth: .infinity)
             .alert("Link Pull Request", isPresented: $linkingPr) {
                 TextField("PR URL or #123", text: $prReference)
@@ -398,7 +398,7 @@ struct ThreadWorkBar: View {
     /// Inspect in Domovoi where the session offers its PR tab; elsewhere
     /// the host page is still one click away.
     private func inspectOrOpen(key: String, url: String) {
-        if core.view.panel.pullRequestTab != .absent {
+        if core.view.panelChrome.pullRequestTab != .absent {
             onInspectPr(key)
         } else if let url = URL(string: url) {
             openExternal(url)

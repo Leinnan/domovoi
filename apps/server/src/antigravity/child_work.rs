@@ -1115,7 +1115,13 @@ pub fn read_executed_model(profile_home: &Path, conversation_id: &str) -> Option
     contents.lines().rev().find_map(|line| {
         let step: Value = serde_json::from_str(line).ok()?;
         (step["type"] == "PLANNER_RESPONSE")
-            .then(|| step["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(str::to_owned))
+            .then(|| {
+                step["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_owned)
+            })
             .flatten()
     })
 }
@@ -1538,31 +1544,50 @@ pub mod tests {
         assert!(!parent_turn_settled(&home, "root-15", Some(73)));
         // Confirm 1-byte lookback keeps a line starting cleanly on the tail boundary.
         let canon = std::fs::canonicalize(&home).unwrap();
-        let mut exact = String::from("{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"content\":\"first\"}\n");
+        let mut exact = String::from(
+            "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"content\":\"first\"}\n",
+        );
         let line2 = "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"second\"}\n";
         exact.push_str(line2);
         let tpath = canon.join(format!("antigravity-acp/brain/{}/", child.conversation_id));
         let _ = std::fs::create_dir_all(tpath.join(".system_generated/logs"));
-        std::fs::write(tpath.join(".system_generated/logs/transcript.jsonl"), &exact).unwrap();
-        let (tail, truncated) = read_transcript_raw(&canon, &child.conversation_id, "", line2.len() as u64).unwrap();
+        std::fs::write(
+            tpath.join(".system_generated/logs/transcript.jsonl"),
+            &exact,
+        )
+        .unwrap();
+        let (tail, truncated) =
+            read_transcript_raw(&canon, &child.conversation_id, "", line2.len() as u64).unwrap();
         assert!(truncated);
         assert_eq!(tail, line2);
         // Confirm executed model & killed subagent marker parsing.
         let model_line = "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-argon\",\"content\":\"ok\"}\n";
-        std::fs::write(tpath.join(".system_generated/logs/transcript.jsonl"), model_line).unwrap();
+        std::fs::write(
+            tpath.join(".system_generated/logs/transcript.jsonl"),
+            model_line,
+        )
+        .unwrap();
         assert_eq!(
             read_executed_model(&canon, &child.conversation_id).as_deref(),
             Some("gemini-4-argon")
         );
         let sub_dir = canon.join("antigravity-acp/brain/root-15/.system_generated/subagents");
         std::fs::create_dir_all(&sub_dir).unwrap();
-        assert!(!is_subagent_killed(&canon, "root-15", &child.conversation_id));
+        assert!(!is_subagent_killed(
+            &canon,
+            "root-15",
+            &child.conversation_id
+        ));
         std::fs::write(
             sub_dir.join(format!("{}.json", child.conversation_id)),
             r#"{"state":"SUBAGENT_STATE_KILLED"}"#,
         )
         .unwrap();
-        assert!(is_subagent_killed(&canon, "root-15", &child.conversation_id));
+        assert!(is_subagent_killed(
+            &canon,
+            "root-15",
+            &child.conversation_id
+        ));
 
         let _ = std::fs::remove_dir_all(&home);
     }

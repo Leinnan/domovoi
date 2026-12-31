@@ -35,6 +35,17 @@ pub struct AppThread {
     pub interaction_mode: InteractionMode,
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
+    /// True when the worktree was entered by the agent (not created by Domovoi).
+    /// Cleanup never auto-removes it and file restore stays disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_adopted: Option<bool>,
+    /// Weakly detected workspace checkout offered as Switch / Dismiss.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub detected_workspace: Option<Option<DetectedWorkspace>>,
     /// The branch the thread's worktree was cut from: what its pull request
     /// targets unless told otherwise. Absent for a thread in its project's
     /// folder or in a worktree made elsewhere.
@@ -153,6 +164,10 @@ pub struct AppThread {
     pub active_order_key: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
+    /// Ids of the user tags on this thread (`TagDefinition.id`), beside the
+    /// legacy name list `tags`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_ids: Option<Vec<String>>,
     #[serde(
         default,
         deserialize_with = "double_option",
@@ -347,11 +362,177 @@ pub struct GuestMessage {
     pub attachments: Option<Vec<ChatAttachment>>,
 }
 
+/// A checkout detected from weak signals (command cwd, edited files), offered
+/// to the user as Switch / Dismiss.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedWorkspace {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
 string_enum! {
     /// What the owner did with a guest's message.
     GuestMessageStatus {
         Pending = "pending",
         Sent = "sent",
         Dismissed = "dismissed",
+    }
+}
+
+#[cfg(test)]
+mod worktree_identity_tests {
+    use super::*;
+    use crate::typed::{ProviderThread, ThreadShell};
+    use serde_json::json;
+
+    #[test]
+    fn round_trips_worktree_identity_fields() {
+        let detected = DetectedWorkspace {
+            path: "/repo/.claude/worktrees/feat".into(),
+            branch: Some("feat/x".into()),
+        };
+        let encoded = serde_json::to_value(&detected).unwrap();
+        assert_eq!(
+            encoded,
+            json!({ "path": "/repo/.claude/worktrees/feat", "branch": "feat/x" })
+        );
+        assert_eq!(
+            serde_json::from_value::<DetectedWorkspace>(encoded).unwrap(),
+            detected
+        );
+
+        let no_branch = DetectedWorkspace {
+            path: "/repo/.claude/worktrees/detached".into(),
+            branch: None,
+        };
+        let encoded = serde_json::to_value(&no_branch).unwrap();
+        assert_eq!(encoded, json!({ "path": "/repo/.claude/worktrees/detached" }));
+        assert_eq!(
+            serde_json::from_value::<DetectedWorkspace>(encoded).unwrap(),
+            no_branch
+        );
+
+        // AppThread with worktree_adopted and detected_workspace (absent, null, present).
+        let base = json!({
+            "createdBy": "user",
+            "creationSource": "web",
+            "id": "t1",
+            "projectId": "p1",
+            "title": "Test",
+            "providerInstanceId": "claudeAgent",
+            "modelSelection": { "instanceId": "claudeAgent", "model": "haiku" },
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "branch": "feat/x",
+            "worktreePath": "/repo/.claude/worktrees/feat",
+            "activeProviderThreadId": null,
+            "lineage": { "parentThreadId": null, "relationshipToParent": null, "rootThreadId": "t1" },
+            "forkedFrom": null,
+            "createdAt": "2026-12-30T00:00:00Z",
+            "updatedAt": "2026-12-30T00:00:00Z",
+            "archivedAt": null,
+            "deletedAt": null
+        });
+        let absent: AppThread = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(absent.worktree_adopted, None);
+        assert_eq!(absent.detected_workspace, None);
+        let re = serde_json::to_value(&absent).unwrap();
+        assert!(re.get("worktreeAdopted").is_none());
+        assert!(re.get("detectedWorkspace").is_none());
+
+        let mut cleared = base.clone();
+        cleared["detectedWorkspace"] = serde_json::Value::Null;
+        let cleared_t: AppThread = serde_json::from_value(cleared).unwrap();
+        assert_eq!(cleared_t.detected_workspace, Some(None));
+        assert_eq!(
+            serde_json::to_value(&cleared_t).unwrap()["detectedWorkspace"],
+            serde_json::Value::Null
+        );
+
+        let mut present = base;
+        present["worktreeAdopted"] = json!(true);
+        present["detectedWorkspace"] = json!({ "path": "/wt", "branch": "wt" });
+        let present_t: AppThread = serde_json::from_value(present.clone()).unwrap();
+        assert_eq!(present_t.worktree_adopted, Some(true));
+        assert_eq!(
+            present_t.detected_workspace,
+            Some(Some(DetectedWorkspace {
+                path: "/wt".into(),
+                branch: Some("wt".into()),
+            }))
+        );
+        let rt = serde_json::to_value(&present_t).unwrap();
+        assert_eq!(rt["worktreeAdopted"], json!(true));
+        assert_eq!(
+            rt["detectedWorkspace"],
+            json!({ "path": "/wt", "branch": "wt" })
+        );
+
+        // ProviderThread.session_cwd round-trip.
+        let pt_json = json!({
+            "id": "pt1",
+            "driver": "claudeAgent",
+            "providerInstanceId": "claudeAgent",
+            "providerSessionId": null,
+            "appThreadId": "t1",
+            "ownerNodeId": null,
+            "nativeThreadRef": null,
+            "nativeConversationHeadRef": null,
+            "status": "idle",
+            "firstRunOrdinal": null,
+            "lastRunOrdinal": null,
+            "handoffIds": [],
+            "forkedFrom": null,
+            "sessionCwd": "/repo/.claude/worktrees/feat",
+            "createdAt": "2026-12-30T00:00:00Z",
+            "updatedAt": "2026-12-30T00:00:00Z"
+        });
+        let pt: ProviderThread = serde_json::from_value(pt_json).unwrap();
+        assert_eq!(pt.session_cwd.as_deref(), Some("/repo/.claude/worktrees/feat"));
+        assert_eq!(
+            serde_json::to_value(&pt).unwrap()["sessionCwd"],
+            json!("/repo/.claude/worktrees/feat")
+        );
+
+        // ThreadShell preserves worktree_adopted and detected_workspace.
+        let shell_json = json!({
+            "createdBy": "user",
+            "creationSource": "web",
+            "id": "t1",
+            "projectId": "p1",
+            "title": "Test",
+            "providerInstanceId": "claudeAgent",
+            "modelSelection": { "instanceId": "claudeAgent", "model": "haiku" },
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "branch": "feat/x",
+            "worktreePath": "/repo/.claude/worktrees/feat",
+            "worktreeAdopted": true,
+            "detectedWorkspace": { "path": "/wt", "branch": "wt" },
+            "lineage": { "parentThreadId": null, "relationshipToParent": null, "rootThreadId": "t1" },
+            "forkedFrom": null,
+            "activeProviderThreadId": null,
+            "latestRunId": null,
+            "activeRunId": null,
+            "status": "idle",
+            "hasActionableProposedPlan": false,
+            "itemCount": 0,
+            "visibleItemCount": 0,
+            "createdAt": "2026-12-30T00:00:00Z",
+            "updatedAt": "2026-12-30T00:00:00Z",
+            "archivedAt": null,
+            "deletedAt": null
+        });
+        let shell: ThreadShell = serde_json::from_value(shell_json).unwrap();
+        assert_eq!(shell.worktree_adopted, Some(true));
+        assert_eq!(
+            shell.detected_workspace,
+            Some(Some(DetectedWorkspace {
+                path: "/wt".into(),
+                branch: Some("wt".into()),
+            }))
+        );
     }
 }

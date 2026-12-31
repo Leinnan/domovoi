@@ -3,15 +3,20 @@
 use super::{events, failure::Failure, stored};
 use crate::store::Store;
 use domovoi_model::typed::{
-    RecordKind, RuntimeRequestStatus, SecretRequestStatus, StoredRecord, Subagent, SubagentStatus,
-    Thread, ThreadHistory, ThreadSnapshot, TurnItem, TurnItemStatus,
+    ConversationMessage, MessageRole, RecordKind, RunStatus, RuntimeRequestStatus,
+    SecretRequestStatus, StoredRecord, Subagent, SubagentStatus, Thread, ThreadHistory,
+    ThreadProjection, ThreadSnapshot, TurnItem, TurnItemStatus,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 const PAGE_ITEMS: usize = 80;
 const PAGE_BYTES: usize = 256 * 1024;
+/// Floor for the initial turn-item window so a large metadata/message header
+/// never collapses the page down to a single item.
+const MIN_PAGE_BYTES: usize = 64 * 1024;
 const COMMAND_PREVIEW_BYTES: usize = 2048;
 
 #[derive(Deserialize)]
@@ -124,9 +129,21 @@ fn page(
 }
 
 fn json_size(value: &impl serde::Serialize) -> rusqlite::Result<usize> {
-    serde_json::to_vec(value)
-        .map(|bytes| bytes.len())
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+    struct ByteCount(usize);
+    impl std::io::Write for ByteCount {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, value)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    Ok(count.0)
 }
 
 fn command_preview(item: &mut Arc<TurnItem>) {
@@ -190,7 +207,199 @@ fn pending_items(connection: &Connection, thread: &Thread) -> rusqlite::Result<V
     Ok(pending)
 }
 
+fn retain_active_subagents(projection: &mut ThreadProjection) {
+    // Background work may refer to a finished agent while its provider
+    // is still clearing the task. Keep those entries for the status check.
+    if !projection.provider_threads.iter().any(|provider| {
+        provider
+            .pending_background_tasks
+            .as_ref()
+            .is_some_and(|tasks| !tasks.is_empty())
+    }) {
+        projection.subagents.retain(|agent| {
+            matches!(
+                agent.status,
+                SubagentStatus::Idle
+                    | SubagentStatus::Pending
+                    | SubagentStatus::Running
+                    | SubagentStatus::Waiting
+            )
+        });
+    }
+}
+
+fn latest_executed_run_id(projection: &ThreadProjection) -> Option<&domovoi_model::typed::RunId> {
+    projection
+        .runs
+        .iter()
+        .rev()
+        .find(|run| run.status != RunStatus::Queued)
+        .map(|run| &run.id)
+}
+
+fn is_always_needed_message(
+    msg: &ConversationMessage,
+    latest_run_id: Option<&domovoi_model::typed::RunId>,
+) -> bool {
+    (msg.role == MessageRole::Assistant && msg.streaming)
+        || msg.scheduled_task_id.is_some()
+        || (latest_run_id.is_some() && msg.run_id.as_ref() == latest_run_id)
+}
+
+/// Restores only the messages needed by the header (streaming assistant,
+/// latest executed run, `scheduled_task_id`) plus messages referenced by
+/// `pending_items` or the returned window's `turn_items`.
+fn scope_messages(
+    all_messages: Vec<Arc<ConversationMessage>>,
+    projection: &mut ThreadProjection,
+) {
+    let latest_run = latest_executed_run_id(projection).cloned();
+    let needed_ids: HashSet<&str> = projection
+        .turn_items
+        .iter()
+        .filter_map(|item| item.message_id().map(|id| id.as_str()))
+        .collect();
+    projection.messages = all_messages
+        .into_iter()
+        .filter(|msg| {
+            is_always_needed_message(msg, latest_run.as_ref())
+                || needed_ids.contains(msg.id.as_str())
+        })
+        .collect();
+}
+
+fn pending_items_from_thread(thread: &Thread) -> Vec<Arc<TurnItem>> {
+    thread
+        .turn_items
+        .as_slice()
+        .iter()
+        .filter(|item| {
+            let request = match &***item {
+                TurnItem::ApprovalRequest(item) => Some(&item.request_id),
+                TurnItem::UserInputRequest(item) => Some(&item.request_id),
+                _ => None,
+            };
+            let awaiting_secret = matches!(
+                &***item,
+                TurnItem::SecretRequest(item) if item.secret_status == SecretRequestStatus::Pending
+            );
+            awaiting_secret
+                || request
+                    .and_then(|id| thread.runtime_requests.get(id))
+                    .is_some_and(|r| r.status == RuntimeRequestStatus::Pending)
+        })
+        .cloned()
+        .collect()
+}
+
+fn single_page_from_cached(
+    thread: &Thread,
+    snapshot_sequence: u64,
+    byte_limit: usize,
+) -> rusqlite::Result<Option<ThreadHistory>> {
+    if thread.turn_items.len() > PAGE_ITEMS {
+        return Ok(None);
+    }
+    let mut items = Vec::with_capacity(thread.turn_items.len());
+    let mut subagents: Vec<Arc<Subagent>> = Vec::new();
+    let mut bytes = 0usize;
+    for raw in thread.turn_items.as_slice().iter() {
+        let mut item = raw.clone();
+        command_preview(&mut item);
+        if item.has_inline_images() {
+            Arc::make_mut(&mut item).strip_inline_images();
+        }
+        let subagent = match &*item {
+            TurnItem::Subagent(sub)
+                if !subagents.iter().any(|agent| agent.id == sub.subagent_id) =>
+            {
+                thread.subagents.shared(&sub.subagent_id).cloned()
+            }
+            _ => None,
+        };
+        let size = json_size(&item)?
+            + subagent.as_ref().map(json_size).transpose()?.unwrap_or(0)
+            + 2;
+        if !items.is_empty() && bytes + size > byte_limit {
+            return Ok(None);
+        }
+        bytes += size;
+        items.push(item);
+        subagents.extend(subagent);
+    }
+    Ok(Some(ThreadHistory {
+        snapshot_sequence,
+        history_before: None,
+        items,
+        subagents,
+    }))
+}
+
+fn build_snapshot(
+    tx: &Connection,
+    thread_id: &str,
+    at: u64,
+    thread: &Thread,
+    pending: Vec<Arc<TurnItem>>,
+    from_cache: bool,
+) -> rusqlite::Result<ThreadSnapshot> {
+    let mut projection = thread.projection();
+    retain_active_subagents(&mut projection);
+    let all_messages = std::mem::take(&mut projection.messages);
+    let latest_run = latest_executed_run_id(&projection);
+    projection.messages = all_messages
+        .iter()
+        .filter(|msg| is_always_needed_message(msg, latest_run))
+        .cloned()
+        .collect();
+    projection.turn_items = pending;
+    let header_bytes = json_size(&projection)?;
+    let byte_limit = PAGE_BYTES
+        .saturating_sub(header_bytes + 512)
+        .max(MIN_PAGE_BYTES);
+    let page = if from_cache {
+        match single_page_from_cached(thread, at, byte_limit)? {
+            Some(page) => page,
+            None => page(tx, thread_id, None, at, byte_limit)?,
+        }
+    } else {
+        page(tx, thread_id, None, at, byte_limit)?
+    };
+    projection
+        .turn_items
+        .retain(|awaiting| !page.items.iter().any(|item| item.id() == awaiting.id()));
+    projection.turn_items.extend(page.items);
+    for agent in page.subagents {
+        if !projection.subagents.iter().any(|held| held.id == agent.id) {
+            projection.subagents.push(agent);
+        }
+    }
+    scope_messages(all_messages, &mut projection);
+    Ok(ThreadSnapshot {
+        snapshot_sequence: at,
+        projection,
+        history_before: page.history_before,
+    })
+}
+
 pub(super) fn snapshot(store: &Store, thread_id: &str) -> Result<ThreadSnapshot, Failure> {
+    let cached = store
+        .db()
+        .with(|connection| {
+            let Some(thread) = store.thread_cache().thread(thread_id) else {
+                return Ok(None);
+            };
+            // Commits publish to the cache while holding this same lock, so
+            // reading the watermark and any fallback page here is atomic.
+            let at = watermark(connection)?;
+            let pending = pending_items_from_thread(&thread);
+            let snap = build_snapshot(connection, thread_id, at, &thread, pending, true)?;
+            Ok(Some(snap))
+        })
+        .map_err(|e| failure(thread_id, e))?;
+    if let Some(snap) = cached {
+        return Ok(snap);
+    }
     store
         .db()
         .read(|connection| {
@@ -199,49 +408,8 @@ pub(super) fn snapshot(store: &Store, thread_id: &str) -> Result<ThreadSnapshot,
             let Some(thread) = events::load_thread_records(&tx, thread_id, false, false)? else {
                 return Ok(None);
             };
-            let mut projection = thread.projection();
-            // Background work may refer to a finished agent while its provider
-            // is still clearing the task. Keep those entries for the status check.
-            if !projection.provider_threads.iter().any(|provider| {
-                provider
-                    .pending_background_tasks
-                    .as_ref()
-                    .is_some_and(|tasks| !tasks.is_empty())
-            }) {
-                projection.subagents.retain(|agent| {
-                    matches!(
-                        agent.status,
-                        SubagentStatus::Idle
-                            | SubagentStatus::Pending
-                            | SubagentStatus::Running
-                            | SubagentStatus::Waiting
-                    )
-                });
-            }
-            projection.turn_items = pending_items(&tx, &thread)?;
-            let header_bytes = json_size(&projection)?;
-            // Reserve room for the snapshot metadata, cursor and chunk envelope.
-            let page = page(
-                &tx,
-                thread_id,
-                None,
-                at,
-                PAGE_BYTES.saturating_sub(header_bytes + 512),
-            )?;
-            projection
-                .turn_items
-                .retain(|awaiting| !page.items.iter().any(|item| item.id() == awaiting.id()));
-            projection.turn_items.extend(page.items);
-            for agent in page.subagents {
-                if !projection.subagents.iter().any(|held| held.id == agent.id) {
-                    projection.subagents.push(agent);
-                }
-            }
-            Ok(Some(ThreadSnapshot {
-                snapshot_sequence: at,
-                projection,
-                history_before: page.history_before,
-            }))
+            let pending = pending_items(&tx, &thread)?;
+            build_snapshot(&tx, thread_id, at, &thread, pending, false).map(Some)
         })
         .map_err(|e| failure(thread_id, e))?
         .ok_or_else(|| failure(thread_id, "Thread not found"))
@@ -405,6 +573,77 @@ mod tests {
         .unwrap();
         assert_eq!(around.items.last().unwrap().id().as_str(), "i25");
         assert_eq!(around.items.len(), 26);
+    }
+
+    #[test]
+    fn large_message_header_keeps_page_floor_and_scopes_off_window_messages() {
+        let store = Store::new(crate::db::Db::open_in_memory().unwrap());
+        let origin = Origin::default();
+        append(&store, "t1", "thread.created", thread("t1", "p"), &origin).unwrap();
+        // Seed old user messages totaling > PAGE_BYTES so an unscoped header
+        // would saturate `PAGE_BYTES.saturating_sub(header_bytes + 512)` to 0.
+        let huge = "x".repeat(40_000);
+        for i in 0..8 {
+            let msg_id = format!("m-old-{i}");
+            append(
+                &store,
+                "t1",
+                "message.updated",
+                json!({
+                    "id": msg_id, "threadId": "t1", "runId": format!("r-old-{i}"),
+                    "nodeId": null, "role": "user", "text": huge,
+                    "createdBy": "user", "creationSource": "web",
+                    "attachments": [], "streaming": false,
+                    "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z"
+                }),
+                &origin,
+            )
+            .unwrap();
+        }
+        append(
+            &store,
+            "t1",
+            "message.updated",
+            json!({
+                "id": "m-sched", "threadId": "t1", "runId": "r-sched",
+                "nodeId": null, "role": "user", "text": "scheduled",
+                "scheduledTaskId": "task-1",
+                "createdBy": "user", "creationSource": "web",
+                "attachments": [], "streaming": false,
+                "createdAt": "2026-01-01T00:00:01.000Z", "updatedAt": "2026-01-01T00:00:01.000Z"
+            }),
+            &origin,
+        )
+        .unwrap();
+        for ordinal in 0..10 {
+            append(
+                &store,
+                "t1",
+                "turn-item.updated",
+                crate::test_records::assistant_item(
+                    "t1",
+                    &format!("a{ordinal}"),
+                    &format!("m-a-{ordinal}"),
+                    ordinal,
+                    &format!("reply {ordinal}"),
+                    false,
+                ),
+                &origin,
+            )
+            .unwrap();
+        }
+        let cold = snapshot(&store, "t1").unwrap();
+        assert_eq!(cold.projection.turn_items.len(), 10);
+        assert_eq!(cold.projection.messages.len(), 1);
+        assert_eq!(cold.projection.messages[0].id.as_str(), "m-sched");
+
+        // Populate ThreadCache and verify warm snapshot matches cold snapshot.
+        let _ = store.thread_shell("t1").unwrap();
+        assert!(store.thread_cache().contains("t1"));
+        let warm = snapshot(&store, "t1").unwrap();
+        assert_eq!(warm.projection.turn_items.len(), cold.projection.turn_items.len());
+        assert_eq!(warm.projection.messages.len(), cold.projection.messages.len());
+        assert_eq!(warm.projection.messages[0].id.as_str(), "m-sched");
     }
 
     fn compare_snapshots(store: &Store, thread_id: &str, label: &str) {

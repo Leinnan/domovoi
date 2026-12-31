@@ -160,7 +160,7 @@ pub fn run(output: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if !ui.actions().iter().any(|action| matches!(action, Action::Core(event) if matches!(&**event, Event::SelectThread { thread_id } if thread_id == "fixture-thread"))) {
         return Err("Keyboard activation targeted the wrong conversation".into());
     }
-    verify_sidebar_search(&mut ui, &mut view, search)?;
+    verify_sidebar_search(&mut ui, &mut view, search, output)?;
     verify_grouping_menu(&mut ui, &view.sidebar)?;
     verify_quote(&ui)?;
     verify_icon_editor(&mut ui, &view, output)?;
@@ -181,6 +181,7 @@ pub fn run(output: &Path) -> Result<(), Box<dyn std::error::Error>> {
     verify_usage(&mut ui, &view, output)?;
     verify_issues(&mut ui, &view, output)?;
     verify_scheduled(&mut ui, &view, output)?;
+    verify_bots(&mut ui, &view, output)?;
     verify_server_settings(&mut ui, &view, output)?;
     verify_prompt_suggestion(&mut ui, output)?;
     verify_transcript(&mut ui, &mut view, output)?;
@@ -192,6 +193,7 @@ pub fn run(output: &Path) -> Result<(), Box<dyn std::error::Error>> {
     verify_sidebar_footer(&mut ui, &view)?;
     verify_machine_warning(&mut ui, &view)?;
     verify_thread_move(&mut ui, &view)?;
+    verify_long_transcript(&mut ui)?;
     ui.clear_menu();
     unsafe { Rwindow_close(ui.window) };
     Ok(())
@@ -226,9 +228,10 @@ fn horizontal_bounds(widget: Rid) -> (f32, f32) {
 }
 
 fn verify_column(window: Rid) -> Result<(), Box<dyn std::error::Error>> {
-    let scroll = widget(window, c"transcript-scroll")?;
+    // The rows, not the scroll box: its scrollbar stands beside the column.
+    let content = widget(window, c"transcript-content")?;
     let composer = widget(window, c"composer-surface")?;
-    let (scroll_x, scroll_width) = horizontal_bounds(scroll);
+    let (scroll_x, scroll_width) = horizontal_bounds(content);
     let (composer_x, composer_width) = horizontal_bounds(composer);
     if (scroll_x - composer_x).abs() > 1.0
         || (scroll_width - composer_width).abs() > 1.0
@@ -239,10 +242,71 @@ fn verify_column(window: Rid) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Chips, suggestions, results and their footer, as one searching sidebar.
+fn verify_search_layout(
+    ui: &mut Ui,
+    view: &ViewModel,
+    output: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use domovoi_core::view::{QueryChipView, QuerySuggestionView};
+    let changes = Changes {
+        sidebar: true,
+        ..Default::default()
+    };
+    let mut searching = view.clone();
+    let chip = |token: &str, color: &str, is_default| QueryChipView {
+        token: token.into(),
+        label: token.into(),
+        color: color.into(),
+        is_default,
+        ..Default::default()
+    };
+    let suggestion = |kind: &str, section: &str, label: &str| QuerySuggestionView {
+        kind: kind.into(),
+        section: section.into(),
+        label: label.into(),
+        value: label.into(),
+        token: label.into(),
+        ..Default::default()
+    };
+    let sidebar = &mut searching.sidebar;
+    sidebar.search_active = true;
+    sidebar.default_modified = true;
+    sidebar.search_sort = "recent".into();
+    sidebar.search_chips = vec![
+        chip("is:unread", "", true),
+        chip("tag:bug", "#e5484d", false),
+    ];
+    sidebar.search_suggestions = vec![
+        suggestion("recent", "Recent", "status:failed"),
+        suggestion("saved", "Saved", "Bugs to triage"),
+        suggestion("key", "Filters", "status:"),
+    ];
+    sidebar.search_rows = sidebar.projects[0].threads.clone();
+    sidebar.search_hidden_count = 12;
+    ui.update(&searching, &changes, false, true);
+    unsafe { Rdraw_frame() };
+    widget(ui.window, c"search-chip:1")?;
+    widget(ui.window, c"search-recent:status:failed")?;
+    widget(ui.window, c"search-saved:Bugs to triage")?;
+    ui.move_search_highlight(1, &searching.sidebar, false);
+    unsafe { Rdraw_frame() };
+    if !matches!(
+        ui.highlighted_search(false),
+        Some(Action::Core(event)) if matches!(&*event, Event::RunRecentSearch { .. })
+    ) {
+        return Err("Down did not highlight the recent search".into());
+    }
+    save(&output.join("sidebar-search.png"), ui.window)?;
+    ui.update(view, &changes, false, true);
+    Ok(())
+}
+
 fn verify_sidebar_search(
     ui: &mut Ui,
     view: &mut ViewModel,
     search: Rid,
+    output: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use super::widgets::is_visible;
     unsafe {
@@ -271,7 +335,8 @@ fn verify_sidebar_search(
         sidebar: true,
         ..Default::default()
     };
-    view.sidebar.search_query = ui.search_query();
+    view.sidebar.search_text = ui.search_query();
+    view.sidebar.search_active = true;
     view.sidebar.searching = true;
     ui.update(view, &changes, false, true);
     let pending = widget(ui.window, c"sidebar-search-pending")?;
@@ -297,7 +362,8 @@ fn verify_sidebar_search(
         return Err("Escape did not queue search clearing".into());
     }
     ui.clear_sidebar_search();
-    view.sidebar.search_query.clear();
+    view.sidebar.search_text.clear();
+    view.sidebar.search_active = false;
     ui.update(view, &changes, false, true);
     if unsafe { Rwindow_get_focused_widget(ui.window) } != search
         || !ui.search_query().is_empty()
@@ -306,6 +372,7 @@ fn verify_sidebar_search(
         return Err("Clearing search did not restore the normal list and search focus".into());
     }
     widget(ui.window, c"fixture-thread")?;
+    verify_search_layout(ui, view, output)?;
     Ok(())
 }
 
@@ -505,6 +572,182 @@ fn verify_transcript(
     let (clip, available) = rect(scroll);
     if height <= 0.0 || top + height <= clip || top >= clip + available {
         return Err("Find did not reveal the match in a collapsed activity group".into());
+    }
+    Ok(())
+}
+
+/// A conversation far longer than the window: only the rows near the view have
+/// widgets, and nothing a reader sees tells.
+fn verify_long_transcript(ui: &mut Ui) -> Result<(), Box<dyn std::error::Error>> {
+    use super::widgets::{offset, rect};
+    const ROWS: usize = 400;
+    let row = |n: usize| {
+        let mut item = ItemView {
+            id: format!("long-{n}"),
+            ..Default::default()
+        };
+        if n.is_multiple_of(3) {
+            item.kind = "tool".into();
+            item.title = format!("Step {n}").into();
+            item.collapsed = true;
+        } else {
+            item.kind = if n % 40 == 1 { "user" } else { "assistant" }.into();
+            item.text = format!("Question {n}").into();
+            item.blocks = std::sync::Arc::new(vec![MarkdownBlock {
+                kind: "paragraph".into(),
+                text: format!("Reply {n}. ").repeat(1 + n * 7 % 90),
+                ..Default::default()
+            }]);
+        }
+        std::sync::Arc::new(item)
+    };
+    let mut view = fixture();
+    let page = view.thread.as_mut().ok_or("Missing fixture thread")?;
+    page.id = "long-thread".into();
+    page.items = (0..ROWS).map(row).collect();
+    let opened = Changes {
+        thread_header: true,
+        thread_order: true,
+        ..Default::default()
+    };
+    let still = Changes::default();
+    unsafe { Rwindow_set_size(ui.window, 1000, 700) };
+    ui.update(&view, &opened, false, true);
+    ui.update(&view, &still, false, true);
+    let scroll = widget(ui.window, c"transcript-scroll")?;
+    let content = widget(ui.window, c"transcript-content")?;
+    let window = ui.window;
+    let find = |n: usize| {
+        let name = super::widgets::string(&format!("transcript-row-long-{n}"));
+        let row = unsafe { Rwidget_find(window, name.as_ptr()) };
+        (row != R_INVALID_ID).then_some(row)
+    };
+    let live = || (0..ROWS).filter(|n| find(*n).is_some()).count();
+    let end = || rect(content).1 - rect(scroll).1;
+    if live() == 0 || live() > 80 {
+        return Err(format!("{} of {ROWS} rows have widgets", live()).into());
+    }
+    if find(ROWS - 1).is_none() || (end() - offset(scroll)).abs() > 2.0 {
+        return Err("A long conversation did not open at its latest row".into());
+    }
+
+    // Scrolled by any distance, the view is full of rows.
+    let filled = |at: f32| {
+        let (top, height) = rect(scroll);
+        let rows: Vec<_> = (0..ROWS).filter_map(find).map(rect).collect();
+        [0.1, 0.5, 0.9].iter().all(|part| {
+            let y = top + height * part;
+            rows.iter()
+                .any(|(row, tall)| *row - 20.0 <= y && y <= row + tall + 20.0)
+        }) || at <= 60.0
+    };
+    let steps = 60;
+    for step in (0..=steps).rev() {
+        let at = end() * step as f32 / steps as f32;
+        unsafe { Rscroll_box_set_offset(scroll, 0.0, at) };
+        ui.update(&view, &still, false, true);
+        if !filled(offset(scroll)) {
+            return Err(format!("Scrolling to {at} left the view empty").into());
+        }
+        if live() > 80 {
+            return Err(format!("Scrolling left {} rows with widgets", live()).into());
+        }
+    }
+
+    // From the end, back over two of your messages and on to the next.
+    ui.transcript(false).jump_to_latest();
+    ui.update(&view, &still, false, true);
+    for (delta, message) in [(-1, 361), (-1, 281), (1, 361)] {
+        ui.transcript(false).step_message(delta);
+        ui.update(&view, &still, false, true);
+        let at = find(message).map(|row| rect(row).0 - rect(scroll).0);
+        if at.is_none_or(|at| at.abs() > 30.0) {
+            return Err(format!("Stepping by {delta} left message {message} at {at:?}").into());
+        }
+    }
+
+    // A reader in the middle is not moved by a reply growing at the end, nor
+    // by earlier rows coming in.
+    unsafe { Rscroll_box_set_offset(scroll, 0.0, end() / 2.0) };
+    ui.update(&view, &still, false, true);
+    let (top, height) = rect(scroll);
+    let reading = (0..ROWS)
+        .find(|n| find(*n).is_some_and(|row| rect(row).0 > top && rect(row).0 < top + height))
+        .ok_or("No row starts in the middle of the view")?;
+    let place = |n: usize| find(n).map(|row| rect(row).0);
+    let before = place(reading).ok_or("The row being read is gone")?;
+    let page = view.thread.as_mut().ok_or("Missing fixture thread")?;
+    page.items[ROWS - 1] = row(ROWS * 2 + 1);
+    std::sync::Arc::make_mut(&mut page.items[ROWS - 1]).id = format!("long-{}", ROWS - 1);
+    let grown = Changes {
+        rows: [format!("long-{}", ROWS - 1)].into(),
+        ..Default::default()
+    };
+    ui.update(&view, &grown, false, true);
+    let page = view.thread.as_mut().ok_or("Missing fixture thread")?;
+    for n in 0..80 {
+        let mut earlier = row(n);
+        std::sync::Arc::make_mut(&mut earlier).id = format!("earlier-{n}");
+        page.items.insert(n, earlier);
+    }
+    ui.update(&view, &opened, false, true);
+    let after = place(reading).ok_or("The row being read lost its widgets")?;
+    if (after - before).abs() > 2.0 {
+        return Err(format!("The row being read moved by {}", after - before).into());
+    }
+
+    // The row with the keyboard keeps its widgets out of view.
+    let held = find(reading).ok_or("The row being read is gone")?;
+    let mut focus = held;
+    unsafe {
+        let mut inside = vec![held];
+        while let Some(widget) = inside.pop() {
+            if Rwidget_get_type(widget) == R_WIDGET_BUTTON && super::widgets::is_visible(widget) {
+                focus = widget;
+                break;
+            }
+            inside
+                .extend((0..Rwidget_get_child_count(widget)).map(|n| Rwidget_get_child(widget, n)));
+        }
+        Rwidget_focus(focus);
+    }
+    if unsafe { Rwindow_get_focused_widget(ui.window) } == focus {
+        unsafe { Rscroll_box_scroll_to_end(scroll) };
+        ui.update(&view, &still, false, true);
+        if find(reading) != Some(held) || unsafe { Rwindow_get_focused_widget(ui.window) } != focus
+        {
+            return Err("Scrolling away took the keyboard from its row".into());
+        }
+    }
+
+    // Find reaches a row that had no widgets.
+    let page = view.thread.as_mut().ok_or("Missing fixture thread")?;
+    let found = page
+        .items
+        .iter_mut()
+        .find(|item| item.id == "long-5")
+        .ok_or("Missing row")?;
+    std::sync::Arc::make_mut(found).find_active = true;
+    page.find = Some(FindView {
+        query: "Reply 5".into(),
+        active: 1,
+        total: 1,
+        active_item_id: Some("long-5".into()),
+    });
+    let searched = Changes {
+        thread_header: true,
+        rows: ["long-5".to_owned()].into(),
+        ..Default::default()
+    };
+    ui.update(&view, &searched, false, true);
+    let (at, tall) = find(5).map(rect).ok_or("The match has no widgets")?;
+    let (top, height) = rect(scroll);
+    if at + tall <= top || at >= top + height {
+        return Err("Find did not bring a far match into view".into());
+    }
+    ui.transcript(false).jump_to_latest();
+    if (end() - offset(scroll)).abs() > 2.0 || find(ROWS - 1).is_none() {
+        return Err("Jump to latest did not reach the last row".into());
     }
     Ok(())
 }
@@ -985,18 +1228,14 @@ fn verify_composer_gap(mut ui: &mut Ui, output: &Path) -> Result<(), Box<dyn std
     }
     let surface = widget(ui.window, c"composer-surface")?;
     let material = unsafe { Rwidget_get_material(surface) };
-    if unsafe { Rwidget_has_class(surface, c"composer-plan".as_ptr()) } == 0 {
-        return Err("Plan mode did not mark the composer surface".into());
-    }
     let plan_chip = widget(ui.window, c"composer-chip-plan")?;
-    if unsafe { Rwidget_has_class(plan_chip, c"plan-on".as_ptr()) } == 0 {
+    if unsafe { Rwidget_has_class(plan_chip, c"chip-plan".as_ptr()) } == 0 {
         return Err("Plan mode did not style its chip".into());
     }
     view.composer.interaction_mode = "default".into();
     ui.update(&view, &changes, false, true);
     if unsafe { Rwidget_get_material(surface) } != material
-        || unsafe { Rwidget_has_class(surface, c"composer-plan".as_ptr()) } != 0
-        || unsafe { Rwidget_has_class(plan_chip, c"plan-on".as_ptr()) } != 0
+        || unsafe { Rwidget_has_class(plan_chip, c"chip-plan".as_ptr()) } != 0
     {
         return Err("Leaving plan mode did not restore the composer and its chip".into());
     }
@@ -1462,6 +1701,157 @@ fn verify_settings_projects(
     Ok(())
 }
 
+/// The Bots page: the list with what waits on the owner, then one bot.
+fn verify_bots(
+    ui: &mut Ui,
+    view: &ViewModel,
+    output: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use super::workspace::Pane;
+    use domovoi_core::view::{
+        BotDetailView, BotItemView, BotRevisionView, BotRowView, BotSuggestionView, BotTaskView,
+    };
+    let mut view = view.clone();
+    let look = domovoi_core::companion::derive("fixture-bot");
+    let item = BotItemView {
+        item_id: "item".into(),
+        number_label: "#3".into(),
+        bot_name: "Maintainer".into(),
+        item_title: "Flaky test in the release job".into(),
+        status_label: "Needs you".into(),
+        needs_answer: true,
+        question: "Retry it, or quarantine the test until it is fixed?".into(),
+        answer_options: vec!["Retry".into(), "Quarantine".into()],
+        unseen: true,
+        ..Default::default()
+    };
+    view.bots.rows = vec![BotRowView {
+        bot_id: "bot".into(),
+        bot_name: "Maintainer".into(),
+        look: look.clone(),
+        project_name: "raven".into(),
+        agent_label: "Claude · Opus 5.6".into(),
+        row_line: "Needs you: retry or quarantine?".into(),
+        row_tone: "needs_you".into(),
+        waiting_on_you: 1,
+        ..Default::default()
+    }];
+    view.bots.inbox = vec![item.clone()];
+    ui.workspace.select(Pane::Bots, &view, true);
+    for _ in 0..3 {
+        unsafe { Rdraw_frame() };
+    }
+    widget(ui.window, c"bot:bot")?;
+    save(&output.join("bots.png"), ui.window)?;
+    view.bots.detail = Some(BotDetailView {
+        bot_id: "bot".into(),
+        bot_name: "Maintainer".into(),
+        look,
+        permission_mode: "full-access".into(),
+        home_path: "~/.domovoi/bots/maintainer".into(),
+        agent_label: "Claude · Opus 5.6".into(),
+        soul_blocks: domovoi_core::markdown::parse("You keep the repository healthy.").into(),
+        memory_facts: vec!["- The release job runs on Fridays.".into()],
+        revisions: vec![BotRevisionView {
+            revision_id: "r1".into(),
+            revision_summary: "Added a fact · the bot · 2h".into(),
+            diff: "+ - The release job runs on Fridays.".into(),
+        }],
+        work_items: vec![item],
+        bot_suggestions: vec![BotSuggestionView {
+            suggestion_id: "s1".into(),
+            suggestion_title: "Update the lockfile".into(),
+            why: "Two advisories have fixes.".into(),
+            suggested_ask: "Run the update and open a pull request.".into(),
+            ..Default::default()
+        }],
+        automations: vec![BotTaskView {
+            task_id: "t1".into(),
+            task_title: "Morning CI check".into(),
+            task_schedule: "Weekdays at 09:00".into(),
+            task_enabled: true,
+            task_next: "Next Mon 09:00".into(),
+            task_last: "Last run done · 2h".into(),
+            ..Default::default()
+        }],
+        past: vec![domovoi_core::view::BotPastView {
+            past_thread_id: "old".into(),
+            past_title: "Morning CI check".into(),
+            past_said: "All green.".into(),
+            past_state: "Done".into(),
+            past_age: "2h".into(),
+        }],
+        look_every: "mornings".into(),
+        ..Default::default()
+    });
+    ui.update(
+        &view,
+        &Changes {
+            bots: true,
+            ..Default::default()
+        },
+        false,
+        true,
+    );
+    for _ in 0..3 {
+        unsafe { Rdraw_frame() };
+    }
+    widget(ui.window, c"bot-back")?;
+    save(&output.join("bot.png"), ui.window)?;
+    // The form opens and closes as the core says.
+    let choice = |value: &str, label: &str| domovoi_core::view::ChoiceView {
+        value: value.into(),
+        label: label.into(),
+    };
+    let only_bots = Changes {
+        bots: true,
+        ..Default::default()
+    };
+    view.bots.form = Some(domovoi_core::view::BotFormView {
+        form_look: domovoi_core::companion::derive("new-bot"),
+        form_permissions: vec![choice("full-access", "Full access")],
+        form_permission: "full-access".into(),
+        form_projects: vec![choice("", "None"), choice("raven", "raven")],
+        form_project: "raven".into(),
+        form_blocked: "Claude isn't signed in.".into(),
+        ..Default::default()
+    });
+    ui.update(&view, &only_bots, false, true);
+    for _ in 0..3 {
+        unsafe { Rdraw_frame() };
+    }
+    let form = ui.bot_dialogs.root().ok_or("The bot form did not open")?;
+    save(&output.join("bot-form.png"), ui.window)?;
+    let (_, top, _, height) = widget_rect(form);
+    let (_, button, _, tall) = widget_rect(widget(form, c"bot-save")?);
+    if button + tall > top + height {
+        return Err("The bot form's button is outside of it".into());
+    }
+    if ui.bot_dialogs.save().is_some() {
+        return Err("A bot without a name was saved".into());
+    }
+    super::widgets::set_input(widget(form, c"bot-name")?, "Andrzej");
+    match ui.bot_dialogs.save() {
+        Some(domovoi_core::Event::Bots {
+            action:
+                domovoi_core::bots::BotAction::SaveForm {
+                    name, project_id, ..
+                },
+        }) if name == "Andrzej" && project_id == "raven" => {}
+        _ => return Err("The bot form did not send what it holds".into()),
+    }
+    view.bots.form = None;
+    ui.update(&view, &only_bots, false, true);
+    for _ in 0..3 {
+        unsafe { Rdraw_frame() };
+    }
+    if ui.bot_dialogs.root().is_some() {
+        return Err("The bot form stayed open".into());
+    }
+    ui.workspace.select(Pane::Chat, &view, true);
+    Ok(())
+}
+
 fn model_services_fixture() -> ModelServicesView {
     let agent =
         |driver: &str, name: &str, status: &str, message: &str, default: bool| ServiceAgentView {
@@ -1491,6 +1881,9 @@ fn model_services_fixture() -> ModelServicesView {
     };
     ModelServicesView {
         loaded: true,
+        detected: vec![],
+        detecting: false,
+        detect_message: String::new(),
         services: vec![
             ServiceRowView {
                 id: "deepseek".into(),
@@ -1553,20 +1946,17 @@ fn model_services_fixture() -> ModelServicesView {
                         ProviderPlanUsageWindowView {
                             label: "5-hour quota".into(),
                             percent: "42.5%".into(),
-                            bar_percent: 43,
                             resets: "in 2h".into(),
                         },
                         ProviderPlanUsageWindowView {
                             label: "Weekly quota".into(),
                             percent: "0%".into(),
-                            bar_percent: 0,
                             resets: "in 4d".into(),
                         },
                     ],
                     mcp_tools: Some(ProviderPlanUsageAllowanceView {
                         label: "MCP tool allowance".into(),
                         percent: "28%".into(),
-                        bar_percent: 28,
                     }),
                     checked: "5m".into(),
                     ..Default::default()
@@ -2149,6 +2539,7 @@ fn verify_palette(
     let none = Changes::default();
     let item =
         |id: &str, kind: &str, title: &str, subtitle: &str, shortcut: &str| PaletteItemView {
+            item_look: None,
             id: id.into(),
             kind: kind.into(),
             title: title.into(),
@@ -2336,9 +2727,77 @@ fn verify_transcript_extras(
         child_thread_id: Some("child".into()),
         kind: "subagent".into(),
         progress: None,
+        running: true,
+        ..Default::default()
     }];
     let source = "graph TD; A-->B";
+    let reply = |id: &str, text: &str, checkpoint: CheckpointView| {
+        std::sync::Arc::new(ItemView {
+            id: id.into(),
+            kind: "assistant".into(),
+            blocks: std::sync::Arc::new(vec![MarkdownBlock {
+                kind: "paragraph".into(),
+                text: text.into(),
+                ..Default::default()
+            }]),
+            turn_end: Some(Box::new(TurnEndView {
+                reply_id: id.into(),
+                can_fork: true,
+                started_ms: 0,
+                duration_ms: 65_000,
+                checkpoint: Some(checkpoint),
+            })),
+            ..Default::default()
+        })
+    };
     thread.items = vec![
+        std::sync::Arc::new(ItemView {
+            id: "worked".into(),
+            kind: "command".into(),
+            verb: "Ran".into(),
+            title: "cargo test".into(),
+            mono: true,
+            collapsed: true,
+            fold: "work-r1".into(),
+            fold_summary: "Worked for 1m 05s".into(),
+            ..Default::default()
+        }),
+        reply(
+            "changed",
+            "The tests pass.",
+            CheckpointView {
+                id: "cp1".into(),
+                label: "Turn 1".into(),
+                files_changed: 2,
+                additions: 12,
+                deletions: 3,
+                can_revert: true,
+                files: vec![
+                    ChangedFileView {
+                        path: "src/lib.rs".into(),
+                        insertions: 10,
+                        deletions: 3,
+                    },
+                    ChangedFileView {
+                        path: "tests/turns.rs".into(),
+                        insertions: 2,
+                        deletions: 0,
+                    },
+                ],
+                diff_source: "turn:1".into(),
+                ..Default::default()
+            },
+        ),
+        reply(
+            "unchanged",
+            "Nothing left to change.",
+            CheckpointView {
+                id: "cp2".into(),
+                label: "Turn 2".into(),
+                can_revert: true,
+                ..Default::default()
+            },
+        ),
         std::sync::Arc::new(ItemView {
             id: "asked".into(),
             kind: "user".into(),
@@ -2422,13 +2881,14 @@ fn verify_transcript_extras(
         "2 matches",
         "The server couldn't draw this diagram",
         "exit 2",
-        "Background activity · 1",
+        "Tasks · 1 running · Inspect",
         "Watch the build · running",
     ] {
         if !says(content, text) {
             return Err(format!("The transcript did not show “{text}”").into());
         }
     }
+    verify_turn_end(ui, &view, output)?;
     let stopped = press(ui, c"row-chip:Stop")?;
     if !sends(
         &stopped,
@@ -2453,6 +2913,75 @@ fn verify_transcript_extras(
         unsafe { Rdraw_frame() };
     }
     ui.actions();
+    Ok(())
+}
+
+/// A finished turn: its work under one line, and the line that closes it.
+fn verify_turn_end(
+    ui: &mut Ui,
+    view: &ViewModel,
+    output: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let content = unsafe { Rwindow_get_content(ui.window) };
+    let settle = |ui: &mut Ui| {
+        for _ in 0..3 {
+            ui.update(view, &Changes::default(), false, true);
+            unsafe { Rdraw_frame() };
+        }
+    };
+    if !says(content, "Worked for 1m 05s") || says(content, "cargo test") {
+        return Err("A finished turn's work was not folded".into());
+    }
+    let opened = press(ui, c"fold:work-r1")?;
+    let Some(Action::ToggleActivityGroup { id, .. }) = opened
+        .iter()
+        .find(|action| matches!(action, Action::ToggleActivityGroup { .. }))
+    else {
+        return Err("The fold does not open".into());
+    };
+    ui.transcript(false).toggle_group(id.clone());
+    settle(ui);
+    if !says(content, "cargo test") {
+        return Err("Opening the fold did not show the work".into());
+    }
+    if !says(content, "2 files") || !says(content, "+12") || !says(content, "−3") {
+        return Err("The turn's end does not say what it changed".into());
+    }
+    let listed = press(ui, c"turn-files:changed")?;
+    let Some(Action::ToggleTurnFiles { id, .. }) = listed
+        .iter()
+        .find(|action| matches!(action, Action::ToggleTurnFiles { .. }))
+    else {
+        return Err("The turn's files cannot be listed".into());
+    };
+    ui.transcript(false).toggle_files(id.clone());
+    settle(ui);
+    if !says(content, "src/lib.rs") || !says(content, "tests/turns.rs") {
+        return Err("The turn's files were not listed".into());
+    }
+    let scroll = widget(ui.window, c"transcript-scroll")?;
+    unsafe { Rscroll_box_set_offset(scroll, 0.0, 0.0) };
+    settle(ui);
+    save(&output.join("turn-end.png"), ui.window)?;
+    let copied = press(ui, c"turn-copy:changed")?;
+    if !copied
+        .iter()
+        .any(|action| matches!(action, Action::CopyMessage { id, .. } if id == "changed"))
+    {
+        return Err("The turn's end does not copy its reply".into());
+    }
+    let forked = press(ui, c"turn-git-branch:changed")?;
+    if !sends(
+        &forked,
+        |event| matches!(event, Event::ForkFromItem { item_id } if item_id == "changed"),
+    ) {
+        return Err("The turn's end does not fork from its reply".into());
+    }
+    // A turn that changed no files can still be gone back to.
+    widget(ui.window, c"turn-more:unchanged")?;
+    if widget(ui.window, c"turn-files:unchanged").is_ok() {
+        return Err("A turn without changes lists files".into());
+    }
     Ok(())
 }
 
@@ -2547,8 +3076,10 @@ fn verify_usage(
         ..Default::default()
     };
     let window = LimitWindowView {
+        id: "claude:weekly".into(),
         label: "Weekly".into(),
         percent: 78,
+        remaining_percent: 22,
         resets: "in 2d".into(),
         high: true,
         elapsed_percent: 60,
@@ -2557,11 +3088,37 @@ fn verify_usage(
     };
     let limits = ProviderLimitsView {
         instance_id: "claude".into(),
+        provider_key: "claude".into(),
+        kind: "provider".into(),
+        status: "caution".into(),
         provider: "Claude".into(),
         windows: vec![window.clone()],
         external_label: "Usage on claude.ai".into(),
         external_url: "https://example.com/usage".into(),
         checked: "5m".into(),
+        ..Default::default()
+    };
+    view.limits = LimitsView {
+        overall_status: "danger".into(),
+        status_label: "Balance unavailable".into(),
+        total_accounts: 2,
+        attention_count: 2,
+        last_checked: "5m".into(),
+        tightest_provider: "Claude".into(),
+        tightest: Some(window.clone()),
+        providers: vec![limits.clone()],
+        balances: vec![ProviderBalanceView {
+            service_id: "deepseek".into(),
+            provider: "DeepSeek".into(),
+            observed: true,
+            amounts: vec![ProviderBalanceAmountView {
+                currency: "USD".into(),
+                total: "4.20".into(),
+                granted: "1.00".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
         ..Default::default()
     };
     view.usage = UsageView {
@@ -2623,22 +3180,31 @@ fn verify_usage(
             .collect(),
         rows: vec![row("2026-12-20", "claude", "Claude", "opus")],
         by_model: vec![row("", "claude", "Claude", "opus")],
-        limits: vec![limits.clone()],
-        balances: vec![ProviderBalanceView {
-            service_id: "service".into(),
-            provider: "DeepSeek".into(),
-            observed: true,
-            amounts: vec![ProviderBalanceAmountView {
-                currency: "USD".into(),
-                total: "4.20".into(),
-                granted: "1.00".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }],
         source_notices: vec!["Some Codex logs could not be read.".into()],
         ..Default::default()
     };
+    ui.workspace.select(Pane::Limits, &view, true);
+    for _ in 0..3 {
+        unsafe { Rdraw_frame() };
+    }
+    save(&output.join("limits.png"), ui.window)?;
+    let limits_content = unsafe { Rwindow_get_content(ui.window) };
+    for text in [
+        "Limits & Credits",
+        "$4.20",
+        "remaining",
+        "DeepSeek says this account cannot currently make requests.",
+        "22% Remaining",
+        "78% used · Resets in 2d · Ahead of pace · 60% of the time has passed",
+    ] {
+        if !says(limits_content, text) {
+            return Err(format!("The Limits page did not show “{text}”").into());
+        }
+    }
+    let refresh_limits = press(ui, c"limits-refresh")?;
+    if !sends(&refresh_limits, |event| matches!(event, Event::RefreshLimits)) {
+        return Err("The Limits page's refresh button did not send RefreshLimits".into());
+    }
     ui.workspace.select(Pane::Usage, &view, true);
     for _ in 0..3 {
         unsafe { Rdraw_frame() };
@@ -2654,10 +3220,7 @@ fn verify_usage(
     for text in [
         "Claude · 1200k · 60%",
         "$2.10",
-        "USD 4.20",
-        "DeepSeek says this account cannot currently make requests.",
         "Some Codex logs could not be read.",
-        "Resets in 2d · Ahead of pace · 60% of the time has passed",
     ] {
         if !says(content, text) {
             return Err(format!("The Usage page did not show “{text}”").into());
@@ -2985,7 +3548,7 @@ fn verify_scheduled(
     }
     unsafe {
         Rcombo_box_set_selected(Rwidget_find(root, c"schedule-mode".as_ptr()), 0);
-        Rcombo_box_set_selected(Rwidget_find(root, c"schedule-kind".as_ptr()), 3);
+        Rcombo_box_set_selected(Rwidget_find(root, c"schedule-kind".as_ptr()), 4);
     }
     ui.forms.update(&view, &actions);
     ui.forms.insert_schedule_token("{{body.path}}");
@@ -3484,7 +4047,7 @@ fn verify_files(
         return Err("Coming back to a file lost its unsaved changes".into());
     }
     let saved = ui.workspace.files.op(FileOp::Save, &actions);
-    if !matches!(saved, Some(Event::SaveFile { path, text }) if path == "README.md" && text == "Hello there")
+    if !matches!(saved, Some(Event::SaveFile { path, text, base: Some(base) }) if path == "README.md" && text == "Hello there" && base == "Hello")
     {
         return Err("Save did not send the changed text".into());
     }
@@ -4137,6 +4700,54 @@ fn gallery_load(ui: &mut Ui, loaded: &[(ImageView, Vec<u8>)]) {
     }
 }
 
+/// Pictures of a view the core's tests wrote (`tools/chat-gallery.sh`), to
+/// compare with the other clients'.
+pub fn run_chat_gallery(recorded: &Path, output: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(output)?;
+    let mut view = ViewModel::default();
+    domovoi_core::delta::ViewDelta::read(&std::fs::read(recorded)?)
+        .ok_or("The recorded view is of another version")?
+        .apply(&mut view);
+    if unsafe { Rinit(R_BACKEND_METAL) } == 0 {
+        return Err("Metal initialization failed".into());
+    }
+    let _raven = Raven;
+    unsafe { Rset_animations_enabled(0) };
+    let mut ui = Ui::new(Default::default())?;
+    let changes = Changes {
+        connection: true,
+        sidebar: true,
+        composer: true,
+        thread_header: true,
+        thread_order: true,
+        ..Default::default()
+    };
+    for (name, width, height, dark) in [
+        ("light", 1280, 1400, false),
+        ("dark", 1280, 1400, true),
+        ("narrow", 760, 1000, false),
+    ] {
+        set_fixture_look(&mut ui, dark);
+        unsafe { Rwindow_set_size(ui.window, width, height) };
+        ui.update(&view, &changes, false, dark);
+        for _ in 0..4 {
+            unsafe { Rdraw_frame() };
+            ui.update(&view, &Changes::default(), false, dark);
+        }
+        unsafe { Rdraw_frame() };
+        save(&output.join(format!("raven-{name}.png")), ui.window)?;
+        let scroll = widget(ui.window, c"transcript-scroll")?;
+        unsafe { Rscroll_box_set_offset(scroll, 0.0, 0.0) };
+        for _ in 0..4 {
+            ui.update(&view, &Changes::default(), false, dark);
+            unsafe { Rdraw_frame() };
+        }
+        save(&output.join(format!("raven-{name}-start.png")), ui.window)?;
+        ui.transcript(false).jump_to_latest();
+    }
+    Ok(())
+}
+
 /// Renders the adaptive gallery and the full-pane viewer for visual checks.
 pub fn run_gallery_audit(output: &Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(output)?;
@@ -4460,7 +5071,17 @@ fn fixture() -> ViewModel {
                         ..Default::default()
                     },
                     MarkdownRun {
-                        text: " and preserve scroll position when the conversation updates.".into(),
+                        text: " and preserve scroll position when the conversation updates ("
+                            .into(),
+                        ..Default::default()
+                    },
+                    MarkdownRun {
+                        text: "transcript.rs".into(),
+                        code: true,
+                        ..Default::default()
+                    },
+                    MarkdownRun {
+                        text: ").".into(),
                         ..Default::default()
                     },
                 ],
@@ -4481,6 +5102,21 @@ fn fixture() -> ViewModel {
                 kind: "code".into(),
                 language: "sh".into(),
                 text: "just raven-test".into(),
+                ..Default::default()
+            },
+            MarkdownBlock {
+                kind: "list_item".into(),
+                text: "Open a long conversation and scroll through it".into(),
+                ..Default::default()
+            },
+            MarkdownBlock {
+                kind: "list_item".into(),
+                text: "Send a message while a turn runs".into(),
+                ..Default::default()
+            },
+            MarkdownBlock {
+                kind: "list_item".into(),
+                text: "Resize the window to its smallest".into(),
                 ..Default::default()
             },
         ]),

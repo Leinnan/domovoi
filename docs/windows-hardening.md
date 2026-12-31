@@ -137,7 +137,7 @@ do, and how to tell it's done.
 
 - **Why.** The screenshots showed a project titled with its whole Windows
   path: the core split server paths on `/` only, fixed in `tools::file_name`.
-  The same pattern is left in 9 places in `apps/domovoi-core` (`artifacts.rs`,
+  The same pattern is left in 9 places in `crates/domovoi-core` (`artifacts.rs`,
   `highlight.rs`, `present.rs`, …) and 13 in `apps/server`. The core runs on
   the client, which can be on any platform while the server is on Windows.
 - **Do:**

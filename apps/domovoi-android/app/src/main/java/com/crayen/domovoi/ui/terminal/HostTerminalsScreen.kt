@@ -170,9 +170,24 @@ private fun TerminalList(
 @Composable
 private fun TerminalRow(entry: WorkspaceTerminalEntryView, onOpen: () -> Unit) {
     val state = when {
-        !entry.running -> entry.exitCode?.let { "ended ($it)" } ?: "ended"
+        !entry.running -> if (entry.restored) "restored" else entry.exitCode?.let { "ended ($it)" } ?: "ended"
         entry.open && entry.watching -> "watching"
         else -> null
+    }
+    val agent = entry.agent?.let {
+        val who = when (it.agent) {
+            "claudeCode" -> "Claude Code"
+            "codex" -> "Codex"
+            else -> it.agent
+        }
+        val activity = when (it.activity) {
+            "needsInput" -> "needs input"
+            "working" -> "working"
+            "finished" -> "finished"
+            "idle" -> "idle"
+            else -> it.activity
+        }
+        "$who · $activity"
     }
     ListItem(
         leadingContent = {
@@ -180,7 +195,7 @@ private fun TerminalRow(entry: WorkspaceTerminalEntryView, onOpen: () -> Unit) {
         },
         headlineContent = { Text(listOfNotNull(entry.name, entry.title?.takeIf { it.isNotEmpty() }).joinToString(" · "), maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = {
-            Text(listOfNotNull("thread".takeIf { entry.threadId != null }, state, entry.subtitle.ifEmpty { null }).joinToString(" · "), maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(listOfNotNull("thread".takeIf { entry.threadId != null }, state, agent, entry.subtitle.ifEmpty { null }).joinToString(" · "), maxLines = 2, overflow = TextOverflow.Ellipsis)
         },
         trailingContent = { Icon(Icons.Outlined.ChevronRight, null) },
         // The dot's colour in words.

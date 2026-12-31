@@ -6,10 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-getrandom = "0.4.3"
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Who owns a file (`geteuid`). The version domovoi-remote pins for iOS.
-libc = "=0.2.189"
+libc.workspace = true

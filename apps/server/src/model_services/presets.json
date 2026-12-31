@@ -68,6 +68,19 @@
     }
   },
   {
+    "id": "omlx",
+    "label": "oMLX",
+    "version": 1,
+    "description": "Local Apple Silicon inference server powered by MLX with tiered RAM/SSD KV caching. Serves Claude Code (Anthropic Messages) and Codex (OpenAI Responses) on the same port. Leave the API key blank unless authentication is enabled in oMLX.",
+    "selfHosted": true,
+    "docsUrl": "https://github.com/jundot/omlx",
+    "endpoints": {
+      "anthropic": { "url": "http://localhost:8000", "auth": "bearer" },
+      "responses": { "url": "http://localhost:8000/v1" }
+    },
+    "credentialPolicy": "optional"
+  },
+  {
     "id": "local-anthropic",
     "label": "Self-hosted (Anthropic API)",
     "version": 1,

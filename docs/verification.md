@@ -755,7 +755,7 @@ What they found:
 - Limits are read before a turn reports them, and kept fresh:
   - Claude: `get_usage` when a session starts and after each turn. With no session, the probe asks a Claude Code of its own, started with no prompt, settings, MCP servers or saved session; it costs nothing.
   - Codex: `account/rateLimits/read` when the app-server starts, and from the model-discovery app-server.
-  - Antigravity: `RetrieveUserQuotaSummary` from a running agent's own language server. Its HTTP port is named in `<acp>/log/acp-server-<time>-<pid>.log`, so it works with a keychain sign-in. Domovoi never reads the account's Google credentials (an older runtime's `acp_token.json` included) and never calls a Google service itself; with no agent running the last reading stays. The agent is asked at most once a minute after a turn, and once every 5 minutes otherwise.
+  - Antigravity: `agy usage --json`, which makes no model call; else (an older runtime) `RetrieveUserQuotaSummary` from a running agent's own language server. Its HTTP port is named in `<acp>/log/acp-server-<time>-<pid>.log`, so it works with a keychain sign-in. Domovoi never reads the account's Google credentials (an older runtime's `acp_token.json` included) and never calls a Google service itself; with no agent running the last reading stays. The agent is asked at most once a minute after a turn, and once every 5 minutes otherwise.
   - Every minute while a client watches the provider list, accounts whose limits are older than 5 minutes are read again.
   - Limits are kept in `userdata/provider-usage-limits.json` across restarts, and cleared on sign-out.
   - Claude stream events below a warning threshold carry their use only in `unifiedWindows`, and are read from there.
@@ -844,7 +844,7 @@ What they found:
   (t3code drives the Node `@cursor/sdk`) and Muse (its own protocol) are not
   ACP and are not run; Kiro fork, compaction and child threads; Grok
   subagents, background tasks, skills and usage limits; fx `subProviders`;
-  Antigravity steering; version advisories and installs for the three CLIs;
+  version advisories and installs for the three CLIs;
   a terminal's kill is SIGKILL at once (t3code: SIGTERM, then 5 s).
 - Verified: `provider_turns.rs` `a_grok_agent_runs_turns`,
   `a_kiro_agent_runs_turns`, `an_fx_agent_runs_turns` and
@@ -883,7 +883,8 @@ What they found:
   PATH, which hands Google links to the server (through a file: the CLI
   discards that child's stderr) and passes anything else to the real one.
   `authenticate` with the instance's method at every launch; a sign-in link
-  in a thread's launch means "sign in first". Sessions resume (never load).
+  in a thread's launch means "sign in first". Sessions resume (they are
+  loaded only to tell whether one that did not resume is gone).
   The model is the account's (from the session's model select; an older id
   of a listed family, like the default `gemini-3.8-flash-high`, is taken
   too); the thinking level is a model option, applied with
@@ -900,6 +901,52 @@ What they found:
   and pauses for approvals and questions. On expiry, the watchdog gives the
   agent up to 15 seconds to respond to cancellation, then retires the process
   so the next run can resume the session on a fresh one.
+- Approvals: agy offers only "allow once" and "reject once" and tells an MCP
+  call by its name (`mcp_<server>_<tool>`, or `call_mcp_tool` with the
+  server and tool in its input). Domovoi's own tools run without asking in
+  Auto and auto-accept-edits, those that only read in Supervised too; the
+  server's name must match exactly. "Allow for this thread" is a rule
+  Domovoi keeps, as for Claude: the exact command or the tool's name, past a
+  restart; for edits, until the session ends.
+- Subagents: a call named `<conversation id>:<call>` is that subagent's. It
+  shows in the subagent, once, with the transcript's text and result; its
+  approval names the subagent and is withdrawn when the subagent ends.
+- Recovery: an error that breaks the session for good (an invalid thinking
+  signature, an agent agy cannot rebuild, too many images) fails the turn,
+  and the next one opens a new session that is given the conversation as
+  text, with a notice. So does a session agy no longer has. An error of the
+  process alone (its model list lost) restarts it with the same session. No
+  message is ever sent again by itself. Between turns the agent is read:
+  requests are declined at once, commands and options are kept, and a turn
+  it begins itself gets a run of its own.
+- Fork and undo (agy 1.5.28 and later): each turn keeps the session and the
+  step of its last message, and a fork or an undo goes on in a `session/fork`
+  that ends with the last turn kept. An older agy, or a turn that kept no
+  place, gets a new session with the conversation as text.
+- Steering: a message during a turn is a second `session/prompt`. The run
+  ends when the last one is answered. While an approval or question waits,
+  or when agy refuses the message, it goes back in the queue.
+- MCP servers: Domovoi's own tools are loaded at once
+  (`_meta.antigravity.eagerMcpServers`), the user's when agy looks for them.
+  The user's pass a filter (`mcp/schema_filter.rs`) that gives an array
+  without `items` string items and drops patterns RE2 cannot compile, in
+  `tools/list` answers only. A server at a URL is asked for its tools when a
+  session opens (at most 4 s, then remembered for 10 minutes) and filtered
+  only when one needs it. A filtered command is started by Domovoi's binary:
+  where an organization allows MCP servers by their command, set
+  `DOMOVOI_MCP_SCHEMA_FILTER=off`.
+- Seen with agy 1.6.1 (2026-12-22, a scratch profile): the fork point is
+  `_meta.jetbrains.air.fork.messageId`, nested; written as one key it is
+  ignored and all of the session is copied. Steps keep their numbers in a
+  copy, which goes on counting from there. A session can be forked by a
+  process that has not opened it. Resuming an unknown session fails with
+  `-32603` ("Failed to read session"); loading or forking it, with `-32002`.
+  With a second prompt during a turn, the first is answered where the second
+  is taken in, the second when the turn ends, each with its own token use.
+- Live (2026-12-22, agy 1.6.1, `gemini-4-neon`): all 13 scenarios of
+  `just live antigravity` pass, steering, fork and undo among them. They used
+  about 1.5% of the account's weekly Gemini quota. The account no longer
+  lists `gemini-3.8-flash`, the recipe's earlier default.
 - Sign-in (`provider.auth.*`): a throwaway agent in a scratch folder; the
   Google link it opens is checked (`/o/oauth2/auth` with PKCE and a
   `localhost` `/auth/callback` redirect, as agy 1.5.14 sends it, or t3code's
@@ -915,9 +962,9 @@ What they found:
   `_meta.antigravity.tier`, e.g. "Google AI Pro") is its label. The account
   (signed in or not, models, commands) is kept in the profile across
   restarts; the probe never starts the agent.
-- Limits: only through a running agent's own language server
-  (`RetrieveUserQuotaSummary`: Gemini and shared Claude & GPT, 5-hour and
-  weekly), read in the background. A sign-in saved in the profile
+- Limits: from `agy usage --json`, or an older runtime's own language server
+  while an agent runs (`RetrieveUserQuotaSummary`): Gemini and shared
+  Claude & GPT, 5-hour and weekly, read in the background. A sign-in saved in the profile
   (`acp_token.json`) is never read, and Domovoi sends nothing to Google
   itself: using Antigravity's sign-in from other software is against its
   terms. The agent isn't told to save its sign-in in a file
@@ -947,7 +994,14 @@ What they found:
 - Verified: unit tests in each module, and `provider_turns.rs`
   `an_antigravity_agent_runs_turns`, `an_antigravity_instance_signs_in_and_out`,
   `antigravity_turns_show_edits_reads_and_limits`,
-  `antigravity_reports_limits_skills_titles_and_batches` and
+  `antigravity_reports_limits_skills_titles_and_batches`,
+  `antigravity_approvals_know_domovois_tools_and_keep_thread_answers`,
+  `antigravity_subagents_own_their_calls_and_questions`,
+  `antigravity_replaces_a_broken_or_lost_session_with_the_conversation`,
+  `antigravity_is_heard_between_turns`,
+  `antigravity_forks_and_undoes_in_a_copy_of_its_session`,
+  `antigravity_takes_messages_during_a_turn`,
+  `the_schema_filter_runs_an_mcp_server` and
   `antigravity_is_installed_from_googles_release_channel` against a
   scripted `agy` (and stand-ins for Google's APIs and release channel);
   their frames decode with t3code's schemas. The usage reader read this
@@ -1819,3 +1873,104 @@ opened for the other clients. `just parity` is at 0 again.
 - **Not checked: needs a paid provider.** A real Claude, Codex, OpenCode or Pi turn
   that uses one of the user's MCP servers.
 - **Windows** is warned of disk space only: memory pressure is not read there.
+
+## Chat view overhaul on 2026-12-22
+
+- **One set of measures:** `just parity` compares the chat measures of the four
+  clients with `docs/chat-design.md`, and fails when one client's number is changed
+  alone (tried with Android's bubble radius).
+- **The core:** `cargo test -p domovoi_core` covers the fold, the turn end and when
+  the plan and task strip shows.
+- **The Mac app**, against a scratch server with a seeded thread, as pictures: the
+  thread, a new thread, finished work folded and open, and the wide column with
+  relaxed lines and large code. The overview marked the message being read.
+- **The iPhone app**, in the simulator: the thread at the standard and at the
+  largest text size.
+- **Raven**, by `--ui-fixture`: plan mode in light, dark and narrow windows, and
+  going back over two messages and on to the next in a conversation of 400 rows.
+- **Android:** the screens recorded again, the largest text included, and lint.
+- **The chat gallery**, in every client (`tools/chat-gallery.sh`, and Android's
+  recorded screens). It found, now fixed: an empty box under a waiting approval in
+  Raven, the time cut off at the iPhone's largest text, a solid red error card in
+  Android's dark look, and a Mac sidebar that kept its old colors when the look
+  changed. The Mac's step from message to message moved the view in these runs.
+- **Not checked: needs hands or a device.** The keys of the Mac's message shortcuts and a click
+  on the overview, live resize and a streaming reply in a long thread, VoiceOver and
+  TalkBack, the iPad in split view, and Raven on real Windows and Linux.
+- **Not measured:** `just perf-pairs` before and after.
+
+## Crate split on 2026-12-22
+
+The server is a library with a thin binary, and six parts of it are crates of
+their own (`domovoi-sys`, `-vcs`, `-forge`, `-media`, `-terminal`, `-indexer`);
+the client core's `boltffi` exports are `domovoi-ffi`.
+
+- **Each new crate** type-checks alone, tests included, with no warnings.
+- **No unit test was lost:** the server and the six crates hold 963, 24 of them
+  ignored, as the server alone did before.
+- **The workspace tests:** 1,635 passed and one failed under load
+  (`a_grok_agent_runs_turns`), which passed alone.
+- **The lint gate and `just parity`** pass.
+- **Windows and Linux:** the server and its tests type-check with
+  `cargo-zigbuild`; nothing was linked or run.
+- **Packaging:** `boltffi pack apple` and `pack android` (arm64) and both type
+  generators succeed, into a scratch folder. The libraries are now
+  `libdomovoi_ffi`.
+- **Not checked:** the Mac, iPhone and Android apps were not built or run against
+  the new libraries, and build times were not measured again after the split.
+
+## Client debt, MCP sign-in, cloning and writing issues on 2026-12-28
+
+- **Parity:** `just parity` reports no gap.
+- **MCP sign-in,** against a fake authorization and MCP server: discovery,
+  registration, a wrong `state` and a wrong or missing `iss`, the pasted and the
+  returned redirect, a new token after a 401, an ended sign-in, a changed address
+  and a removed server, and no token in what the agent is told. The test calls the
+  forwarder itself; no provider turn goes through it.
+- **Cloning and issues:** core replay tests, the `repos-*` and `issues-*` RPC
+  groups, and a clone of a local bare repository.
+- **The workspace tests:** eight failed. Six are `claude_acp` and plan mode tests in
+  `provider_turns` and one is `background_activity_updates_independently_of_the_foreground_turn`,
+  all failing before this work; `an_fx_agent_runs_turns` passed alone.
+- **Builds:** `just raven-test`, `just mac-build`, the iOS simulator build and
+  Android lint pass. 18 of Android's screenshot tests fail, as before this work;
+  nothing was recorded again.
+- **`just check` stops** at 12 deprecation warnings for
+  `rustls::crypto::ring::default_provider` in files this work did not change. Its
+  later steps (thread reads, the build, the lint gate) pass run one by one.
+
+Walked against a scratch server, with a stand-in `gh` and the fake MCP server:
+
+- **Android emulator:** a clone that worked, one that failed, Retry and Remove;
+  pin, hide and Show hidden; adding an MCP server, signing in through the browser
+  and out; an issue created from a template, commented on, closed and reopened.
+- **iOS simulator:** the hidden and pinned projects; a failed clone and Remove; an
+  issue created, commented on and closed; MCP sign-in through Safari, sign out and
+  Cancel.
+- **Raven,** driven by a temporary script: a clone that worked, one that failed,
+  Retry and Remove; hide and Show hidden; an issue created, commented on and closed;
+  MCP sign-in by pasting the redirect address, and sign out.
+- **Found by the walks and fixed:** a refused clone gave no reason, a failed clone
+  kept its folder, and on iPhone the sign-in link asked to remove the server and a
+  posted comment stayed in its box.
+
+Not checked:
+
+- **The Mac app** was built and not opened. Its new screens are the ones shared
+  with the iPhone.
+- **Not walked:** pasting the redirect address on Android and iOS, a clone that
+  works on iOS, an issue write that fails, and the task composer, "Background" tag
+  and attach-issue reason, which need a live agent.
+- **Needs you:** signing in to a real hosted MCP server, an agent turn that uses
+  one, writing to a real issue tracker, and real Windows and Linux.
+
+Seen on iOS and left as it is, in code this work did not change:
+
+- A long press on a project header only collapsed it in the simulator, so its pin
+  and hide menu did not open.
+
+Fixed the same day: after going back from an issue or a pull request on the
+phone, tapping one did nothing. Both lists restored the pushed screen each time
+they appeared. In the iOS simulator with a fake `gh`, both failed before and open
+again after; coming back to Issues with one still selected opens it as before.
+The iPad and Mac side-by-side layouts were not walked.

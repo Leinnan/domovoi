@@ -3,6 +3,11 @@
 mod access;
 mod agents;
 mod artifacts;
+mod bot_form;
+mod bot_note;
+mod bots;
+mod chat_metrics;
+mod companion;
 mod composer_chips;
 mod dialog;
 mod diff_body;
@@ -18,9 +23,13 @@ mod icons;
 mod inline_gallery;
 mod issues;
 mod launch;
+mod limits;
+mod local_files;
 mod media;
 mod models;
 mod palette;
+#[cfg(feature = "ui-perf")]
+mod perf;
 mod project_icons;
 mod providers;
 mod pull_request;
@@ -38,9 +47,11 @@ mod theme;
 mod tools;
 mod transcript;
 mod turn;
+mod turn_end;
 mod ui;
 mod usage;
 mod viewer;
+mod virtual_list;
 mod widgets;
 mod work;
 mod workspace;
@@ -123,6 +134,10 @@ impl Drop for Raven {
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
+    #[cfg(feature = "ui-perf")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--ui-perf")) {
+        return perf::run();
+    }
     #[cfg(debug_assertions)]
     {
         let mut args = std::env::args_os().skip(1);
@@ -138,6 +153,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .next()
                 .ok_or("Pass an output directory after --ui-gallery-fixture")?;
             return fixture::run_gallery_audit(std::path::Path::new(&output));
+        }
+        if flag.as_deref() == Some(std::ffi::OsStr::new("--ui-chat-gallery")) {
+            let (Some(view), Some(output)) = (args.next(), args.next()) else {
+                return Err("Pass a view and an output directory after --ui-chat-gallery".into());
+            };
+            return fixture::run_chat_gallery(view.as_ref(), output.as_ref());
         }
         if flag.as_deref() == Some(std::ffi::OsStr::new("--theme-audit")) {
             let output = args
@@ -203,6 +224,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ui = Ui::new(prefs)?;
     ui.set_glass(initial_glass);
     ui.apply_backdrop(initial_look, initial_backdrop, system_glass);
+    ui.apply_reading_prefs();
     let initial_prefs = ui.prefs().clone();
     ui.workspace.update_appearance(&initial_prefs, system_glass);
     let (commands, inbox) = mpsc::channel(QUEUE_SIZE);
@@ -421,6 +443,8 @@ fn panel_of(view: &ViewModel) -> (bool, &'static str) {
         "git" => "git",
         "terminal" => "terminal",
         "artifacts" => "artifacts",
+        "agents" => "agents",
+        "bot" => "bot",
         "pr" => "pr",
         _ => "",
     };
@@ -583,8 +607,7 @@ async fn run_host(
                     if let HostEvent::Delta(delta) = &event
                         && let Some(connection) = &delta.connection
                     {
-                        server_is_local =
-                            !connection.remote && system::is_loopback_url(&connection.server_url);
+                        server_is_local = connection.same_device;
                     }
                     if !publish(&out, Update::Host(event)).await { break; }
                 }
@@ -774,13 +797,14 @@ impl Shell {
             Update::Host(HostEvent::ImageLoaded { url, bytes }) => {
                 changes.sidebar |= ui.project_icon_result(&url, Some(&bytes));
                 ui.image_loaded(&url, Some(&bytes));
-                let requests = ui.workspace.image_loaded(&url, &bytes);
+                let (requests, diff_hit) = ui.workspace.image_loaded(&url, &bytes);
+                changes.panel |= diff_hit;
                 self.fetch_images(ui, requests);
             }
             Update::Host(HostEvent::ImageFailed { url }) => {
                 changes.sidebar |= ui.project_icon_result(&url, None);
                 ui.image_loaded(&url, None);
-                ui.workspace.image_failed(&url);
+                changes.panel |= ui.workspace.image_failed(&url);
             }
             Update::Picture(result) => self.picture_ready(ui, result),
             Update::Host(_) => (),
@@ -804,6 +828,7 @@ impl Shell {
                 "terminal" => Some(Pane::Terminal),
                 "artifacts" => Some(Pane::Artifacts),
                 "agents" => Some(Pane::Agents),
+                "bot" => Some(Pane::Bot),
                 "pr" => Some(Pane::PullRequests),
                 _ if ui.workspace.active().core_tab().is_some() => Some(Pane::Chat),
                 _ => None,
@@ -815,8 +840,15 @@ impl Shell {
         if self.core_route != self.view.route {
             self.core_route.clone_from(&self.view.route);
             let pane = Pane::of_route(&self.view.route);
-            if self.asked_route.as_ref() == Some(&self.view.route) || pane.is_none() {
-                self.asked_route = None;
+            let asked = self
+                .asked_route
+                .take_if(|asked| *asked == self.view.route || pane.is_none());
+            // A bot's chat opened from its page.
+            if asked.is_none() && self.view.route == "thread" && ui.workspace.active() == Pane::Bots
+            {
+                ui.workspace.select(Pane::Chat, &self.view, self.dark);
+            }
+            if asked.is_some() || pane.is_none() {
                 return;
             }
             let Some(pane) = pane.filter(|_| self.asked_route.is_none()) else {
@@ -846,11 +878,15 @@ impl Shell {
         if ui.palette.dismissed() && self.view.palette.is_some() {
             self.send(ui, Event::ClosePalette);
         }
+        if let Some(action) = ui.bot_dialogs.dismissed() {
+            self.send(ui, Event::Bots { action });
+        }
         match ui.forms.dismissed() {
             Some(FormKind::Issue) => {
                 self.send(ui, Event::CloseIssuePicker);
             }
             Some(FormKind::Schedule) => ui.forms.schedule_id = None,
+            Some(FormKind::Clone) => self.close_clone_sheet(ui),
             _ => {}
         }
         // The picker's search is the core's, so it ends with the picker.
@@ -1020,7 +1056,39 @@ impl Shell {
                 self.select_pane(ui, Pane::Models);
             }
             Action::SidebarResized => ui.sidebar_resized(),
-            Action::FocusSidebarSearch => ui.focus_sidebar_search(),
+            Action::FocusSidebarSearch => {
+                ui.focus_sidebar_search();
+                self.send(ui, Event::SetSearchFocus { on: true });
+            }
+            Action::SearchFocus(on) => {
+                self.send(ui, Event::SetSearchFocus { on });
+            }
+            Action::SearchMove(delta) => {
+                ui.move_search_highlight(delta, &self.view.sidebar, self.dark);
+            }
+            Action::SearchAccept { tab } => {
+                let event = match ui.highlighted_search(tab) {
+                    Some(Action::Core(event)) => *event,
+                    _ => Event::CommitSearch,
+                };
+                self.send(ui, event);
+            }
+            Action::SearchChipMenu(index) => self.search_chip_menu(ui, index),
+            Action::SavedSearchMenu(id) => ui.menu(vec![(
+                "Delete saved search".into(),
+                Action::core(Event::DeleteSavedSearch { id }),
+            )]),
+            Action::RecentSearchMenu(query) => ui.menu(vec![
+                (
+                    "Remove from recents".into(),
+                    Action::core(Event::DeleteRecentSearch { query }),
+                ),
+                (
+                    "Clear recent searches".into(),
+                    Action::core(Event::ClearRecentSearches),
+                ),
+            ]),
+            Action::TagMenu { id, project } => self.tag_menu(ui, id, project),
             Action::OpenPalette(mode) => {
                 self.send(ui, Event::OpenPalette);
                 if mode != "commands" {
@@ -1070,23 +1138,23 @@ impl Shell {
                     self.select_pane(ui, pane);
                 }
             }
+            Action::OpenBot(id) => {
+                let action = domovoi_core::bots::BotAction::Open { id };
+                self.send(ui, Event::Bots { action });
+                self.select_pane(ui, Pane::Bots);
+            }
             Action::SidebarGrouping => ui.sidebar_grouping(&self.view.sidebar),
             Action::SidebarSearch => {
                 ui.refresh_sidebar_search();
                 let query = ui.search_query();
-                if query != self.view.sidebar.search_query {
+                if query != self.view.sidebar.search_text {
                     self.send(ui, Event::SetSearch { query });
                 }
             }
             Action::DismissNotice => ui.notice("", false),
             Action::ClearSidebarSearch => {
                 ui.clear_sidebar_search();
-                self.send(
-                    ui,
-                    Event::SetSearch {
-                        query: String::new(),
-                    },
-                );
+                self.send(ui, Event::ClearSearch);
             }
             Action::SidebarUnread => {
                 self.send(
@@ -1169,10 +1237,12 @@ impl Shell {
                 }
             }
             Action::ToggleActivityGroup { id, side } => ui.transcript(side).toggle_group(id),
+            Action::ToggleTurnFiles { id, side } => ui.transcript(side).toggle_files(id),
             Action::SettingsTab(tab) => {
                 ui.workspace.set_settings_tab(tab, &self.view, self.dark);
                 let sections: &[&str] = match tab {
                     1 => &["projects"],
+                    settings::TAGS => &["tags"],
                     2 => &["archived"],
                     3 => &["storage", "diagnostics"],
                     4 => &["access"],
@@ -1205,12 +1275,65 @@ impl Shell {
                 let prefs = ui.prefs().clone();
                 apply_theme(ui, &prefs, self.dark, glass_enabled());
             }
+            Action::SetWideColumn(wide) => {
+                ui.set_wide_column(wide);
+                let prefs = ui.prefs().clone();
+                ui.workspace.update_appearance(&prefs, glass_enabled());
+            }
+            Action::StepMessage(delta) => ui.transcript(false).step_message(delta),
+            Action::SetKeepWorkOpen(keep) => {
+                ui.set_keep_work_open(keep);
+                let prefs = ui.prefs().clone();
+                ui.workspace.update_appearance(&prefs, glass_enabled());
+            }
             Action::SetSettingText { key, value } => {
                 self.send(ui, Event::SetSettingText { key, value });
             }
             Action::CopyText(text) => {
                 unsafe { raven::Rclipboard_set_text(string(&text).as_ptr()) };
                 ui.notice("Copied to the clipboard.", false);
+            }
+            Action::LocalReveal(path) => {
+                if !local_files::reveal_in_file_manager(&path) {
+                    ui.notice("Could not reveal that path on this device.", true);
+                }
+            }
+            Action::LocalOpen(path) => {
+                if !local_files::open_in_default_app(&path) {
+                    ui.notice("Could not open that file on this device.", true);
+                }
+            }
+            Action::LocalTerminal(path) => {
+                if !local_files::open_in_terminal(&path) {
+                    ui.notice("Could not open a terminal at that folder.", true);
+                }
+            }
+            Action::NewThreadInWorktree { path, branch } => {
+                if let Some(project_id) = self
+                    .view
+                    .thread
+                    .as_ref()
+                    .map(|t| t.project_id.clone())
+                    .or_else(|| self.view.sidebar.selected_project_id.clone())
+                {
+                    self.send(
+                        ui,
+                        Event::NewThreadInWorktree {
+                            project_id,
+                            path,
+                            branch,
+                        },
+                    );
+                }
+            }
+            Action::MoveThreadToWorktree(path) => {
+                if let Some(thread_id) = self.view.thread.as_ref().map(|t| t.id.clone()) {
+                    self.send(ui, Event::MoveThreadToWorktree { thread_id, path });
+                }
+            }
+            Action::OpenInFiles(path) => {
+                self.select_pane(ui, Pane::Files);
+                self.send(ui, Event::OpenFile { path });
             }
             Action::OpenIconEditor(id) => {
                 let project = self
@@ -1225,6 +1348,7 @@ impl Shell {
                             .sidebar
                             .projects
                             .iter()
+                            .chain(&self.view.sidebar.hidden_projects)
                             .find(|p| p.id == id)
                             .map(|p| (p.title.clone(), p.icon.clone(), p.automatic_icon.clone()))
                     });
@@ -1388,6 +1512,9 @@ impl Shell {
                 let text = input_text(input);
                 if !text.trim().is_empty() && unsafe { raven::Rwidget_is_valid(dialog) } != 0 {
                     let event = match edit {
+                        TextEdit::Bot(id) => Event::Bots {
+                            action: domovoi_core::bots::BotAction::Rename { id, name: text },
+                        },
                         TextEdit::Thread(thread_id) => Event::RenameThread {
                             thread_id,
                             title: text,
@@ -1598,6 +1725,10 @@ impl Shell {
             Action::Chip(kind) => self.chip(ui, kind),
             Action::PanelPick(index) => {
                 if let Some(intent) = ui.panel_action(index) {
+                    if matches!(intent, Action::RevealHiddenProjects) {
+                        ui.reveal_hidden_projects();
+                        return;
+                    }
                     ui.close_chip_panel();
                     ui.focus_composer();
                     self.handle(ui, intent);
@@ -1606,6 +1737,10 @@ impl Shell {
             Action::PanelEnter => {
                 let index = ui.panel_highlight();
                 if let Some(intent) = ui.panel_action(index) {
+                    if matches!(intent, Action::RevealHiddenProjects) {
+                        ui.reveal_hidden_projects();
+                        return;
+                    }
                     ui.close_chip_panel();
                     ui.focus_composer();
                     self.handle(ui, intent);
@@ -1706,6 +1841,19 @@ impl Shell {
                         .show(FormKind::Folders, ui.window, &self.view, &ui.action_queue());
                 }
             }
+            Action::CloneRepository => {
+                let open = Event::ProjectClone {
+                    action: "open".into(),
+                    value: String::new(),
+                };
+                let browse = Event::BrowseFolders {
+                    path: String::new(),
+                };
+                if self.send(ui, open) && self.send(ui, browse) {
+                    ui.forms
+                        .show(FormKind::Clone, ui.window, &self.view, &ui.action_queue());
+                }
+            }
             Action::ImportSessions => {
                 if self.send(ui, Event::ScanAgentSessions) {
                     ui.forms
@@ -1724,6 +1872,7 @@ impl Shell {
                     self.edit_schedule(ui, draft);
                 }
             }
+            Action::ScheduleDraft(draft) => self.edit_schedule(ui, *draft),
             Action::DuplicateSchedule(id) => {
                 if let Some(task) = self.scheduled_task(&id) {
                     let draft = schedule::duplicate(task);
@@ -1747,12 +1896,29 @@ impl Shell {
             }
             Action::CloseForm => {
                 ui.forms.schedule_id = None;
-                if ui.forms.kind() == Some(FormKind::Issue) {
-                    self.send(ui, Event::CloseIssuePicker);
+                match ui.forms.kind() {
+                    Some(FormKind::Issue) => {
+                        self.send(ui, Event::CloseIssuePicker);
+                    }
+                    Some(FormKind::Clone) => self.close_clone_sheet(ui),
+                    _ => {}
                 }
                 ui.forms.close();
             }
-            Action::RefreshForm => ui.forms.update(&self.view, &ui.action_queue()),
+            Action::RefreshForm => {
+                ui.forms.update(&self.view, &ui.action_queue());
+                ui.bot_dialogs.refresh();
+            }
+            Action::SaveBot => {
+                if let Some(event) = ui.bot_dialogs.save() {
+                    self.send(ui, event);
+                }
+            }
+            Action::SaveBotText => {
+                if let Some(event) = ui.bot_dialogs.save_text() {
+                    self.send(ui, event);
+                }
+            }
             Action::SearchIssues => {
                 if let Some(query) = ui.forms.issue_query() {
                     self.send(ui, Event::SetIssuePickerQuery { query });
@@ -1823,6 +1989,34 @@ impl Shell {
             Action::IssueList => {
                 let actions = ui.action_queue();
                 ui.workspace.issues.show(false, &actions);
+            }
+            Action::NewIssue => {
+                let actions = ui.action_queue();
+                let scope = self.view.issues.issue_compose.scope.clone();
+                self.send(ui, Event::NewIssue { scope });
+                ui.workspace.issues.compose(true, &actions);
+            }
+            Action::CancelIssue => {
+                let actions = ui.action_queue();
+                ui.workspace.issues.compose(false, &actions);
+            }
+            Action::IssueScope(scope) => {
+                ui.workspace.issues.scope_picked();
+                self.send(ui, Event::NewIssue { scope });
+            }
+            Action::IssueTemplate(key) => {
+                let actions = ui.action_queue();
+                ui.workspace.issues.use_template(&key, &actions);
+            }
+            Action::CreateIssue => {
+                if let Some(event) = ui.workspace.issues.new_issue() {
+                    self.send(ui, event);
+                }
+            }
+            Action::PostIssueComment => {
+                if let Some(event) = ui.workspace.issues.new_comment() {
+                    self.send(ui, event);
+                }
             }
             Action::RefreshIssues => {
                 if let Some(project_id) = self.view.issues.issue_project.clone() {
@@ -1966,7 +2160,9 @@ impl Shell {
         let pane = match (kind, what) {
             ("action", "issues") => Some(Pane::Issues),
             ("action", "pull-requests") => Some(Pane::PullRequests),
+            ("action", "limits") => Some(Pane::Limits),
             ("action", "usage") => Some(Pane::Usage),
+            ("action", "bots") => Some(Pane::Bots),
             ("action", tab) => Pane::of_tab(tab),
             _ => None,
         };
@@ -1983,7 +2179,10 @@ impl Shell {
         }
         match (kind, what) {
             ("file" | "match", _) => self.select_pane(ui, Pane::Files),
-            ("action", "go-to-file" | "search-project" | "toggle-panel" | "settle" | "pin") => {}
+            (
+                "action",
+                "go-to-file" | "search-project" | "toggle-panel" | "settle" | "pin" | "new-bot",
+            ) => {}
             _ => self.select_pane(ui, Pane::Chat),
         }
         self.send(ui, Event::RunPaletteItem { id });
@@ -2049,8 +2248,16 @@ impl Shell {
         ui.menu(entries);
     }
 
+    fn close_clone_sheet(&self, ui: &Ui) {
+        let close = Event::ProjectClone {
+            action: "close".into(),
+            value: String::new(),
+        };
+        self.send(ui, close);
+    }
+
     fn sidebar_add(&self, ui: &Ui) {
-        ui.menu(vec![
+        let mut entries = vec![
             (
                 "New project…".into(),
                 Action::EditText {
@@ -2073,7 +2280,11 @@ impl Shell {
                 "New scratch conversation".into(),
                 Action::core(Event::OpenScratch),
             ),
-        ]);
+        ];
+        if self.view.clone_sheet.supported {
+            entries.insert(1, ("Clone repository…".into(), Action::CloneRepository));
+        }
+        ui.menu(entries);
     }
 
     fn project_menu(&self, ui: &Ui, id: String) {
@@ -2082,6 +2293,7 @@ impl Shell {
             .sidebar
             .projects
             .iter()
+            .chain(&self.view.sidebar.hidden_projects)
             .find(|project| project.id == id)
         else {
             return;
@@ -2110,6 +2322,35 @@ impl Shell {
             ),
         ];
         entries.push(("Change icon…".into(), Action::OpenIconEditor(id.clone())));
+        entries.push((
+            if project.pinned {
+                "Unpin project".into()
+            } else {
+                "Pin project".into()
+            },
+            Action::core(Event::SetProjectPinned {
+                project_id: id.clone(),
+                pinned: !project.pinned,
+            }),
+        ));
+        entries.push((
+            if project.hidden {
+                "Show project".into()
+            } else {
+                "Hide project".into()
+            },
+            Action::core(Event::SetProjectHidden {
+                project_id: id.clone(),
+                hidden: !project.hidden,
+            }),
+        ));
+        entries.push((
+            "Tags…".into(),
+            Action::TagMenu {
+                id: id.clone(),
+                project: true,
+            },
+        ));
         if !project.is_scratch {
             entries.push((
                 "Remove project…".into(),
@@ -2120,6 +2361,96 @@ impl Shell {
                 },
             ));
         }
+        ui.menu(entries);
+    }
+
+    /// Every tag, checked where the thread or project holds it itself, and
+    /// a new one that goes straight on it.
+    fn tag_menu(&self, ui: &Ui, id: String, project: bool) {
+        let sidebar = &self.view.sidebar;
+        let held: Vec<&str> = if project {
+            sidebar
+                .projects
+                .iter()
+                .chain(&sidebar.hidden_projects)
+                .find(|held| held.id == id)
+                .map(|held| held.tags.iter().map(|tag| tag.id.as_str()).collect())
+                .unwrap_or_default()
+        } else {
+            sidebar
+                .sections
+                .iter()
+                .flat_map(|section| &section.rows)
+                .chain(
+                    sidebar
+                        .projects
+                        .iter()
+                        .flat_map(|project| project.threads.iter().chain(&project.earlier)),
+                )
+                .chain(&sidebar.settled)
+                .chain(&sidebar.snoozed)
+                .chain(&sidebar.surface_threads)
+                .chain(&sidebar.search_rows)
+                .find(|row| row.id == id)
+                .map(|row| {
+                    row.tags
+                        .iter()
+                        .filter(|tag| !tag.inherited)
+                        .map(|tag| tag.id.as_str())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut checks = Vec::new();
+        let mut entries: Vec<(String, Action)> = sidebar
+            .tags
+            .iter()
+            .map(|tag| {
+                let on = held.contains(&tag.id.as_str());
+                checks.push(on);
+                let event = if project {
+                    Event::SetProjectTag {
+                        project_id: id.clone(),
+                        tag_id: tag.id.clone(),
+                        on: !on,
+                    }
+                } else {
+                    Event::SetThreadTag {
+                        thread_id: id.clone(),
+                        tag_id: tag.id.clone(),
+                        on: !on,
+                    }
+                };
+                (tag.name.clone(), Action::core(event))
+            })
+            .collect();
+        let target = if project {
+            settings::TagTarget::Project(id)
+        } else {
+            settings::TagTarget::Thread(id)
+        };
+        entries.push((
+            "New tag…".into(),
+            settings::prompt_tag(target, "", &self.view.settings.tag_palette, ""),
+        ));
+        ui.checked_menu(entries, &checks);
+    }
+
+    fn search_chip_menu(&self, ui: &Ui, index: u32) {
+        let Some(chip) = self.view.sidebar.search_chips.get(index as usize) else {
+            return;
+        };
+        let mut entries = Vec::new();
+        if !chip.is_default && chip.kind != "content" {
+            entries.push((
+                if chip.negative { "Include" } else { "Exclude" }.to_owned(),
+                Action::core(Event::ToggleSearchChipNegated { index }),
+            ));
+        }
+        entries.push((
+            "Remove".into(),
+            Action::core(Event::RemoveSearchChip { index }),
+        ));
         ui.menu(entries);
     }
 
@@ -2138,8 +2469,15 @@ impl Shell {
             .chain(&sidebar.settled)
             .chain(&sidebar.snoozed)
             .chain(&sidebar.surface_threads)
+            .chain(&sidebar.search_rows)
             .find(|row| row.id == id);
         let page = self.view.thread.as_ref().filter(|page| page.id == id);
+        if let Some(bot) = page
+            .and_then(|page| page.bot.as_ref())
+            .or_else(|| row.and_then(|row| row.bot.as_ref()))
+        {
+            return ui.menu(bots::menu(bot, &id));
+        }
         let title = row
             .map(|row| row.title.as_str())
             .or_else(|| page.map(|page| page.title.as_str()))
@@ -2343,7 +2681,8 @@ impl Shell {
                 ));
             }
         }
-        if self.view.composer.issue_available {
+        if self.view.composer.issue_available && self.view.composer.issue_disabled_reason.is_none()
+        {
             entries.push((
                 "Attach issue…".into(),
                 Action::core(Event::OpenIssuePicker {
@@ -2352,6 +2691,13 @@ impl Shell {
                 }),
             ));
         }
+        entries.push((
+            "Tags…".into(),
+            Action::TagMenu {
+                id: id.clone(),
+                project: false,
+            },
+        ));
         entries.push((
             "Delete conversation…".into(),
             Action::Confirm {
@@ -2586,6 +2932,7 @@ impl Shell {
                     section: "providers".into(),
                 },
             );
+            self.send(ui, Event::LoadLimits);
             self.send(ui, Event::LoadModelServices);
         } else if pane == Pane::Models {
             ui.workspace.models.opened();
@@ -2639,7 +2986,17 @@ impl Shell {
                     .collect::<Vec<_>>();
                 ui.menu(entries);
             }
-            Action::ToggleDiffFile(path) => ui.workspace.toggle_diff_file(&path),
+            Action::ToggleDiffFile(path) => {
+                let expanded = self
+                    .view
+                    .panel
+                    .diff
+                    .files
+                    .iter()
+                    .find(|f| f.path == path)
+                    .is_some_and(|f| !f.expanded);
+                self.send(ui, Event::SetDiffFileExpanded { path, expanded });
+            }
             Action::RevealItem(id) => {
                 self.send(
                     ui,

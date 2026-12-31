@@ -311,6 +311,85 @@ async fn a_stream_that_sends_nothing_is_closed() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn bridge_reuses_preferred_port_with_fallback() {
+    let server = RemoteServer::start(SecretKey::generate(), Network::Direct { port: 0 }, router())
+        .await
+        .unwrap();
+    let first = Bridge::start_prefer_port(
+        SecretKey::generate(),
+        Network::Direct { port: 0 },
+        server.loopback_ticket(),
+        0,
+    )
+    .await
+    .unwrap();
+    let preferred = first.port();
+
+    // While `first` holds the port, a second bridge falls back to another port.
+    let second = Bridge::start_prefer_port(
+        SecretKey::generate(),
+        Network::Direct { port: 0 },
+        server.loopback_ticket(),
+        preferred,
+    )
+    .await
+    .unwrap();
+    assert_ne!(second.port(), preferred);
+    get_body(second.port(), "/peer").await;
+
+    // Once `first` stops, a new bridge reuses `preferred`.
+    first.stop().await;
+    let third = Bridge::start_prefer_port(
+        SecretKey::generate(),
+        Network::Direct { port: 0 },
+        server.loopback_ticket(),
+        preferred,
+    )
+    .await
+    .unwrap();
+    assert_eq!(third.port(), preferred);
+    get_body(third.port(), "/peer").await;
+
+    second.stop().await;
+    third.stop().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_dial_is_serialized_and_backs_off() {
+    let key = SecretKey::generate();
+    let port = free_udp_port();
+    let server = RemoteServer::start(key, Network::Direct { port }, router())
+        .await
+        .unwrap();
+    let bridge = Bridge::start(
+        SecretKey::generate(),
+        Network::Direct { port: 0 },
+        server.loopback_ticket(),
+        0,
+    )
+    .await
+    .unwrap();
+    server.shutdown().await;
+
+    // First failed RPC dial waits out the timeout and enters backoff.
+    let first = bridge.rpc().await;
+    assert!(first.is_err());
+
+    // Subsequent concurrent RPC dials return immediately due to serialization + backoff.
+    let started = std::time::Instant::now();
+    let results = futures::future::join_all((0..6).map(|_| bridge.rpc())).await;
+    assert!(results.iter().all(Result::is_err));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "six backed-off RPC dials took {:?}",
+        started.elapsed()
+    );
+
+    bridge.stop().await;
+}
+
 fn free_udp_port() -> u16 {
     std::net::UdpSocket::bind(("0.0.0.0", 0))
         .unwrap()

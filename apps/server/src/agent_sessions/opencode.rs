@@ -7,8 +7,9 @@
 use super::{
     Failure, Identity, ImportSource, MAX_IMPORT_HISTORY_BYTES, MAX_IMPORT_TRANSCRIPTS,
     MAX_IMPORTED_MESSAGES, MAX_TRANSCRIPTS_PER_SOURCE, ParsedThread, RECENT_THREAD_WINDOW_MS,
-    ScanEnv, Source, ThreadMessage, directory_identity, identified_message_events,
-    normalize_for_comparison, recorded_imports, resolve, session_project, write_thread,
+    ScanEnv, SessionLocation, Source, ThreadMessage, ThreadPlacement, directory_identity,
+    identified_message_events, normalize_for_comparison, recorded_imports, resolve,
+    resolve_session_project, write_thread,
 };
 use crate::adapters::opencode::{NativeSession, OpenCodeServer, message_text};
 use crate::orchestration::events::Origin;
@@ -90,7 +91,7 @@ impl Snapshot {
             imported_count: 0,
             skipped_count: 0,
         };
-        for (session, project) in candidates {
+        for (session, project, worktree_path, branch) in candidates {
             let (thread, details) = match self.transcript(&session).await {
                 Ok(Some(transcript)) => transcript,
                 Ok(None) => continue,
@@ -112,6 +113,7 @@ impl Snapshot {
                 provider: INSTANCE.into(),
                 provider_instance_id: INSTANCE.into(),
                 provider_session_id: session.id.clone(),
+                resolved_cwd: Some(session.location.directory.clone()),
             };
             let writer = store.clone();
             let wrote = tokio::task::spawn_blocking(move || {
@@ -130,6 +132,11 @@ impl Snapshot {
                         &source,
                         RuntimeMode::ApprovalRequired,
                         Some(&details),
+                        ThreadPlacement {
+                            worktree_path: worktree_path.as_deref(),
+                            branch: branch.as_deref(),
+                            gone_worktree: None,
+                        },
                     )
                     .map_err(StoreError::Invalid)
                 })
@@ -265,7 +272,15 @@ fn import_candidates(
     sessions: &[NativeSession],
     project_id: Option<&str>,
     expected_root: Option<&str>,
-) -> Result<Vec<(NativeSession, crate::wire::shell::ProjectShell)>, Failure> {
+) -> Result<
+    Vec<(
+        NativeSession,
+        crate::wire::shell::ProjectShell,
+        Option<String>,
+        Option<String>,
+    )>,
+    Failure,
+> {
     let projects = store.list_projects().map_err(Failure::read_projects)?;
     let known_roots = projects
         .iter()
@@ -300,20 +315,22 @@ fn import_candidates(
         {
             continue;
         }
-        let project = eligibility
+        let found = eligibility
             .entry(&session.location.directory)
             .or_insert_with(|| {
-                let path = resolve(&session.location.directory);
                 if !Path::new(&session.location.directory).is_absolute() {
                     return None;
                 }
-                let (canonical_root, _, _) = session_project(env, &path)?;
-                let identity = directory_identity(&path);
-                (identity == canonical_root)
-                    .then(|| known_roots.get(&identity).copied())
-                    .flatten()
+                let rp = resolve_session_project(
+                    env,
+                    &SessionLocation::plain(session.location.directory.as_str()),
+                )?;
+                let project = known_roots.get(&rp.key).copied()?;
+                Some((project, rp.worktree_path, rp.branch))
             });
-        let Some(project) = project else { continue };
+        let Some((project, worktree_path, branch)) = found else {
+            continue;
+        };
         if expected_root.is_some_and(|root| {
             normalize_for_comparison(root) != normalize_for_comparison(&project.workspace_root)
         }) {
@@ -340,7 +357,12 @@ fn import_candidates(
             _ => {}
         }
         *count += 1;
-        candidates.push((session.clone(), (*project).clone()));
+        candidates.push((
+            session.clone(),
+            (*project).clone(),
+            worktree_path.clone(),
+            branch.clone(),
+        ));
     }
     Ok(candidates)
 }

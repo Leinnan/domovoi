@@ -344,6 +344,58 @@ impl TurnItem {
             _ => {}
         }
     }
+
+    /// Rough serialized byte size for local cache accounting without encoding JSON.
+    pub fn approx_bytes(&self) -> usize {
+        let payload = match self {
+            Self::AssistantMessage(item) => item.text.len(),
+            Self::Reasoning(item) => item.text.len(),
+            Self::ProposedPlan(item) => item.markdown.len(),
+            Self::CommandExecution(item) => {
+                item.input.len() + item.output.as_deref().map_or(0, str::len)
+            }
+            Self::FileChange(item) => {
+                item.file_name.len()
+                    + item.diff_str.as_deref().map_or(0, str::len)
+                    + item.old_str.as_deref().map_or(0, str::len)
+                    + item.new_str.as_deref().map_or(0, str::len)
+                    + item.error.as_deref().map_or(0, str::len)
+            }
+            Self::DynamicTool(item) => {
+                item.tool_name.as_deref().map_or(0, str::len)
+                    + item.viewed_image_path.as_deref().map_or(0, str::len)
+                    + item.input.as_ref().map_or(0, approx_json_bytes)
+                    + item.output.as_ref().map_or(0, approx_json_bytes)
+            }
+            Self::Other(unknown) => approx_json_map_bytes(&unknown.record),
+            _ => 0,
+        };
+        256usize
+            .saturating_add(self.title().map_or(0, str::len))
+            .saturating_add(payload)
+    }
+}
+
+fn approx_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(_) => 12,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(items) => items
+            .iter()
+            .fold(2usize, |acc, v| acc.saturating_add(approx_json_bytes(v) + 1)),
+        Value::Object(map) => approx_json_map_bytes(map),
+    }
+}
+
+fn approx_json_map_bytes(map: &Map<String, Value>) -> usize {
+    map.iter().fold(2usize, |acc, (k, v)| {
+        acc.saturating_add(k.len())
+            .saturating_add(approx_json_bytes(v))
+            .saturating_add(4)
+    })
 }
 
 turn_item! {
@@ -1028,5 +1080,8 @@ turn_item! {
         /// Wire-only: the output was withheld and can be fetched with `getTurnItem`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub output_omitted: Option<bool>,
+        /// Set when opt-in retention cleared this item's stored output after compaction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub output_expired: Option<bool>,
     }
 }

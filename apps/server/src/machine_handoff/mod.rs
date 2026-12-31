@@ -900,7 +900,7 @@ pub async fn project_options(
     let mut projects = vec![];
     for project in state
         .store
-        .list_projects()?
+        .people_projects()?
         .into_iter()
         .filter(|p| p.archived_at.is_none())
     {

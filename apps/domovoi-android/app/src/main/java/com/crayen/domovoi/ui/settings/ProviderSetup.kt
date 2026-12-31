@@ -87,6 +87,7 @@ fun ProviderSetup(p: ProviderView, update: (Event) -> Unit, openTerminal: () -> 
     var signingOut by remember { mutableStateOf(false) }
     val note: @Composable (String) -> Unit = { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
     Column(Modifier.fillMaxWidth().padding(horizontal = Space.l), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+        p.subscriptionChoice?.let { com.crayen.domovoi.ui.thread.SubscriptionChoiceCard(it, update) }
         if (p.canAuthenticate && !p.signedIn) {
             if (s.busy) {
                 if (s.url.isNotEmpty()) FilledTonalButton(onClick = { uri.openUri(s.url) }) { Text("Open Google sign-in") }

@@ -49,6 +49,7 @@ pub fn launch(service: &Resolved) -> Result<crate::providers::codex::Launch, Str
         set(key("env_key"), quoted(&env_key));
     }
     set(key("wire_api"), quoted("responses"));
+    set(key("requires_openai_auth"), "false".into());
     Ok(crate::providers::codex::Launch {
         args,
         env: credential
@@ -158,6 +159,7 @@ mod tests {
             "{args}"
         );
         assert!(args.contains("wire_api=\"responses\""), "{args}");
+        assert!(args.contains("requires_openai_auth=false"), "{args}");
         assert!(!args.contains("sk-private"));
         assert!(launch.custom);
         assert_eq!(launch.env.len(), 1);
@@ -168,6 +170,12 @@ mod tests {
         let keyless = super::launch(&service).unwrap();
         assert!(keyless.env.is_empty());
         assert!(!keyless.args.join(" ").contains("env_key"));
+        assert!(
+            keyless
+                .args
+                .join(" ")
+                .contains("requires_openai_auth=false")
+        );
     }
 
     #[test]

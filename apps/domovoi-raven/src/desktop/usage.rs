@@ -1,14 +1,13 @@
-//! The Usage page (tokens, cost, limits and balances), and the dialog that
+//! The Usage page (historical tokens and estimated cost), and the dialog that
 //! shows how full the open thread's context and its provider's limits are.
 
 use domovoi_core::Event;
 use domovoi_core::view::{
-    ContextUsageView, LimitWindowView, ProviderBalanceView, ProviderLimitsView,
-    ProviderPlanUsageView, SessionUsageView, UsageRowView, UsageSeriesPointView, UsageView,
+    ContextUsageView, SessionUsageView, UsageRowView, UsageSeriesPointView, UsageView,
 };
 use raven::*;
 
-use super::schedule::local_time;
+use super::limits::{account_balance, ago, limit_window, web_link};
 use super::ui::Action;
 use super::widgets::*;
 use super::workspace::Pane;
@@ -23,7 +22,6 @@ const CHART_HEIGHT: f32 = 160.0;
 
 pub struct UsagePane {
     pub root: Rid,
-    refresh: Rid,
     scroll: Rid,
     page: Rid,
     last: Option<UsageView>,
@@ -35,20 +33,14 @@ impl UsagePane {
         name(root, "usage-pane");
         let header = row(root, 8.0);
         fill(header, unsafe { Rwidget_create(R_WIDGET_SPACER) });
-        let refresh = chip(
-            header,
-            "Refresh limits",
-            actions,
-            Action::core(Event::RefreshUsageLimits),
-        );
-        name(refresh, "usage-refresh-limits");
+        let open_limits = chip(header, "Limits", actions, Action::OpenPane(Pane::Limits));
+        name(open_limits, "usage-open-limits");
         let scroll = fill(root, unsafe { Rwidget_create(R_WIDGET_SCROLL_BOX) });
         name(scroll, "usage-scroll");
         let page = add(scroll, panel(R_WIDGET_VBOX, 10.0));
         visible(root, false);
         Self {
             root,
-            refresh,
             scroll,
             page,
             last: None,
@@ -59,18 +51,6 @@ impl UsagePane {
         if self.last.as_ref() == Some(view) {
             return;
         }
-        unsafe {
-            Rbutton_set_text(
-                self.refresh,
-                if view.limits_refreshing {
-                    c"Refreshing…"
-                } else {
-                    c"Refresh limits"
-                }
-                .as_ptr(),
-            )
-        };
-        enabled(self.refresh, !view.limits_refreshing);
         redraw(self.page, self.scroll, || draw(self.page, view, actions));
         self.last = Some(view.clone());
     }
@@ -95,6 +75,19 @@ fn draw(page: Rid, view: &UsageView, actions: &Actions) {
         );
         name(pick, &format!("usage-days:{span}"));
     }
+    fill(spans, unsafe { Rwidget_create(R_WIDGET_SPACER) });
+    let refresh = chip(
+        spans,
+        if view.loading {
+            "Refreshing…"
+        } else {
+            "Refresh"
+        },
+        actions,
+        Action::core(Event::LoadUsage { days }),
+    );
+    name(refresh, "usage-refresh");
+    enabled(refresh, !view.loading);
     if let Some(error) = &view.error {
         note(page, error, "error-text");
     }
@@ -103,20 +96,6 @@ fn draw(page: Rid, view: &UsageView, actions: &Actions) {
     }
     if !view.providers.is_empty() {
         providers(page, view, actions);
-    }
-    if !view.balances.is_empty() {
-        let card = card_column(page, 10.0);
-        heading(card, "Account balances");
-        for balance in &view.balances {
-            account_balance(card, balance, actions);
-        }
-    }
-    if !view.account_usage.is_empty() {
-        let card = card_column(page, 10.0);
-        heading(card, "Account usage");
-        for usage in &view.account_usage {
-            plan_usage(card, usage, actions);
-        }
     }
     if view.rows.is_empty() {
         note(
@@ -150,13 +129,6 @@ fn draw(page: Rid, view: &UsageView, actions: &Actions) {
         heading(card, if view.hourly { "By hour" } else { "By day" });
         table(card, &view.rows, Some(view.hourly), priced, 360.0);
     }
-    if !view.limits.is_empty() {
-        let card = card_column(page, 12.0);
-        heading(card, "Limits");
-        for limits in &view.limits {
-            provider_limits(card, limits, actions);
-        }
-    }
     if !view.notice.is_empty() {
         note(page, &view.notice, "muted");
     }
@@ -177,14 +149,6 @@ fn compact(tokens: u64) -> String {
         1_000_000.. => format!("{:.1}M", tokens as f64 / 1e6),
         1_000.. => format!("{:.0}k", tokens as f64 / 1e3),
         _ => tokens.to_string(),
-    }
-}
-
-fn ago(checked: &str, word: &str) -> String {
-    match checked {
-        "" => String::new(),
-        "now" => format!("{word} now"),
-        _ => format!("{word} {checked} ago"),
     }
 }
 
@@ -235,6 +199,10 @@ fn dot(parent: Rid, tint: Tint) {
     }
 }
 
+pub(super) fn provider_dot(parent: Rid, key: &str) {
+    dot(parent, provider_tint(key));
+}
+
 /// Parts of a whole as one bar.
 fn parts(parent: Rid, values: impl Iterator<Item = (Tint, u64)>) {
     let line = row(parent, 2.0);
@@ -257,14 +225,6 @@ fn bar(parent: Rid, percent: u32, classes: &str, title: &str) {
         Rwidget_set_metric(widget, R_METRIC_CORNER_RADIUS, 999.0);
         Rprogress_bar_set_value(widget, percent.min(100) as f32 / 100.0);
         Rwidget_set_accessible_name(widget, string(title).as_ptr());
-    }
-}
-
-fn level(percent: u32) -> (&'static str, &'static str) {
-    match percent {
-        90.. => ("usage-high", "usage-high-text"),
-        75.. => ("usage-warn", "usage-warn-text"),
-        _ => ("usage-ok", "usage-ok-text"),
     }
 }
 
@@ -557,206 +517,6 @@ fn table(card: Rid, rows: &[UsageRowView], hourly: Option<bool>, priced: bool, t
     unsafe { Rwidget_set_size(widget, -1.0, height) };
 }
 
-fn web_link(parent: Rid, limits: &ProviderLimitsView, actions: &Actions) {
-    if limits.external_url.is_empty() {
-        return;
-    }
-    let text = if limits.external_label.is_empty() {
-        "Usage on the web"
-    } else {
-        &limits.external_label
-    };
-    chip(
-        parent,
-        text,
-        actions,
-        Action::OpenUrl(limits.external_url.clone()),
-    );
-}
-
-fn provider_limits(card: Rid, limits: &ProviderLimitsView, actions: &Actions) {
-    let column = add(card, panel(R_WIDGET_VBOX, 6.0));
-    let line = row(column, 8.0);
-    word(line, &limits.provider, 13.0, "row-title");
-    word(line, &ago(&limits.checked, "Updated"), 11.5, "muted");
-    fill(line, unsafe { Rwidget_create(R_WIDGET_SPACER) });
-    web_link(line, limits, actions);
-    if !limits.notice.is_empty() {
-        note(column, &limits.notice, "muted");
-    } else if limits.windows.is_empty() {
-        note(column, "No usage windows reported.", "muted");
-    }
-    for window in &limits.windows {
-        limit_window(column, window);
-    }
-}
-
-/// How much of a window is used, against how much of its time has passed.
-fn limit_window(parent: Rid, window: &LimitWindowView) {
-    let (fill_class, text_class) = level(window.percent);
-    let line = row(parent, 8.0);
-    wide(line, &window.label, 12.5, "row-title");
-    word(line, &format!("{}%", window.percent), 12.0, text_class);
-    bar(parent, window.percent, fill_class, &window.label);
-    let resets = match (window.resets.as_str(), local_time(&window.resets_at)) {
-        ("", _) => String::new(),
-        ("now", _) => "Resets now".into(),
-        (resets, Some(at)) => format!("Resets {resets} · {at}"),
-        (resets, None) => format!("Resets {resets}"),
-    };
-    let pace = match window.pace.as_str() {
-        "ahead" => "Ahead of pace",
-        "on" => "On pace",
-        "under" => "Under pace",
-        _ => "",
-    };
-    let passed = if window.elapsed_percent > 0 {
-        format!("{}% of the time has passed", window.elapsed_percent)
-    } else {
-        String::new()
-    };
-    let detail = [resets.as_str(), pace, &passed]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
-    if !detail.is_empty() {
-        note(parent, &detail, "muted");
-    }
-}
-
-fn account_line(
-    parent: Rid,
-    title: &str,
-    detail: &str,
-    refreshing: bool,
-    refresh: Event,
-    actions: &Actions,
-) -> Rid {
-    let column = add(parent, panel(R_WIDGET_VBOX, 4.0));
-    let line = row(column, 8.0);
-    word(line, title, 13.0, "row-title");
-    wide(line, detail, 11.5, "muted");
-    let again = chip(
-        line,
-        if refreshing {
-            "Refreshing…"
-        } else {
-            "Refresh"
-        },
-        actions,
-        Action::core(refresh),
-    );
-    enabled(again, !refreshing);
-    column
-}
-
-fn account_balance(card: Rid, balance: &ProviderBalanceView, actions: &Actions) {
-    let column = account_line(
-        card,
-        &balance.provider,
-        &ago(&balance.checked, "Checked"),
-        balance.refreshing,
-        Event::RefreshServiceBalance {
-            id: balance.service_id.clone(),
-        },
-        actions,
-    );
-    for amount in &balance.amounts {
-        add(
-            column,
-            label(&format!("{} {}", amount.currency, amount.total), 17.0, true),
-        );
-        let parts = [
-            (&amount.granted, "granted"),
-            (&amount.topped_up, "topped up"),
-        ]
-        .into_iter()
-        .filter(|(value, _)| !value.is_empty())
-        .map(|(value, word)| format!("{value} {word}"))
-        .collect::<Vec<_>>();
-        if !parts.is_empty() {
-            note(column, &parts.join(" · "), "muted");
-        }
-    }
-    if balance.observed && balance.amounts.is_empty() {
-        note(column, "No balance reported.", "muted");
-    } else if !balance.observed && balance.issue.is_empty() {
-        note(column, "Not checked yet.", "muted");
-    }
-    if balance.observed && !balance.usable {
-        note(
-            column,
-            &format!(
-                "{} says this account cannot currently make requests.",
-                balance.provider
-            ),
-            "usage-warn-text",
-        );
-    }
-    if !balance.issue.is_empty() {
-        note(column, &balance.issue, "muted");
-    }
-}
-
-/// A plan's quotas are the provider's own percentages: never an alert color.
-fn plan_usage(card: Rid, usage: &ProviderPlanUsageView, actions: &Actions) {
-    let plan = if usage.plan.is_empty() {
-        String::new()
-    } else {
-        format!("Plan: {}", usage.plan)
-    };
-    let detail = [plan, ago(&usage.checked, "Checked")]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let column = account_line(
-        card,
-        &usage.provider,
-        &detail,
-        usage.refreshing,
-        Event::RefreshServiceUsage {
-            id: usage.service_id.clone(),
-        },
-        actions,
-    );
-    let quota = |title: &str, percent: &str, filled: u32, resets: &str| {
-        let line = row(column, 8.0);
-        wide(line, title, 12.5, "meta");
-        word(line, percent, 12.0, "meta");
-        bar(column, filled, "usage-ok", title);
-        match resets {
-            "" => {}
-            "now" => {
-                note(column, "Resets now", "muted");
-            }
-            _ => {
-                note(column, &format!("Resets {resets}"), "muted");
-            }
-        }
-    };
-    for window in &usage.windows {
-        quota(
-            &window.label,
-            &window.percent,
-            window.bar_percent,
-            &window.resets,
-        );
-    }
-    if let Some(tools) = &usage.mcp_tools {
-        quota(&tools.label, &tools.percent, tools.bar_percent, "");
-    }
-    if usage.observed && usage.windows.is_empty() {
-        note(column, "No plan usage was reported for this key.", "muted");
-    } else if !usage.observed && usage.issue.is_empty() {
-        note(column, "Not checked yet.", "muted");
-    }
-    if !usage.issue.is_empty() {
-        note(column, &usage.issue, "usage-warn-text");
-    }
-}
-
 /// The dialog behind the header's usage pill. It follows the view while open:
 /// OpenCode's context arrives after it is asked for.
 #[derive(Default)]
@@ -779,7 +539,13 @@ impl UsageDetails {
         let buttons = row(root, 8.0);
         chip(
             buttons,
-            "All usage",
+            "Limits",
+            actions,
+            Action::UsageDetailsDone(Some(Box::new(Action::OpenPane(Pane::Limits)))),
+        );
+        chip(
+            buttons,
+            "Usage",
             actions,
             Action::UsageDetailsDone(Some(Box::new(Action::OpenPane(Pane::Usage)))),
         );

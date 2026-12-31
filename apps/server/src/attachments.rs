@@ -15,6 +15,10 @@
 use crate::rpc::shell::{RecordOrNot, count_or_zero, if_fits, list_if_list, text_or_empty};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+pub use domovoi_media::asset::Failure;
+pub(crate) use domovoi_media::asset::{
+    HmacSha256, sign, sign_asset_claims, signing_key, verify_asset_claims,
+};
 use domovoi_model::typed::{
     AssetCreateUrlResult, ChatAttachment, ImageAttachment, ImageSource,
     PersistChatAttachmentsResult,
@@ -28,8 +32,6 @@ pub const UPLOAD_ROUTE_PREFIX: &str = "/api/attachments/upload";
 const UPLOAD_URL_TTL_MS: i64 = 10 * 60_000;
 const PENDING: &str = "pending";
 const THREAD_SEGMENT_MAX_CHARS: usize = 80;
-
-type HmacSha256 = hmac::Hmac<Sha256>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -55,71 +57,8 @@ struct ReadClaims {
     expires_at: i64,
 }
 
-/// A failed call about attachments, written as its tagged error.
-#[derive(Debug, thiserror::Error, Serialize)]
-#[serde(tag = "_tag")]
-pub enum Failure {
-    /// The key upload URLs are signed with could not be read or made (`AttachmentUploadSigningKeyError`).
-    #[error("the attachment upload signing key could not be loaded: {cause}")]
-    #[serde(rename = "AttachmentUploadSigningKeyError")]
-    SigningKey { cause: String },
-
-    /// No URL was made for an attachment. t3code has no error of this name:
-    /// its `assets.createUrl` fails with one of `AssetAccessError`.
-    #[error("{message}")]
-    #[serde(rename = "AssetUrlError")]
-    AssetUrl { message: String },
-
-    #[error("{message}")]
-    #[serde(rename = "PersistChatAttachmentsError")]
-    Persist { message: String },
-}
-
 pub fn dir(userdata: &Path) -> PathBuf {
     userdata.join("attachments")
-}
-
-fn signing_key(userdata: &Path) -> std::io::Result<Vec<u8>> {
-    static LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
-    let _guard = LOCK.lock();
-    let path = userdata.join("attachment-signing-key");
-    match std::fs::read(&path) {
-        Ok(k) if k.len() >= 32 => Ok(k),
-        _ => {
-            let key = crate::util::random_bytes::<32>().to_vec();
-            // Whoever reads it can sign upload and asset URLs.
-            std::io::Write::write_all(&mut crate::util::create_private(&path, false)?, &key)?;
-            Ok(key)
-        }
-    }
-}
-
-fn sign(key: &[u8], payload: &str) -> String {
-    let mut mac = HmacSha256::new_from_slice(key).expect("any key length");
-    mac.update(payload.as_bytes());
-    URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-}
-
-pub(crate) fn sign_asset_claims(
-    userdata: &Path,
-    claims: &impl Serialize,
-) -> std::io::Result<String> {
-    let key = signing_key(userdata)?;
-    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims)?);
-    Ok(format!("{payload}.{}", sign(&key, &payload)))
-}
-
-pub(crate) fn verify_asset_claims<T: serde::de::DeserializeOwned>(
-    userdata: &Path,
-    token: &str,
-) -> Option<T> {
-    let (payload, signature) = token.split_once('.')?;
-    let key = std::fs::read(userdata.join("attachment-signing-key")).ok()?;
-    let mut mac = HmacSha256::new_from_slice(&key).ok()?;
-    mac.update(payload.as_bytes());
-    mac.verify_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?)
-        .ok()?;
-    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
 }
 
 /// `attachmentFileExtension`: a short lowercase extension, else `.bin`.

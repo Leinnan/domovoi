@@ -16,18 +16,22 @@ sealed interface Screen {
     data object Git : Screen
     data object ImportSessions : Screen
     data object BrowseFolders : Screen
+    data object CloneRepository : Screen
     data object AddServer : Screen
     data object Integrations : Screen
     data object Issues : Screen
     data object PullRequests : Screen
     data class RelatedPullRequest(val key: String) : Screen
+    data object Limits : Screen
     data object Usage : Screen
+    data object Bots : Screen
     data object Settings : Screen
     data class ServerHub(val environmentId: String) : Screen
     data object ServerSettings : Screen
     /** What this device is notified of. */
     data object Notifications : Screen
     data object ServerProjects : Screen
+    data object ServerTags : Screen
     data object ArchivedThreads : Screen
     data object Providers : Screen
     data object Models : Screen
@@ -63,17 +67,21 @@ fun Screen.encode(): String = when (this) {
     Screen.Git -> "git"
     Screen.ImportSessions -> "import-sessions"
     Screen.BrowseFolders -> "browse-folders"
+    Screen.CloneRepository -> "clone-repository"
     Screen.AddServer -> "add-server"
     Screen.Integrations -> "integrations"
     Screen.Issues -> "issues"
     Screen.PullRequests -> "pull-requests"
     is Screen.RelatedPullRequest -> "related-pull-request:$key"
+    Screen.Limits -> "limits"
     Screen.Usage -> "usage"
+    Screen.Bots -> "bots"
     Screen.Settings -> "settings"
     is Screen.ServerHub -> "server-hub:$environmentId"
     Screen.ServerSettings -> "server-settings"
     Screen.Notifications -> "notifications"
     Screen.ServerProjects -> "server-projects"
+    Screen.ServerTags -> "server-tags"
     Screen.ArchivedThreads -> "archived-threads"
     Screen.Providers -> "providers"
     Screen.Models -> "models"
@@ -86,10 +94,10 @@ fun Screen.encode(): String = when (this) {
 /** The screens that carry nothing, by their saved name. */
 private val plainScreens: Map<String, Screen> = listOf(
     Screen.Threads, Screen.NewThread, Screen.Diff, Screen.Artifacts, Screen.Terminal, Screen.HostTerminals, Screen.SideChat, Screen.Files,
-    Screen.Git, Screen.ImportSessions, Screen.BrowseFolders, Screen.AddServer, Screen.Integrations, Screen.Issues,
-    Screen.PullRequests, Screen.Usage, Screen.Settings, Screen.ServerSettings, Screen.ServerProjects,
-    Screen.ArchivedThreads, Screen.Providers, Screen.Models, Screen.AgentTools, Screen.ScheduledTasks, Screen.Maintenance, Screen.Access,
-    Screen.Notifications,
+    Screen.Git, Screen.ImportSessions, Screen.BrowseFolders, Screen.CloneRepository, Screen.AddServer, Screen.Integrations, Screen.Issues,
+    Screen.PullRequests, Screen.Limits, Screen.Usage, Screen.Settings, Screen.ServerSettings, Screen.ServerProjects,
+    Screen.ServerTags, Screen.ArchivedThreads, Screen.Providers, Screen.Models, Screen.AgentTools, Screen.ScheduledTasks, Screen.Maintenance, Screen.Access,
+    Screen.Notifications, Screen.Bots,
 ).associateBy { it.encode() }
 
 /** The screen `text` names, or null for one this build doesn't know. */
@@ -112,7 +120,7 @@ fun decodeScreen(text: String): Screen? {
  */
 private fun Screen.needsLiveCore(): Boolean = when (this) {
     Screen.NewThread, Screen.Diff, Screen.Artifacts, Screen.Terminal, Screen.HostTerminals, Screen.SideChat, Screen.Files, Screen.Git,
-    Screen.BrowseFolders, Screen.ImportSessions, is Screen.RelatedPullRequest -> true
+    Screen.BrowseFolders, Screen.CloneRepository, Screen.ImportSessions, is Screen.RelatedPullRequest -> true
     else -> false
 }
 

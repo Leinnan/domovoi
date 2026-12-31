@@ -15,7 +15,9 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(20);
+const CHECK_TIMEOUT_REMOTE: Duration = Duration::from_secs(20);
+const CHECK_TIMEOUT_LOCAL: Duration = Duration::from_secs(90);
 const MAX_BODY: usize = 256 * 1024;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -71,17 +73,28 @@ impl Target {
     }
 }
 
-fn client() -> Result<reqwest::Client, String> {
+pub(super) fn client_with_timeout(timeout: Duration) -> Result<reqwest::Client, String> {
     // Installed once per process; a second install is refused harmlessly.
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
-        .timeout(TIMEOUT)
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("Could not prepare the check: {e}"))
 }
 
-fn authorize(
+fn check_timeout(url: &str) -> Duration {
+    if reqwest::Url::parse(url)
+        .ok()
+        .is_some_and(|u| super::endpoint::is_local(&u))
+    {
+        CHECK_TIMEOUT_LOCAL
+    } else {
+        CHECK_TIMEOUT_REMOTE
+    }
+}
+
+pub(super) fn authorize(
     request: reqwest::RequestBuilder,
     driver: &str,
     target: &Target,
@@ -103,7 +116,7 @@ fn authorize(
 }
 
 /// A body, cut at the size limit.
-async fn body(response: reqwest::Response) -> String {
+pub(super) async fn body(response: reqwest::Response) -> String {
     let bytes = response.bytes().await.unwrap_or_default();
     String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_BODY)]).into_owned()
 }
@@ -151,7 +164,7 @@ pub fn refused(
     }
 }
 
-fn unreachable(label: &str, error: &reqwest::Error) -> String {
+pub(super) fn unreachable(label: &str, error: &reqwest::Error) -> String {
     if error.is_timeout() {
         format!("{label} did not answer in time.")
     } else if error.is_redirect() || error.status().is_some_and(|s| s.is_redirection()) {
@@ -220,7 +233,22 @@ fn outcome(ok: bool, message: String) -> ModelServiceCheck {
 pub async fn check(target: &Target, driver: &str) -> ModelServiceCheck {
     let label = &target.label;
     let key = target.credential.as_deref();
-    let client = match client() {
+    let timeout = match driver {
+        CLAUDE => target
+            .endpoints
+            .anthropic
+            .as_ref()
+            .map(|e| check_timeout(&e.url))
+            .unwrap_or(CHECK_TIMEOUT_REMOTE),
+        CODEX => target
+            .endpoints
+            .responses
+            .as_ref()
+            .map(|e| check_timeout(&e.url))
+            .unwrap_or(CHECK_TIMEOUT_REMOTE),
+        _ => CHECK_TIMEOUT_REMOTE,
+    };
+    let client = match client_with_timeout(timeout) {
         Ok(client) => client,
         Err(message) => return outcome(false, message),
     };
@@ -288,17 +316,21 @@ pub async fn check(target: &Target, driver: &str) -> ModelServiceCheck {
         }
         let text = body(response).await;
         if !status.is_success() {
-            return outcome(
-                false,
-                refused(
-                    label,
-                    &model,
-                    status.as_u16(),
-                    &text,
-                    key,
-                    target.preset.as_deref(),
-                ),
+            let mut message = refused(
+                label,
+                &model,
+                status.as_u16(),
+                &text,
+                key,
+                target.preset.as_deref(),
             );
+            if driver == CODEX
+                && status.as_u16() == 404
+                && target.preset.as_deref() == Some(super::omlx::PRESET_ID)
+            {
+                message.push_str(" This oMLX server did not answer /v1/responses; update oMLX to a version with Responses API support, or disable Codex for this service.");
+            }
+            return outcome(false, message);
         }
         if !shaped(driver, &text) {
             // Some vendors answer an error with a success status.
@@ -336,9 +368,54 @@ struct ListedModel {
     context_length: Option<u64>,
     #[serde(default)]
     context_window: Option<u64>,
+    #[serde(default)]
+    max_model_len: Option<u64>,
 }
 
-/// The models `driver`'s endpoint lists (`GET …/models`).
+fn shared_omlx_origin(target: &Target) -> bool {
+    target.preset.as_deref() == Some(super::omlx::PRESET_ID)
+        && target
+            .endpoints
+            .anthropic
+            .as_ref()
+            .zip(target.endpoints.responses.as_ref())
+            .is_some_and(|(a, r)| {
+                let trimmed = r.url.trim_end_matches('/');
+                let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+                super::omlx::same_origin(&a.url, root)
+            })
+}
+
+fn parse_listed_models(text: &str, agents: Option<Vec<String>>, label: &str) -> Result<Vec<ModelServiceModel>, String> {
+    let list: ModelList = serde_json::from_str(text)
+        .map_err(|_| format!("{label} does not list its models in a form this server reads."))?;
+    let mut models: Vec<ModelServiceModel> = list
+        .data
+        .into_iter()
+        .filter(|m| !m.id.trim().is_empty() && m.id.len() <= 200)
+        .map(|m| ModelServiceModel {
+            label: m
+                .display_name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| m.id.clone()),
+            context_window: m
+                .context_window
+                .or(m.context_length)
+                .or(m.max_model_len)
+                .filter(|w| *w > 0),
+            agents: agents.clone(),
+            id: m.id,
+            ..Default::default()
+        })
+        .collect();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id == b.id);
+    models.truncate(500);
+    Ok(models)
+}
+
+/// The models `driver`'s endpoint lists (`GET …/models`, preferring
+/// `/v1/models/status` for oMLX).
 pub async fn discover(target: &Target, driver: &str) -> Result<Vec<ModelServiceModel>, String> {
     let label = &target.label;
     let url = match driver {
@@ -355,7 +432,30 @@ pub async fn discover(target: &Target, driver: &str) -> Result<Vec<ModelServiceM
         _ => None,
     }
     .ok_or_else(|| format!("{label} has no address for that agent."))?;
-    let mut request = client()?.get(url);
+    let client = client_with_timeout(DISCOVER_TIMEOUT)?;
+    let agents = if shared_omlx_origin(target) {
+        None
+    } else {
+        Some(vec![driver.to_owned()])
+    };
+    if target.preset.as_deref() == Some(super::omlx::PRESET_ID) {
+        let base_url = match driver {
+            CLAUDE => target.endpoints.anthropic.as_ref().map(|a| a.url.as_str()),
+            CODEX => target.endpoints.responses.as_ref().map(|r| {
+                let trimmed = r.url.trim_end_matches('/');
+                trimmed.strip_suffix("/v1").unwrap_or(trimmed)
+            }),
+            _ => None,
+        };
+        if let Some(base_url) = base_url
+            && let Some(models) =
+                super::omlx::fetch_status_models(&client, base_url, driver, target, agents.clone())
+                    .await?
+        {
+            return Ok(models);
+        }
+    }
+    let mut request = client.get(url);
     if driver == CLAUDE {
         request = request.header("anthropic-version", ANTHROPIC_VERSION);
     }
@@ -375,27 +475,7 @@ pub async fn discover(target: &Target, driver: &str) -> Result<Vec<ModelServiceM
             target.preset.as_deref(),
         ));
     }
-    let list: ModelList = serde_json::from_str(&text)
-        .map_err(|_| format!("{label} does not list its models in a form this server reads."))?;
-    let mut models: Vec<ModelServiceModel> = list
-        .data
-        .into_iter()
-        .filter(|m| !m.id.trim().is_empty() && m.id.len() <= 200)
-        .map(|m| ModelServiceModel {
-            label: m
-                .display_name
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| m.id.clone()),
-            context_window: m.context_window.or(m.context_length).filter(|w| *w > 0),
-            agents: Some(vec![driver.to_owned()]),
-            id: m.id,
-            ..Default::default()
-        })
-        .collect();
-    models.sort_by(|a, b| a.id.cmp(&b.id));
-    models.dedup_by(|a, b| a.id == b.id);
-    models.truncate(500);
-    Ok(models)
+    parse_listed_models(&text, agents, label)
 }
 
 #[cfg(test)]
@@ -483,5 +563,87 @@ mod tests {
         };
         // Sent as Claude Code sends it: without its 1M-context mark.
         assert_eq!(target.claude_models(), vec!["big", "small"]);
+    }
+
+    #[test]
+    fn parses_max_model_len_and_uses_longer_timeout_for_local_endpoints() {
+        let models = parse_listed_models(
+            r#"{"data":[{"id":"qwen","max_model_len":65536},{"id":"other","context_length":32768,"max_model_len":16384}]}"#,
+            None,
+            "oMLX",
+        )
+        .unwrap();
+        assert_eq!(models[0].id, "other");
+        assert_eq!(models[0].context_window, Some(32768));
+        assert_eq!(models[1].id, "qwen");
+        assert_eq!(models[1].context_window, Some(65536));
+        assert!(models.iter().all(|m| m.agents.is_none()));
+
+        assert_eq!(check_timeout("http://127.0.0.1:8000"), CHECK_TIMEOUT_LOCAL);
+        assert_eq!(check_timeout("http://localhost:8000/v1"), CHECK_TIMEOUT_LOCAL);
+        assert_eq!(
+            check_timeout("https://api.deepseek.com/anthropic"),
+            CHECK_TIMEOUT_REMOTE
+        );
+    }
+
+    #[test]
+    fn shared_omlx_origin_matches_same_host_dual_endpoint_only() {
+        let omlx = Target {
+            label: "oMLX".into(),
+            endpoints: ModelServiceEndpoints {
+                anthropic: Some(domovoi_model::typed::ModelServiceAnthropicEndpoint {
+                    url: "http://localhost:8000".into(),
+                    ..Default::default()
+                }),
+                responses: Some(domovoi_model::typed::ModelServiceResponsesEndpoint {
+                    url: "http://127.0.0.1:8000/v1".into(),
+                }),
+            },
+            models: vec![],
+            credential: None,
+            preset: Some("omlx".into()),
+        };
+        assert!(shared_omlx_origin(&omlx));
+
+        let other_preset = Target {
+            preset: Some("custom".into()),
+            ..omlx
+        };
+        assert!(!shared_omlx_origin(&other_preset));
+    }
+
+    #[tokio::test]
+    async fn codex_404_on_omlx_explains_responses_api_requirement() {
+        use axum::{Router, http::StatusCode, routing::post};
+        let app = Router::new().route(
+            "/v1/responses",
+            post(|| async { (StatusCode::NOT_FOUND, "{}") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let target = Target {
+            label: "oMLX".into(),
+            endpoints: ModelServiceEndpoints {
+                anthropic: None,
+                responses: Some(domovoi_model::typed::ModelServiceResponsesEndpoint {
+                    url: format!("http://127.0.0.1:{}/v1", addr.port()),
+                }),
+            },
+            models: vec![ModelServiceModel {
+                id: "qwen".into(),
+                label: "Qwen".into(),
+                ..Default::default()
+            }],
+            credential: None,
+            preset: Some("omlx".into()),
+        };
+        let result = check(&target, CODEX).await;
+        assert!(!result.ok);
+        assert!(result.message.contains("/v1/responses"), "{}", result.message);
+        task.abort();
     }
 }

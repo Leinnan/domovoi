@@ -11,6 +11,110 @@ import SwiftUI
 final class MacTranscriptScrollState {
     var following = true
     var unseen = false
+    /// Your messages in the thread, for the overview at the right edge, and
+    /// the one being read.
+    var messages: [Message] = []
+    var reading: String?
+
+    struct Message: Equatable, Identifiable {
+        let id: String
+        let text: String
+    }
+}
+
+/// The Go menu's Previous and Next Message, for the transcript on screen.
+enum MessageSteps {
+    static let name = Notification.Name("domovoi.stepMessage")
+    @MainActor static func post(_ delta: Int) { NotificationCenter.default.post(name: name, object: delta) }
+    @MainActor static func show(_ id: String) { NotificationCenter.default.post(name: name, object: id) }
+}
+
+enum MacTranscriptMode: Equatable {
+    case mainThread
+    case sideChat
+}
+
+/// Non-row state `MacTranscriptController` needs, shared by the main thread
+/// and the macOS side chat inspector pane.
+struct MacTranscriptChrome: Equatable {
+    let id: String
+    let status: String
+    let working: Bool
+    let loading: Bool
+    let hasEarlier: Bool
+    let loadingEarlier: Bool
+    let itemsEmpty: Bool
+    let pendingSends: [PendingSendView]
+    let workingSinceMs: Int64
+    let workingActivity: WorkingActivityView?
+    let queued: [QueuedMessageView]
+    let queueHeld: Bool
+    let backgroundTasks: [BackgroundTaskView]
+    let findActiveItemId: String?
+    let parent: ThreadLinkView?
+    let canMergeBack: Bool
+    let canAskSideChat: Bool
+    let limitResets: String
+    let limitPlan: String
+    let subscriptionChoice: SubscriptionChoiceView?
+    let untrustedFolder: UntrustedFolderView?
+    let emptyHint: ThreadChrome?
+    let showsHint: Bool
+    let isSideChatEmpty: Bool
+
+    init(_ thread: ThreadChrome) {
+        id = thread.id
+        status = thread.status
+        working = thread.working
+        loading = thread.loading
+        hasEarlier = thread.hasEarlier
+        loadingEarlier = thread.loadingEarlier
+        itemsEmpty = thread.itemsEmpty
+        pendingSends = thread.pendingSends
+        workingSinceMs = thread.workingSinceMs
+        workingActivity = thread.workingActivity
+        queued = thread.queued
+        queueHeld = thread.queueHeld
+        backgroundTasks = thread.backgroundTasks
+        findActiveItemId = thread.find?.activeItemId
+        parent = thread.parent
+        canMergeBack = thread.canMergeBack
+        canAskSideChat = thread.canAskSideChat
+        limitResets = thread.limitResets
+        limitPlan = thread.limitPlan
+        subscriptionChoice = thread.subscriptionChoice
+        untrustedFolder = thread.untrustedFolder
+        emptyHint = thread
+        showsHint = thread.showsHint
+        isSideChatEmpty = false
+    }
+
+    init(sideChat chat: SideChatChrome) {
+        id = chat.key
+        status = chat.status
+        working = chat.working
+        loading = chat.loading
+        hasEarlier = chat.hasEarlier
+        loadingEarlier = chat.loadingEarlier
+        itemsEmpty = chat.itemsEmpty
+        pendingSends = chat.pendingSends
+        workingSinceMs = chat.workingSinceMs
+        workingActivity = chat.workingActivity
+        queued = []
+        queueHeld = false
+        backgroundTasks = []
+        findActiveItemId = nil
+        parent = nil
+        canMergeBack = false
+        canAskSideChat = false
+        limitResets = ""
+        limitPlan = ""
+        subscriptionChoice = nil
+        untrustedFolder = nil
+        emptyHint = nil
+        showsHint = false
+        isSideChatEmpty = chat.itemsEmpty && chat.pendingSends.isEmpty && !chat.working && !chat.loading
+    }
 }
 
 /// Native AppKit virtualized transcript for macOS: persistent `NSScrollView` +
@@ -18,10 +122,12 @@ final class MacTranscriptScrollState {
 /// jump-free automatic history pagination, and two-tier recycled cells.
 struct MacTranscriptView: View {
     @ObservedObject var core: Core
-    let thread: ThreadChrome
+    let thread: MacTranscriptChrome
+    let mode: MacTranscriptMode
     var artifactJump: String? = nil
 
     @AppStorage(AppPreferenceKeys.transcriptTextScale) private var rawScale = TranscriptTextScale.default.rawValue
+    @AppStorage(AppPreferenceKeys.keepWorkOpen) private var keepWorkOpen = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openDiff) private var openDiff
@@ -31,22 +137,38 @@ struct MacTranscriptView: View {
     @State private var showingImages: ImageGallery?
     @State private var jumpToEndToken = 0
 
+    init(core: Core, thread: ThreadChrome, artifactJump: String? = nil) {
+        self.core = core
+        self.thread = MacTranscriptChrome(thread)
+        self.mode = .mainThread
+        self.artifactJump = artifactJump
+    }
+
+    init(core: Core, sideChat: SideChatChrome) {
+        self.core = core
+        self.thread = MacTranscriptChrome(sideChat: sideChat)
+        self.mode = .sideChat
+        self.artifactJump = nil
+    }
+
     private var textScale: TranscriptTextScale {
         TranscriptTextScale(rawValue: rawScale) ?? .default
     }
 
     var body: some View {
-        let lines = core.view.lines
-        let retryBlocked = core.view.retryBlocked
-        let rowsVersion = core.view.rowsVersion
+        let lines = mode == .sideChat ? core.view.sideChatLines : core.view.lines
+        let retryBlocked = mode == .sideChat ? false : core.view.retryBlocked
+        let rowsVersion = mode == .sideChat ? core.view.sideChatRowsVersion : core.view.rowsVersion
         MacTranscriptRepresentable(
             core: core,
+            mode: mode,
             thread: thread,
             lines: lines,
             rowsVersion: rowsVersion,
             retryBlocked: retryBlocked,
             artifactJump: artifactJump,
             textScale: textScale,
+            keepWorkOpen: keepWorkOpen,
             colorScheme: colorScheme,
             reduceMotion: reduceMotion,
             scrollState: scrollState,
@@ -55,11 +177,96 @@ struct MacTranscriptView: View {
             openDiff: openDiff,
             openThread: openThread
         )
+        // Rows fade out at the edges instead of being cut by the toolbar and
+        // the composer. At rest the insets keep the first and last row clear.
+        .mask {
+            VStack(spacing: 0) {
+                LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: Space.m)
+                Color.black
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: Space.s)
+            }
+        }
         .imageGallery($showingImages)
-        .overlay(alignment: .bottomTrailing) {
+        .overlay {
+            // Only where the column leaves a margin for it.
+            if mode == .mainThread {
+                GeometryReader { room in
+                    if room.size.width >= Space.column + Space.xxl * 2 {
+                        MessageOverview(state: scrollState).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                    }
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
             JumpToEndOverlay(state: scrollState) {
                 jumpToEndToken &+= 1
             }
+        }
+    }
+}
+
+/// A mark for each of your messages at the right edge of a long thread: the one
+/// being read is darker, pointing at one shows its words, a click goes there.
+private struct MessageOverview: View {
+    let state: MacTranscriptScrollState
+    @State private var pointed: String?
+
+    /// Fewer than this are easier to scroll to.
+    private static let fewest = 4
+    /// More than this and the marks thin out, first and last kept.
+    private static let most = 40
+
+    private var marks: [MacTranscriptScrollState.Message] {
+        let all = state.messages
+        guard all.count > Self.most else { return all }
+        return (0..<Self.most).map { all[$0 * (all.count - 1) / (Self.most - 1)] }
+    }
+
+    /// The mark at or before the message being read.
+    private var current: String? {
+        guard let reading = state.messages.firstIndex(where: { $0.id == state.reading }) else { return nil }
+        let before = Set(state.messages[...reading].map(\.id))
+        return marks.last { before.contains($0.id) }?.id
+    }
+
+    var body: some View {
+        if state.messages.count >= Self.fewest {
+            let current = current
+            VStack(alignment: .trailing, spacing: 0) {
+                ForEach(marks) { message in
+                    Button { MessageSteps.show(message.id) } label: {
+                        Capsule()
+                            .fill(.primary.opacity(message.id == current ? 0.7 : pointed == message.id ? 0.5 : 0.2))
+                            .frame(width: message.id == current || pointed == message.id ? 16 : 10, height: 2)
+                            .frame(width: 20, height: 9, alignment: .trailing)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { over in
+                        if over { pointed = message.id } else if pointed == message.id { pointed = nil }
+                    }
+                    .overlay(alignment: .trailing) {
+                        if pointed == message.id {
+                            Text(message.text)
+                                .font(TypeRole.note)
+                                .lineLimit(2)
+                                .frame(maxWidth: 260, alignment: .leading)
+                                .fixedSize()
+                                .padding(.horizontal, Space.s)
+                                .padding(.vertical, Space.xs)
+                                .glassPanel(in: RoundedRectangle(cornerRadius: Radius.chip, style: .continuous))
+                                .offset(x: -26)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .zIndex(pointed == message.id ? 1 : 0)
+                    .accessibilityLabel("Your message: \(message.text)")
+                }
+            }
+            // Beside the scroller, not under it.
+            .padding(.trailing, Space.l)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Your messages")
         }
     }
 }
@@ -88,7 +295,6 @@ private struct JumpToEndOverlay: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(state.unseen ? "New output, jump to the end" : "Jump to the end")
-                .padding(.trailing, Space.l)
                 .padding(.bottom, Space.m)
                 .transition(.scale(scale: 0.6).combined(with: .opacity))
             }
@@ -134,12 +340,14 @@ private final class MacTranscriptTableView: NSTableView {
 
 private struct MacTranscriptRepresentable: NSViewRepresentable {
     let core: Core
-    let thread: ThreadChrome
+    let mode: MacTranscriptMode
+    let thread: MacTranscriptChrome
     let lines: [PreparedTranscriptLine]
     let rowsVersion: Int
     let retryBlocked: Bool
     let artifactJump: String?
     let textScale: TranscriptTextScale
+    let keepWorkOpen: Bool
     let colorScheme: ColorScheme
     let reduceMotion: Bool
     let scrollState: MacTranscriptScrollState
@@ -149,7 +357,7 @@ private struct MacTranscriptRepresentable: NSViewRepresentable {
     let openThread: (@MainActor (String) -> Void)?
 
     func makeCoordinator() -> MacTranscriptController {
-        MacTranscriptController(core: core, scrollState: scrollState)
+        MacTranscriptController(core: core, scrollState: scrollState, mode: mode)
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -164,6 +372,7 @@ private struct MacTranscriptRepresentable: NSViewRepresentable {
             retryBlocked: retryBlocked,
             artifactJump: artifactJump,
             textScale: textScale,
+            keepWorkOpen: keepWorkOpen,
             colorScheme: colorScheme,
             reduceMotion: reduceMotion,
             jumpToEndToken: jumpToEndToken,
@@ -179,6 +388,7 @@ private struct MacTranscriptRepresentable: NSViewRepresentable {
 final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private let core: Core
     private let scrollState: MacTranscriptScrollState
+    private let mode: MacTranscriptMode
 
     private let scrollView = NSScrollView()
     private let tableView = MacTranscriptTableView()
@@ -187,8 +397,15 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
     private var entries: [MacTranscriptEntry] = []
     private var entryIndexById: [String: Int] = [:]
     private var currentThreadId: String = ""
-    private var currentChrome: ThreadChrome?
+    private var currentChrome: MacTranscriptChrome?
+    private var localAnchors: [String: String] = [:]
+    private var localPositions: [String: ScrollMemory.SavedPosition] = [:]
+
+    private var gutter: CGFloat { mode == .sideChat ? Space.l : Space.gutter }
+    /// The lines to see, and all there are, those in a closed fold included.
     private var currentLines: [PreparedTranscriptLine] = []
+    private var allLines: [PreparedTranscriptLine] = []
+    private var folds = FoldState()
     private var lastRowsVersion = -1
     private var lastPendingSendCount = 0
     private var lastJumpToEndToken = 0
@@ -233,7 +450,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
     private var heightCache: [HeightKey: CGFloat] = [:]
     private var warmHeightCaches: [String: [HeightKey: CGFloat]] = [:]
     private var warmHeightOrder: [String] = []
-    private static let maxWarmThreads = 8
+    private static let maxWarmThreads = 24
     private var dynamicHeights: [String: (width: Int, epoch: UInt64, height: CGFloat)] = [:]
     private var pendingHeightRowIds: Set<String> = []
     private var pendingInvalidatedIds: Set<String> = []
@@ -245,9 +462,10 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
     private var widthRelayoutScheduled = false
     private var observers: [NSObjectProtocol] = []
 
-    init(core: Core, scrollState: MacTranscriptScrollState) {
+    init(core: Core, scrollState: MacTranscriptScrollState, mode: MacTranscriptMode = .mainThread) {
         self.core = core
         self.scrollState = scrollState
+        self.mode = mode
         super.init()
     }
 
@@ -260,13 +478,15 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
     func makeScrollView() -> NSScrollView {
         column.resizingMask = .autoresizingMask
         tableView.addTableColumn(column)
-        tableView.identifier = SidebarFocus.transcriptTableIdentifier
+        if mode == .mainThread {
+            tableView.identifier = SidebarFocus.transcriptTableIdentifier
+        }
         tableView.headerView = nil
         tableView.backgroundColor = .clear
         tableView.selectionHighlightStyle = .none
         tableView.allowsEmptySelection = true
         tableView.allowsMultipleSelection = false
-        tableView.intercellSpacing = NSSize(width: 0, height: Space.m)
+        tableView.intercellSpacing = NSSize(width: 0, height: ChatMetrics.rowGap)
         tableView.style = .plain
         tableView.usesAutomaticRowHeights = false
         tableView.rowSizeStyle = .custom
@@ -301,18 +521,127 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
                 self?.handleScrollChanged()
             }
         })
+        if mode == .mainThread {
+            observers.append(center.addObserver(forName: MessageSteps.name, object: nil, queue: .main) { [weak self] note in
+                let delta = note.object as? Int
+                let id = note.object as? String
+                MainActor.assumeIsolated {
+                    if let delta { self?.stepMessage(delta) }
+                    if let id { self?.showMessage(id) }
+                }
+            })
+        }
         return scrollView
+    }
+
+    // MARK: - Your messages
+
+    /// Reads the thread's own messages again after its lines changed.
+    private func updateMessages() {
+        let messages = entries.compactMap { entry -> MacTranscriptScrollState.Message? in
+            guard case .line(.item(let prepared)) = entry, prepared.item.kind == "user" else { return nil }
+            let line = prepared.item.text.prefix(200).split(whereSeparator: \.isNewline).joined(separator: " ")
+            return .init(id: entry.id, text: line.isEmpty ? "Attachment" : line)
+        }
+        // Not while SwiftUI is updating: the overview observes this.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if self.scrollState.messages != messages { self.scrollState.messages = messages }
+            self.updateReading()
+        }
+    }
+
+    /// The last of your messages at or above the top of the view.
+    private func updateReading() {
+        guard !scrollState.messages.isEmpty, !entries.isEmpty else { return }
+        let top = scrollView.contentView.bounds.origin.y + scrollView.contentInsets.top
+        var row = tableView.row(at: NSPoint(x: 10, y: max(0, top + Space.xxl)))
+        if row < 0 || row >= entries.count { row = isFollowingBottom ? entries.count - 1 : 0 }
+        var reading: String?
+        while row >= 0 {
+            if isOwnMessage(row) { reading = entries[row].id; break }
+            row -= 1
+        }
+        if scrollState.reading != reading { scrollState.reading = reading }
+    }
+
+    private func isOwnMessage(_ row: Int) -> Bool {
+        guard entries.indices.contains(row), case .line(.item(let prepared)) = entries[row] else { return false }
+        return prepared.item.kind == "user"
+    }
+
+    private func stepMessage(_ delta: Int) {
+        guard scrollView.window != nil, !entries.isEmpty else { return }
+        let top = scrollView.contentView.bounds.origin.y + scrollView.contentInsets.top
+        let rows = entries.indices.filter { isOwnMessage($0) }
+        let tops = rows.map { tableView.rect(ofRow: $0).minY }
+        if delta < 0 {
+            if let at = tops.lastIndex(where: { $0 < top - 2 }) {
+                showRow(rows[at])
+            } else {
+                // The first loaded: the top, where earlier messages load.
+                isFollowingBottom = false
+                setScrollOriginY(minScrollY, animated: !reduceMotion)
+                if let chrome = currentChrome, chrome.hasEarlier, !chrome.loadingEarlier {
+                    core.update(mode == .sideChat ? .loadEarlierSideChat : .loadEarlier)
+                }
+            }
+        } else if let at = tops.firstIndex(where: { $0 > top + 2 && $0 - scrollView.contentInsets.top < maxScrollY }) {
+            showRow(rows[at])
+        } else {
+            jumpToEnd(animated: !reduceMotion)
+        }
+    }
+
+    private func showMessage(_ id: String) {
+        guard let row = entries.firstIndex(where: { $0.id == id }) else { return }
+        showRow(row)
+    }
+
+    private func showRow(_ row: Int) {
+        isFollowingBottom = false
+        updateScrollState(following: false, unseen: scrollState.unseen)
+        scrollToRowTop(row, animated: !reduceMotion)
+        if let id = entries.indices.contains(row) ? entries[row].id : nil, scrollState.reading != id { scrollState.reading = id }
+        setAnchor(entries[row].id, for: currentThreadId)
+    }
+
+    private func anchor(for id: String) -> String? {
+        mode == .sideChat ? localAnchors[id] : ScrollMemory.shared.anchors[id]
+    }
+
+    private func setAnchor(_ anchor: String?, for id: String) {
+        guard !id.isEmpty, !(mode == .sideChat && id.hasPrefix("new:")) else { return }
+        if mode == .sideChat {
+            localAnchors[id] = anchor
+        } else {
+            ScrollMemory.shared.anchors[id] = anchor
+        }
+    }
+
+    private func savedPosition(for id: String) -> ScrollMemory.SavedPosition? {
+        mode == .sideChat ? localPositions[id] : ScrollMemory.shared.positions[id]
+    }
+
+    private func setSavedPosition(_ pos: ScrollMemory.SavedPosition, for id: String) {
+        guard !id.isEmpty, !(mode == .sideChat && id.hasPrefix("new:")) else { return }
+        if mode == .sideChat {
+            localPositions[id] = pos
+        } else {
+            ScrollMemory.shared.positions[id] = pos
+        }
     }
 
     // MARK: - State Application
 
     func apply(
-        thread: ThreadChrome,
+        thread: MacTranscriptChrome,
         lines: [PreparedTranscriptLine],
         rowsVersion: Int,
         retryBlocked: Bool,
         artifactJump: String?,
         textScale: TranscriptTextScale,
+        keepWorkOpen: Bool,
         colorScheme: ColorScheme,
         reduceMotion: Bool,
         jumpToEndToken: Int,
@@ -356,6 +685,9 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         }
 
         self.currentChrome = thread
+        self.folds.keepOpen = keepWorkOpen
+        self.allLines = lines
+        let lines = PreparedTranscriptLine.shown(lines, folds: folds, revealing: thread.findActiveItemId ?? artifactJump)
         self.currentLines = lines
         self.retryBlocked = retryBlocked
         self.artifactJump = artifactJump
@@ -386,15 +718,19 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             if thread.pendingSends.count > lastPendingSendCount {
                 jumpToEnd(animated: !reduceMotion)
             }
-            if lastWorking, !thread.working {
+            if mode == .mainThread, lastWorking, !thread.working {
                 Platform.turnFinished()
             }
             lastPendingSendCount = thread.pendingSends.count
             lastWorking = thread.working
         }
 
+        if mode == .mainThread, isThreadSwitch || rowsVersion != previousRowsVersion || lines.count != previousLines.count {
+            updateMessages()
+        }
+
         // Replies offer Ask once a turn has finished: refresh the native cells showing.
-        if !isThreadSwitch, previousChrome?.canAskSideChat != thread.canAskSideChat {
+        if mode == .mainThread, !isThreadSwitch, previousChrome?.canAskSideChat != thread.canAskSideChat {
             tableView.enumerateAvailableRowViews { rowView, row in
                 if row < entries.count, let cell = rowView.view(atColumn: 0) as? NativeProseCellView {
                     reconfigure(cell: cell, for: entries[row], row: row)
@@ -407,7 +743,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             jumpToEnd(animated: !reduceMotion)
         }
 
-        let revealTarget = thread.find?.activeItemId ?? artifactJump
+        let revealTarget = thread.findActiveItemId ?? artifactJump
         if revealTarget != lastRevealTarget {
             lastRevealTarget = revealTarget
             if let revealTarget {
@@ -416,7 +752,27 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         }
     }
 
-    private func buildEntries(thread: ThreadChrome, lines: [PreparedTranscriptLine], retryBlocked: Bool) -> [MacTranscriptEntry] {
+    /// Opens or closes a finished turn's work, its line staying where it is.
+    private func toggleFold(_ id: String) {
+        guard let thread = currentChrome else { return }
+        folds.toggle(id)
+        currentLines = PreparedTranscriptLine.shown(allLines, folds: folds, revealing: thread.findActiveItemId ?? artifactJump)
+        isFollowingBottom = false
+        let originY = scrollView.contentView.bounds.origin.y
+        applyIncrementalUpdate(
+            previousEntries: entries,
+            nextEntries: buildEntries(thread: thread, lines: currentLines, retryBlocked: retryBlocked),
+            styleChanged: false,
+            rowsChanged: false,
+            thread: thread
+        )
+        setScrollOriginY(originY, animated: false)
+        settleVisibleRowHeights()
+        isFollowingBottom = isCurrentlyAtBottom
+        updateScrollState(following: isFollowingBottom, unseen: false)
+    }
+
+    private func buildEntries(thread: MacTranscriptChrome, lines: [PreparedTranscriptLine], retryBlocked: Bool) -> [MacTranscriptEntry] {
         var out: [MacTranscriptEntry] = []
         out.reserveCapacity(lines.count + 8)
         if let parent = thread.parent {
@@ -425,8 +781,10 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         if thread.hasEarlier || thread.loadingEarlier {
             out.append(.loadingEarlier(loading: thread.loadingEarlier))
         }
-        if thread.itemsEmpty && !thread.loading && thread.pendingSends.isEmpty && thread.queued.isEmpty && !thread.working && thread.backgroundTasks.isEmpty {
-            out.append(.emptyHint(thread))
+        if thread.showsHint && !thread.loading, let emptyHint = thread.emptyHint {
+            out.append(.emptyHint(emptyHint))
+        } else if thread.isSideChatEmpty {
+            out.append(.sideChatEmpty)
         }
         for line in lines {
             out.append(.line(line))
@@ -452,6 +810,12 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         if !thread.limitResets.isEmpty {
             out.append(.limitBanner(resets: thread.limitResets, plan: thread.limitPlan))
         }
+        if let choice = thread.subscriptionChoice {
+            out.append(.subscriptionChoice(choice))
+        }
+        if let folder = thread.untrustedFolder {
+            out.append(.untrustedFolder(folder))
+        }
         return out
     }
 
@@ -465,7 +829,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         entryIndexById = map
     }
 
-    private func applyThreadSwitch(nextEntries: [MacTranscriptEntry], thread: ThreadChrome) {
+    private func applyThreadSwitch(nextEntries: [MacTranscriptEntry], thread: MacTranscriptChrome) {
         setEntries(nextEntries)
         suppressAutoLoadUntil = Date().addingTimeInterval(0.35)
         syncColumnWidth()
@@ -483,9 +847,9 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         placeForCurrentThread(thread)
     }
 
-    private func placeForCurrentThread(_ thread: ThreadChrome) {
-        let explicitAnchor = ScrollMemory.shared.anchors[thread.id]
-        let saved = ScrollMemory.shared.positions[thread.id]
+    private func placeForCurrentThread(_ thread: MacTranscriptChrome) {
+        let explicitAnchor = anchor(for: thread.id)
+        let saved = savedPosition(for: thread.id)
 
         let targetAnchorId: String?
         let offsetInRow: CGFloat
@@ -520,7 +884,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         }
 
         // Report first layout immediately for `DOMOVOI_THREAD_SWITCH_PERF` and artifacts deferral.
-        if !thread.loading || !currentLines.isEmpty {
+        if mode == .mainThread, !thread.loading || !currentLines.isEmpty {
             let visibleCount = max(0, tableView.rows(in: scrollView.contentView.bounds).length)
             core.transcriptDidLayout(threadID: thread.id, visibleLines: visibleCount, scrollMoves: 0, atTarget: atTarget)
         }
@@ -531,7 +895,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         nextEntries: [MacTranscriptEntry],
         styleChanged: Bool,
         rowsChanged: Bool,
-        thread: ThreadChrome
+        thread: MacTranscriptChrome
     ) {
         if styleChanged {
             setEntries(nextEntries)
@@ -724,8 +1088,8 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         isFollowingBottom = true
         updateScrollState(following: true, unseen: false)
         if !currentThreadId.isEmpty {
-            ScrollMemory.shared.anchors[currentThreadId] = nil
-            ScrollMemory.shared.positions[currentThreadId] = ScrollMemory.SavedPosition(anchorId: "", offsetInRow: 0, wasAtBottom: true)
+            setAnchor(nil, for: currentThreadId)
+            setSavedPosition(ScrollMemory.SavedPosition(anchorId: "", offsetInRow: 0, wasAtBottom: true), for: currentThreadId)
         }
         scrollToBottom(animated: animated)
     }
@@ -761,7 +1125,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         }
         invalidateHeight(entryId: lineId)
         if !currentThreadId.isEmpty {
-            ScrollMemory.shared.anchors[currentThreadId] = lineId
+            setAnchor(lineId, for: currentThreadId)
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, row < self.entries.count else { return }
@@ -773,20 +1137,21 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         guard !isProgrammaticScroll, !currentThreadId.isEmpty else { return }
         // Rows scrolling into view that were never measured at this width.
         scheduleVisibleSettle()
+        updateReading()
         let atBottom = isCurrentlyAtBottom
         if isFollowingBottom != atBottom {
             isFollowingBottom = atBottom
             updateScrollState(following: atBottom, unseen: atBottom ? false : scrollState.unseen)
         }
         if atBottom {
-            ScrollMemory.shared.anchors[currentThreadId] = nil
+            setAnchor(nil, for: currentThreadId)
         } else if let anchor = captureTopAnchor() {
-            ScrollMemory.shared.anchors[currentThreadId] = anchor.id
-            ScrollMemory.shared.positions[currentThreadId] = ScrollMemory.SavedPosition(
+            setAnchor(anchor.id, for: currentThreadId)
+            setSavedPosition(ScrollMemory.SavedPosition(
                 anchorId: anchor.id,
                 offsetInRow: anchor.offsetInRow,
                 wasAtBottom: false
-            )
+            ), for: currentThreadId)
         }
 
         // Seamless automatic history loading near the top edge.
@@ -798,7 +1163,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
            Date().timeIntervalSince(lastAutoLoadRequestAt) > 0.5,
            scrollView.contentView.bounds.origin.y < 600 {
             lastAutoLoadRequestAt = Date()
-            core.update(.loadEarlier)
+            core.update(mode == .sideChat ? .loadEarlierSideChat : .loadEarlier)
         }
     }
 
@@ -899,15 +1264,15 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
 
     private func saveCurrentScrollPosition(for threadId: String) {
         if isFollowingBottom {
-            ScrollMemory.shared.anchors[threadId] = nil
-            ScrollMemory.shared.positions[threadId] = ScrollMemory.SavedPosition(anchorId: "", offsetInRow: 0, wasAtBottom: true)
+            setAnchor(nil, for: threadId)
+            setSavedPosition(ScrollMemory.SavedPosition(anchorId: "", offsetInRow: 0, wasAtBottom: true), for: threadId)
         } else if let anchor = captureTopAnchor() {
-            ScrollMemory.shared.anchors[threadId] = anchor.id
-            ScrollMemory.shared.positions[threadId] = ScrollMemory.SavedPosition(
+            setAnchor(anchor.id, for: threadId)
+            setSavedPosition(ScrollMemory.SavedPosition(
                 anchorId: anchor.id,
                 offsetInRow: anchor.offsetInRow,
                 wasAtBottom: false
-            )
+            ), for: threadId)
         }
     }
 
@@ -929,7 +1294,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
     /// The content width rows lay out at (`MacTranscriptColumn`), which is what
     /// every cached height is keyed by.
     private var currentWidthBucket: Int {
-        MacTranscriptColumn.widthBucket(clipWidth: scrollView.contentView.bounds.width)
+        MacTranscriptColumn.widthBucket(clipWidth: scrollView.contentView.bounds.width, gutter: gutter)
     }
 
     private func reportDynamicHeight(entryId: String, size: CGSize) {
@@ -1127,10 +1492,10 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             let nearVisible = vis.length > 0 && row >= max(0, vis.location - 15) && row < vis.location + vis.length + 15
             if !nearBottom && !nearVisible {
                 if case .line(.item(let prepared)) = entry {
-                    let charsPerLine = max(24, Int((CGFloat(width) / max(6, 7.2 * scale))))
+                    let charsPerLine = max(24, Int(min(CGFloat(width), Reading.column) / (7.2 * scale)))
                     let lines = max(1, (prepared.item.text.count + charsPerLine - 1) / charsPerLine)
-                    let basePad: CGFloat = entry.isNativeUserEligible ? 38 : 26
-                    return max(28, basePad + CGFloat(lines) * 18.5 * scale)
+                    let isUser = entry.isNativeUserEligible
+                    return max(ChatMetrics.stepHeight, (isUser ? ChatMetrics.bubblePadY * 2 : 0) + prepared.turnLead + CGFloat(lines) * (ChatMetrics.bodyLine + Reading.line.extra) * scale)
                 }
             }
         }
@@ -1156,8 +1521,11 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
                 let scale = MacTranscriptTypography.scaleFactor(for: textScale)
                 let exact = NativeProseCellView.measureHeight(prepared: prepared, contentWidth: CGFloat(currentWidthBucket), scale: scale)
                 heightCache[key] = exact
-                pendingHeightRowIds.insert(entry.id)
-                scheduleHeightFlush()
+                let shown = tableView.rect(ofRow: row).height - tableView.intercellSpacing.height
+                if abs(shown - max(16, exact)) >= 1.0 {
+                    pendingHeightRowIds.insert(entry.id)
+                    scheduleHeightFlush()
+                }
             }
             let cell = (tableView.makeView(withIdentifier: NativeProseCellView.reuseId, owner: self) as? NativeProseCellView)
                 ?? {
@@ -1175,8 +1543,11 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
                 let scale = MacTranscriptTypography.scaleFactor(for: textScale)
                 let exact = NativeUserBubbleCellView.measureHeight(prepared: prepared, contentWidth: CGFloat(currentWidthBucket), scale: scale)
                 heightCache[key] = exact
-                pendingHeightRowIds.insert(entry.id)
-                scheduleHeightFlush()
+                let shown = tableView.rect(ofRow: row).height - tableView.intercellSpacing.height
+                if abs(shown - max(16, exact)) >= 1.0 {
+                    pendingHeightRowIds.insert(entry.id)
+                    scheduleHeightFlush()
+                }
             }
             let cell = (tableView.makeView(withIdentifier: NativeUserBubbleCellView.reuseId, owner: self) as? NativeUserBubbleCellView)
                 ?? {
@@ -1215,25 +1586,34 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
     private func configureNativeProse(cell: NativeProseCellView, prepared: PreparedItem) {
         let scale = MacTranscriptTypography.scaleFactor(for: textScale)
         let dark = colorScheme == .dark
+        let openWorkspace: ((String) -> Void)? = mode == .sideChat
+            ? nil
+            : { [weak core] path in
+                guard let core, let tid = core.view.threadId else { return }
+                core.update(.openArtifactWorkspacePath(threadId: tid, path: path, dark: dark))
+            }
+        let onFork: ((String) -> Void)? = mode == .sideChat
+            ? nil
+            : { [weak core] itemId in
+                core?.update(.forkFromItem(itemId: itemId))
+            }
+        let onAsk: ((String, String) -> Void)? = mode == .mainThread && currentChrome?.canAskSideChat == true && !prepared.item.streaming
+            ? { [weak core] itemId, quote in core?.update(.askInSideChat(itemId: itemId, quote: quote, question: nil)) }
+            : nil
+        cell.gutter = gutter
         cell.configure(
             prepared: prepared,
             scale: scale,
-            onOpenWorkspacePath: { [weak core] path in
-                guard let core, let tid = core.view.threadId else { return }
-                core.update(.openArtifactWorkspacePath(threadId: tid, path: path, dark: dark))
-            },
-            onFork: { [weak core] itemId in
-                core?.update(.forkFromItem(itemId: itemId))
-            },
-            onAsk: currentChrome?.canAskSideChat == true && !prepared.item.streaming
-                ? { [weak core] itemId, quote in core?.update(.askInSideChat(itemId: itemId, quote: quote, question: nil)) }
-                : nil
+            onOpenWorkspacePath: openWorkspace,
+            onFork: onFork,
+            onAsk: onAsk
         )
     }
 
     private func configureNativeUser(cell: NativeUserBubbleCellView, prepared: PreparedItem) {
         let scale = MacTranscriptTypography.scaleFactor(for: textScale)
-        cell.configure(prepared: prepared, scale: scale) { [weak core] text in
+        cell.gutter = gutter
+        cell.configure(prepared: prepared, scale: scale, inSideChat: mode == .sideChat) { [weak core] text in
             core?.update(.editMessage(text: text))
         }
     }
@@ -1243,15 +1623,18 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         let actions = TranscriptActions(send: { [weak core] in core?.update($0) })
         let lastLineId = currentLines.last?.id
         let working = currentChrome?.working ?? false
-        let revealing = currentChrome?.find?.activeItemId ?? artifactJump
+        let revealing = currentChrome?.findActiveItemId ?? artifactJump
         let jumpToken = activityJump?.lineId == entryId ? activityJump?.token : nil
         let dynamicType = textScale.dynamicTypeSize
+        let proseScale = textScale.factor
         let retryBlocked = self.retryBlocked
         let coreRef = self.core
+        let isSideChat = mode == .sideChat
         let showImagesRef = self.showImages
         let openDiffRef = self.openDiff
         let openThreadRef = self.openThread
 
+        cell.gutter = gutter
         cell.configure(entryId: entryId, token: entry.cacheToken, epoch: styleEpoch, force: force) { [weak self] in
             let onLayout: () -> Void = { [weak self] in self?.invalidateHeight(entryId: entryId) }
             let inner: AnyView
@@ -1265,7 +1648,9 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
                             ProgressView().controlSize(.small)
                             Text("Loading earlier messages…").font(TypeRole.meta).foregroundStyle(.secondary)
                         } else {
-                            Button("Load Earlier Messages") { coreRef.update(.loadEarlier) }
+                            Button("Load Earlier Messages") {
+                                coreRef.update(self?.mode == .sideChat ? .loadEarlierSideChat : .loadEarlier)
+                            }
                                 .buttonStyle(.borderless)
                                 .font(TypeRole.meta)
                         }
@@ -1275,6 +1660,8 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
                 )
             case .emptyHint(let chrome):
                 inner = AnyView(EmptyThreadHint(thread: chrome))
+            case .sideChatEmpty:
+                inner = AnyView(SideChatEmptyHint())
             case .line(.item(let prepared)):
                 inner = AnyView(ItemRow(prepared: prepared, retryBlocked: retryBlocked, actions: actions, onLayoutChange: onLayout).equatable())
             case .line(.group(let group)):
@@ -1288,19 +1675,28 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
                         onLayoutChange: onLayout
                     ).equatable()
                 )
+            case .line(.fold(let fold)):
+                inner = AnyView(WorkFoldRow(fold: fold) { [weak self] id in self?.toggleFold(id) }.equatable())
+            case .line(.mark(let mark)):
+                inner = AnyView(ConversationMarkRow(mark: mark).equatable())
+            case .line(.asked(let asked)):
+                inner = AnyView(AskedRow(asked: asked) { [weak self] id in self?.toggleFold(id) }.equatable())
+            case .line(.turnEnd(let turn)):
+                inner = AnyView(TurnEndRow(turn: turn, actions: actions, onLayoutChange: onLayout).equatable())
             case .pendingSend(let pending):
                 inner = AnyView(PendingSendRow(core: coreRef, pending: pending))
             case .queued(let queued, let held):
                 inner = AnyView(QueuedSection(queued: queued, held: held, actions: actions))
             case .working(let status, let since, let activity, let tasks, let threadId):
+                let hasRunning = tasks.contains(where: \.running)
                 inner = AnyView(
                     VStack(alignment: .leading, spacing: Space.s) {
                         if working {
-                            WorkingRow(status: status, since: since, hasBackgroundWork: !tasks.isEmpty, activity: activity) { [weak self] stepId in
+                            WorkingRow(status: status, since: since, hasBackgroundWork: hasRunning, activity: activity) { [weak self] stepId in
                                 self?.jumpToActivity(stepId)
                             }
                         }
-                        if !tasks.isEmpty {
+                        if hasRunning {
                             BackgroundActivity(tasks: tasks, actions: actions).id(threadId)
                         }
                     }
@@ -1309,6 +1705,10 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
                 inner = AnyView(StoppedRow(retryBlocked: blocked, actions: actions))
             case .limitBanner(let resets, let plan):
                 inner = AnyView(UsageLimitBanner(resets: resets, plan: plan, actions: actions))
+            case .subscriptionChoice(let choice):
+                inner = AnyView(SubscriptionChoiceCard(choice: choice) { actions.send($0) }.padding(Space.m).cardSurface())
+            case .untrustedFolder(let folder):
+                inner = AnyView(UntrustedFolderCard(folder: folder) { actions.send($0) }.padding(Space.m).cardSurface())
             }
 
             let wrapped = HeightReportingHost(content: inner) { [weak self] measured in
@@ -1319,6 +1719,8 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             // otherwise never report) and no row inherits another's state.
             .id(entryId)
             .dynamicTypeSize(dynamicType)
+            .environment(\.proseScale, proseScale)
+            .environment(\.inSideChat, isSideChat)
             .environment(\.core, coreRef)
             .environment(\.showImages, showImagesRef)
             .environment(\.openDiff, openDiffRef)
@@ -1331,32 +1733,49 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
     /// Fast O(1) deterministic initial height estimate for offscreen hosted SwiftUI
     /// rows before they scroll into the viewport and report their exact measured height.
     private func estimateHostedHeight(entry: MacTranscriptEntry, width contentWidth: CGFloat, scale: CGFloat) -> CGFloat {
-        let charsPerLine = max(30, Int(min(contentWidth, Space.readable) / (7.5 * scale)))
+        let charsPerLine = max(30, Int(min(contentWidth, Reading.column) / (7.5 * scale)))
         switch entry {
         case .parent: return 42
         case .loadingEarlier: return 32
-        case .emptyHint: return 180
+        case .emptyHint(let chrome): return chrome.bot?.welcome == nil ? 180 : 320
+        case .sideChatEmpty: return 110
         case .pendingSend(let p):
             let lines = max(1, (p.text.count / charsPerLine) + 1)
             return CGFloat(lines) * 20 * scale + 54
         case .queued(let items, _):
             return CGFloat(items.count) * 64 + 34
         case .working(_, _, _, let tasks, _):
-            return 44 + (tasks.isEmpty ? 0 : CGFloat(min(tasks.count, 2)) * 46 + 44)
-        case .stopped: return 46
+            return 34 + (tasks.isEmpty ? 0 : CGFloat(min(tasks.count, 2)) * 46 + 44)
+        case .stopped: return ChatMetrics.stepHeight
         case .limitBanner: return 74
+        case .subscriptionChoice: return 150
+        case .untrustedFolder: return 120
         case .line(.group(let group)):
             let live = (currentChrome?.working ?? false) && currentLines.last?.id == entry.id
+            let lead = group.startsTurn ? ChatMetrics.turnLead : 0
             if live {
-                return 36 + CGFloat(min(group.items.count, 8)) * 48
+                return lead + ChatMetrics.stepHeight + CGFloat(min(group.items.count, 8)) * (ChatMetrics.stepHeight + Space.xxs)
             }
-            return group.groupImages.isEmpty ? 36 : 96
+            return lead + ChatMetrics.stepHeight + (group.groupImages.isEmpty ? 0 : 60)
+        case .line(.fold(let fold)):
+            return ChatMetrics.stepHeight + (fold.startsTurn ? ChatMetrics.turnLead : 0)
+        case .line(.mark(let mark)):
+            let lines = (mark.mark.dayLabel.isEmpty ? 0 : 1) + (mark.mark.botSpeaks ? 1 : 0)
+            return CGFloat(lines) * ChatMetrics.stepHeight + (mark.startsTurn ? ChatMetrics.turnLead : 0)
+        case .line(.asked):
+            return ChatMetrics.stepHeight
+        case .line(.turnEnd):
+            return Size.iconButton
         case .line(.item(let prepared)):
             let item = prepared.item
             switch item.kind {
-            case .command, .tool, .fileChange, .reasoning, .todo, .checkpoint:
-                return item.images.isEmpty ? 46 : 176
-            case .artifact, .question, .approval, .error:
+            case .command, .tool, .fileChange, .reasoning:
+                return prepared.turnLead + ChatMetrics.stepHeight + (item.images.isEmpty ? 0 : 128)
+            case .todo:
+                return 46
+            case .question, .approval:
+                return item.status == "waiting" ? 68 : 40
+            case .artifact, .error:
                 return 68
             case .plan:
                 return 240
@@ -1365,10 +1784,10 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
             case .user:
                 let textLines = max(1, (item.text.count / charsPerLine) + 1)
                 let imageH: CGFloat = item.images.isEmpty ? 0 : (item.images.count == 1 ? 188 : 104)
-                return CGFloat(textLines) * 20 * scale + imageH + 44 + MacMessageActionsView.rowHeight
+                return CGFloat(textLines) * (ChatMetrics.bodyLine + Reading.line.extra) * scale + imageH + ChatMetrics.bubblePadY * 2 + prepared.turnLead
             case .assistant:
                 let est = estimateBlocksHeight(item.blocks, charsPerLine: charsPerLine, scale: scale)
-                return max(32, est) + MacMessageActionsView.rowHeight
+                return max(ChatMetrics.stepHeight, est) + prepared.turnLead
             default:
                 if item.notice != nil {
                     return estimateBlocksHeight(item.blocks, charsPerLine: charsPerLine, scale: scale) + 48
@@ -1391,7 +1810,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
                 est += 18
             default:
                 let lines = max(1, (block.text.count / charsPerLine) + 1)
-                est += CGFloat(lines) * 20 * scale + Space.m
+                est += CGFloat(lines) * 22 * scale + 10
             }
         }
         return est

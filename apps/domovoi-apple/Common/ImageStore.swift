@@ -165,11 +165,16 @@ final class ImageStore {
     /// One load per image, however many tiles ask at once.
     private var fetching: [String: Task<ImageFile, Error>] = [:]
 
-    /// The disk cache stands in for URLSession's.
+    /// The disk cache stands in for URLSession's; cookies stay disabled so
+    /// remote servers sharing `127.0.0.1:<port>` never leak cookies across each other.
     nonisolated private static let session: URLSession = {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
         return URLSession(configuration: config)
     }()
 

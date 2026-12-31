@@ -64,15 +64,24 @@ which wraps Anthropic's Agent SDK and brings its own `claude`.
   records). That first turn fails and says so; send the message again once
   the install is done. Your sign-in is the one you have: the adapter's
   `claude` reads the same one.
-- **A claude.ai subscription is not used until you say so.** With Pro, Max or
-  Team signed in, Claude's turns are refused and the provider says why. Choose
-  under **Settings > Agents > Claude subscription use**: `Only turns I send`
-  runs what you send from an app; scheduled tasks, webhooks, pull request
-  watchers and continuations after a usage limit then still need API billing,
-  or `Scheduled and background work too`. An API key, a Console sign-in, an
-  Enterprise plan, Bedrock and Vertex are never refused.
-- **Usage limits show after a turn reported them.** Domovoi no longer starts
-  a Claude Code of its own to ask for them.
+- **You are asked once whether a claude.ai subscription may be used.** With
+  Pro, Max or Team signed in, the first turn asks: only turns you send,
+  background work too, or never. Until you choose, turns are refused. An API
+  key, a Console sign-in, an Enterprise plan, Bedrock and Vertex are never
+  refused.
+- **Background work goes to API billing first.** Choose a Claude account
+  billed by use under **Settings > Agents > Claude account for background
+  work**, or turn on **May use my Claude plan** on a single scheduled task.
+  On a subscription it stops at 70% of a weekly limit (you can change that),
+  and it does not start when the limits cannot be read. This now holds for
+  `always` too.
+- **Run now counts as yours.** A task you start from an app may use what your
+  own turns may, on Codex as well.
+- **Usage limits come from Claude's open session**, weekly limits of single
+  models included. Domovoi never starts a Claude Code only to ask.
+- **A fork's pull request does not bring its own Claude settings** until you
+  trust its folder ([Pull requests from other
+  repositories](claude-code.md#pull-requests-from-other-repositories)).
 - **A thread keeps its conversation.** A thread's session is Claude Code's
   own, and the adapter resumes it. Rolling a thread back to before a turn the
   old driver ran starts a new session.

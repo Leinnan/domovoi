@@ -173,13 +173,13 @@ pub async fn start(
     let browser = super::browser_command()?;
     let mut vars = Vec::new();
     // Instance custom env goes first so isolation vars below always win and
-    // REMOVED_ENV keys can never leak in through settings.
+    // removed keys can never leak in through settings.
     for v in crate::providers::instance(instance)
         .and_then(|c| c.environment)
         .unwrap_or_default()
     {
         if let Some(value) = v.value
-            && !super::REMOVED_ENV.iter().any(|r| r.eq_ignore_ascii_case(&v.name))
+            && !super::removed_env(&v.name)
         {
             vars.push((v.name, value));
         }
@@ -208,7 +208,7 @@ pub async fn start(
     let (on_stdout, on_stderr) = (auth_url.clone(), auth_url.clone());
     let options = SpawnOptions {
         env: vars,
-        remove_env: super::REMOVED_ENV.iter().map(|s| (*s).to_owned()).collect(),
+        remove_env: super::removed_env_names(),
         jsonrpc2: true,
         stderr: Some(Box::new(move |line: &str| {
             if let Some(url) = super::acp::auth_url_in(line) {
@@ -224,6 +224,7 @@ pub async fn start(
             }
             true
         })),
+        ..Default::default()
     };
     let args = super::acp_args(&profile);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();

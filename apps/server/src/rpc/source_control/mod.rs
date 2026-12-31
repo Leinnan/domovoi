@@ -5,16 +5,14 @@
 //! guides in `review_guides`) and the pull request side of git (`git_workflow`).
 
 pub(crate) mod git_workflow;
-pub(crate) mod github;
-pub(crate) mod gitlab;
-pub(crate) mod pull_request_failure;
-pub(crate) mod pull_request_records;
 pub(crate) mod pull_requests;
 mod repositories;
+pub(crate) use repositories::forget_clone;
 pub(crate) mod review_guides;
 mod reviews;
 
 use crate::state::ConnCtx;
+pub(crate) use domovoi_forge::{github, gitlab, pull_request_failure, pull_request_records};
 use domovoi_rpc::Router;
 
 pub fn register(r: Router<ConnCtx>) -> Router<ConnCtx> {

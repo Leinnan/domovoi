@@ -896,6 +896,48 @@ mod tests {
     }
 
     #[test]
+    fn tag_settings_are_patched_and_read_back() {
+        let current = fields(json!({}));
+        let defs = json!([{ "id": "t1", "name": "bug", "color": "#e5484d" }]);
+        let next = apply_patch(
+            &current,
+            &fields(json!({
+                "tags": defs,
+                "tagColors": ["#e5484d", "#46a758"],
+                "defaultThreadQuery": "-status:archived -tag:wip"
+            })),
+        );
+        let settings = Settings::from_document(next.clone());
+        assert_eq!(json!(settings), Value::Object(next.clone()));
+        let tags = settings.tags.as_ref().expect("tags read");
+        assert_eq!(tags.len(), 1);
+        assert_eq!(
+            (
+                tags[0].id.as_str(),
+                tags[0].name.as_str(),
+                tags[0].color.as_str()
+            ),
+            ("t1", "bug", "#e5484d")
+        );
+        assert_eq!(
+            settings.tag_colors.as_deref(),
+            Some(&["#e5484d".to_owned(), "#46a758".to_owned()][..])
+        );
+        assert_eq!(
+            settings.default_thread_query.as_deref(),
+            Some("-status:archived -tag:wip")
+        );
+        // A later patch replaces the list wholesale; "" clears the default query.
+        let cleared = apply_patch(
+            &next,
+            &fields(json!({ "tags": [], "defaultThreadQuery": "" })),
+        );
+        let settings = Settings::from_document(cleared);
+        assert!(settings.tags.as_ref().is_some_and(|tags| tags.is_empty()));
+        assert_eq!(settings.default_thread_query.as_deref(), Some(""));
+    }
+
+    #[test]
     fn patch_operations_are_applied() {
         let current = fields(
             json!({ "enableAssistantStreaming": false, "favorites": [{ "provider": "codex", "model": "a" }],

@@ -4,6 +4,10 @@ packages:
     path: ./generated/Shared
   App:
     path: ./generated/App
+  # The revision the Rust bridge and codegen use (the root Cargo.toml).
+  MevAppleKit:
+    url: https://github.com/Leinnan/egui_mev_toolkit
+    revision: 4aa72bdfdcfeb4d9991461b59d0df621d6750c6c
 options:
   bundleIdPrefix: com.crayen.domovoi
   xcodeVersion: "26.0"
@@ -14,9 +18,10 @@ settings:
   base:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
-    # iroh (in the Rust core) needs Network.framework (netwatch) and
-    # SystemConfiguration; the Rust static library carries no link hints.
-    OTHER_LDFLAGS: [-w, -framework, Network, -framework, SystemConfiguration]
+    # iroh (in the Rust core) needs Network.framework (netwatch),
+    # SystemConfiguration, and libresolv (netdev DNS servers on iOS); the Rust
+    # static library carries no link hints.
+    OTHER_LDFLAGS: [-w, -framework, Network, -framework, SystemConfiguration, -lresolv]
 targets:
   Domovoi:
     type: application
@@ -28,6 +33,24 @@ targets:
     dependencies:
       - package: Shared
       - package: App
+      - package: MevAppleKit
+        product: MevApplePlatform
+      - package: MevAppleKit
+        product: MevAppleKeychain
+      - package: MevAppleKit
+        product: MevAppleNetwork
+      - package: MevAppleKit
+        product: MevApplePerf
+      - package: MevAppleKit
+        product: MevAppleQR
+      - package: MevAppleKit
+        product: MevAppleCrux
+      - package: MevAppleKit
+        product: MevAppleSwiftUI
+      - package: MevAppleKit
+        product: MevAppleFiles
+      - package: MevAppleKit
+        product: MevAppleTerminal
     info:
       path: macOS/Info.plist
       properties:
@@ -86,15 +109,37 @@ targets:
     sources:
       - path: Smoke
       - path: Common/Core.swift
+      - path: Common/ViewPatches.swift
       - path: Common/LaunchSnapshotStore.swift
       - path: Common/ModelOptionSection.swift
       - path: Common/CodeHighlight.swift
       - path: Common/TranscriptRenderModel.swift
+      - path: Common/ChatMetrics.swift
+      - path: Common/Reading.swift
       - path: Common/SecureStore.swift
+      - path: Common/Mev.swift
       - path: Common/TunnelWorker.swift
     dependencies:
       - package: Shared
       - package: App
+      - package: MevAppleKit
+        product: MevApplePlatform
+      - package: MevAppleKit
+        product: MevAppleKeychain
+      - package: MevAppleKit
+        product: MevAppleNetwork
+      - package: MevAppleKit
+        product: MevApplePerf
+      - package: MevAppleKit
+        product: MevAppleQR
+      - package: MevAppleKit
+        product: MevAppleCrux
+      - package: MevAppleKit
+        product: MevAppleSwiftUI
+      - package: MevAppleKit
+        product: MevAppleFiles
+      - package: MevAppleKit
+        product: MevAppleTerminal
     settings:
       CODE_SIGN_IDENTITY: "-"
   DomovoiIOS:
@@ -109,6 +154,24 @@ targets:
     dependencies:
       - package: Shared
       - package: App
+      - package: MevAppleKit
+        product: MevApplePlatform
+      - package: MevAppleKit
+        product: MevAppleKeychain
+      - package: MevAppleKit
+        product: MevAppleNetwork
+      - package: MevAppleKit
+        product: MevApplePerf
+      - package: MevAppleKit
+        product: MevAppleQR
+      - package: MevAppleKit
+        product: MevAppleCrux
+      - package: MevAppleKit
+        product: MevAppleSwiftUI
+      - package: MevAppleKit
+        product: MevAppleFiles
+      - package: MevAppleKit
+        product: MevAppleTerminal
       - target: DomovoiWidgets
         embed: true
       - target: DomovoiShare

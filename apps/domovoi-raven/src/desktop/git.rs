@@ -22,6 +22,7 @@ pub struct GitPane {
     commit: Commit,
     worktrees: Rid,
     activity: Rid,
+    last_context: (String, bool),
     last: Option<GitPanelView>,
 }
 
@@ -85,14 +86,27 @@ impl GitPane {
             commit,
             worktrees,
             activity,
+            last_context: (String::new(), false),
             last: None,
         }
     }
 
-    pub fn update(&mut self, view: &GitPanelView, actions: &Actions) {
-        if self.last.as_ref() == Some(view) {
+    pub fn invalidate(&mut self) {
+        self.last = None;
+    }
+
+    pub fn update(
+        &mut self,
+        view: &GitPanelView,
+        workspace_root: &str,
+        same_device: bool,
+        actions: &Actions,
+    ) {
+        let context = (workspace_root.to_owned(), same_device);
+        if self.last.as_ref() == Some(view) && self.last_context == context {
             return;
         }
+        self.last_context = context;
         let last = self.last.replace(view.clone()).unwrap_or_default();
         unsafe {
             Rbutton_set_text(
@@ -158,15 +172,20 @@ impl GitPane {
                 note(self.list, "Working tree clean.", "muted");
             }
         }
+        let diffs_by_path: std::collections::HashMap<&str, &GitFileDiffView> = view
+            .file_diffs
+            .iter()
+            .map(|diff| (diff.path.as_str(), diff))
+            .collect();
         for file in &view.changed_files {
-            let diff = view.file_diffs.iter().find(|diff| diff.path == file.path);
-            git_file(self.list, file, diff, actions);
+            let diff = diffs_by_path.get(file.path.as_str()).copied();
+            git_file(self.list, file, diff, workspace_root, same_device, actions);
         }
         visible(self.commit.root, view.is_repo);
         self.commit.update(view, &last, actions);
         unsafe { Rwidget_clear_children(self.worktrees) };
         if view.is_repo {
-            self.worktrees(view, actions);
+            self.worktrees(view, same_device, actions);
         }
         unsafe { Rwidget_clear_children(self.activity) };
         if !view.progress.is_empty() || view.error.is_some() {
@@ -188,20 +207,27 @@ impl GitPane {
         }
     }
 
-    fn worktrees(&self, view: &GitPanelView, actions: &Actions) {
+    fn worktrees(&self, view: &GitPanelView, same_device: bool, actions: &Actions) {
         heading(self.worktrees, "Worktrees");
         for tree in &view.worktrees {
             let line = row(card(self.worktrees, "card", 10.0, 7.0), 8.0);
             let text = fill(line, panel(R_WIDGET_VBOX, 2.0));
-            let branch = if tree.branch.is_empty() {
+            let branch = if tree.branch.is_empty() || tree.detached {
                 "Detached"
             } else {
                 &tree.branch
             };
-            let title = if tree.current {
-                format!("{branch} · This conversation")
-            } else {
+            let mut tags = Vec::new();
+            if tree.current {
+                tags.push("This conversation");
+            }
+            if tree.missing {
+                tags.push("Missing");
+            }
+            let title = if tags.is_empty() {
                 branch.to_owned()
+            } else {
+                format!("{branch} · {}", tags.join(" · "))
             };
             note(text, &title, "row-title");
             note(text, &tree.path, "muted");
@@ -211,6 +237,35 @@ impl GitPane {
                     Rwidget_set_tooltip(threads, string(&tree.threads.join("\n")).as_ptr());
                 }
             }
+            let mut wt_menu = Vec::new();
+            if !tree.missing {
+                wt_menu.push((
+                    "New thread here".to_owned(),
+                    Action::NewThreadInWorktree {
+                        path: tree.path.clone(),
+                        branch: (!tree.branch.is_empty() && !tree.detached)
+                            .then(|| tree.branch.clone()),
+                    },
+                ));
+                if !tree.current {
+                    wt_menu.push((
+                        "Move thread here".to_owned(),
+                        Action::MoveThreadToWorktree(tree.path.clone()),
+                    ));
+                }
+            }
+            let wt_path = std::path::PathBuf::from(&tree.path);
+            if super::local_files::can_reveal(same_device, &wt_path) {
+                wt_menu.push((
+                    "Reveal in file manager".to_owned(),
+                    Action::LocalReveal(wt_path.clone()),
+                ));
+                wt_menu.push((
+                    "Open in terminal".to_owned(),
+                    Action::LocalTerminal(wt_path),
+                ));
+            }
+            wt_menu.push(("Copy path".to_owned(), Action::CopyText(tree.path.clone())));
             // The open conversation's own worktree isn't removed from under it.
             if !tree.current {
                 let there = match tree.threads.len() {
@@ -237,16 +292,10 @@ impl GitPane {
                         force,
                     }),
                 };
-                more_button(
-                    line,
-                    "Worktree actions",
-                    actions,
-                    vec![
-                        ("Remove…".into(), remove(false)),
-                        ("Force remove…".into(), remove(true)),
-                    ],
-                );
+                wt_menu.push(("Remove…".into(), remove(false)));
+                wt_menu.push(("Force remove…".into(), remove(true)));
             }
+            more_button(line, "Worktree actions", actions, wt_menu);
         }
         let create = chip(
             self.worktrees,
@@ -489,7 +538,14 @@ impl Commit {
 
 /// A changed file of the Git pane, with its change opened underneath. The
 /// core owns whether it is open, and loads its lines only then.
-fn git_file(list: Rid, file: &ChangedFileView, diff: Option<&GitFileDiffView>, actions: &Actions) {
+fn git_file(
+    list: Rid,
+    file: &ChangedFileView,
+    diff: Option<&GitFileDiffView>,
+    workspace_root: &str,
+    same_device: bool,
+    actions: &Actions,
+) {
     let open = diff.filter(|diff| diff.expanded);
     let item_card = card(list, "card", 10.0, 7.0);
     let body = add(item_card, panel(R_WIDGET_VBOX, 6.0));
@@ -523,6 +579,28 @@ fn git_file(list: Rid, file: &ChangedFileView, diff: Option<&GitFileDiffView>, a
             Rslot_set_valign(w, R_VALIGN_CENTER);
         }
     }
+    let full = super::local_files::resolve(workspace_root, &file.path);
+    let mut file_menu = vec![
+        (
+            "Open in Files".to_owned(),
+            Action::OpenInFiles(file.path.clone()),
+        ),
+        ("Copy path".to_owned(), Action::CopyText(file.path.clone())),
+    ];
+    if !workspace_root.is_empty() {
+        file_menu.push((
+            "Copy full path".to_owned(),
+            Action::CopyText(full.to_string_lossy().into_owned()),
+        ));
+    }
+    if super::local_files::can_reveal(same_device, &full) {
+        file_menu.push((
+            "Reveal in file manager".to_owned(),
+            Action::LocalReveal(full.clone()),
+        ));
+        file_menu.push(("Open in default app".to_owned(), Action::LocalOpen(full)));
+    }
+    more_button(row, "File actions", actions, file_menu);
     let Some(diff) = open else {
         return;
     };
@@ -531,7 +609,7 @@ fn git_file(list: Rid, file: &ChangedFileView, diff: Option<&GitFileDiffView>, a
         class(note, classes);
     };
     let shown = diff.file.as_ref();
-    let has_lines = shown.is_some_and(|file| !file.hunks.is_empty());
+    let has_lines = shown.is_some_and(|file| !file.hunks.is_empty() || file.images.is_some());
     if diff.loading {
         note(
             if shown.is_some() {
@@ -569,7 +647,7 @@ fn git_file(list: Rid, file: &ChangedFileView, diff: Option<&GitFileDiffView>, a
         }
         outline_from_theme(code, 1.0);
         let lines = add(code, panel(R_WIDGET_VBOX, 0.0));
-        super::diff_body::file_body(lines, shown, true);
+        super::diff_body::file_body_with_actions(lines, shown, true, Some(actions));
     } else if !diff.truncated {
         match shown {
             Some(shown) => note(

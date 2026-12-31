@@ -8,6 +8,7 @@ struct PullRequestBrowser: View {
     var initialKey: String? = nil
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var showingDetail = false
+    @State private var restored = false
     @State private var integrations = false
     @State private var query = ""
     @State private var drafts: [String: [String: String]] = [:]
@@ -56,10 +57,16 @@ struct PullRequestBrowser: View {
         }
         .onAppear {
             query = page.query
-            showingDetail = page.selected != nil
-            if let initialKey {
-                core.update(.selectPullRequest(key: initialKey))
-                showingDetail = true
+            // Once: going back from the detail appears again with the pull
+            // request still selected, and `true` with nothing pushed would
+            // leave later taps doing nothing.
+            if !restored {
+                restored = true
+                showingDetail = page.selected != nil
+                if let initialKey {
+                    core.update(.selectPullRequest(key: initialKey))
+                    showingDetail = true
+                }
             }
             if page.items.isEmpty, !page.loading, page.notice == nil, page.error == nil, page.projectErrors.isEmpty {
                 core.update(.loadPullRequests)
@@ -356,24 +363,44 @@ struct PullRequestInspectorPane: View {
                 )
                 .id(pr.key)
             } else {
-                ContentUnavailableView {
-                    Label("No Pull Request Linked", systemImage: "arrow.triangle.pull")
-                } description: {
-                    Text("Create a pull request from this thread or link an existing one to inspect checks, reviews, and diffs alongside the conversation.")
-                } actions: {
-                    if thread?.canCreatePullRequest == true {
-                        Button("Create Pull Request…") { core.update(.preparePullRequest) }
-                            .buttonStyle(.borderedProminent)
+                ScrollView {
+                    VStack(spacing: Space.m) {
+                        Image(systemName: "arrow.triangle.pull")
+                            .font(.system(size: 36, weight: .regular))
+                            .foregroundStyle(.secondary)
+                        VStack(spacing: Space.xs) {
+                            Text("No Pull Request Linked")
+                                .font(.title3.weight(.semibold))
+                                .multilineTextAlignment(.center)
+                            Text("Create a pull request from this thread or link an existing one to inspect checks, reviews, and diffs alongside the conversation.")
+                                .font(TypeRole.meta)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        VStack(spacing: Space.s) {
+                            if thread?.canCreatePullRequest == true {
+                                Button("Create Pull Request…") { core.update(.preparePullRequest) }
+                                    .buttonStyle(.borderedProminent)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            if thread != nil {
+                                Button("Link Pull Request…") { linkingPr = true }
+                                    .buttonStyle(.bordered)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            if let onExpand {
+                                Button("Browse Pull Requests", action: onExpand)
+                                    .buttonStyle(.bordered)
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                        .frame(maxWidth: 220)
                     }
-                    if thread != nil {
-                        Button("Link Pull Request…") { linkingPr = true }
-                            .buttonStyle(.bordered)
-                    }
-                    if let onExpand {
-                        Button("Browse Pull Requests", action: onExpand)
-                            .buttonStyle(.bordered)
-                    }
+                    .padding(.horizontal, Space.l)
+                    .padding(.vertical, Space.xl)
+                    .frame(maxWidth: .infinity)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .alert("Link Pull Request", isPresented: $linkingPr) {
@@ -551,26 +578,52 @@ struct WorkPullRequestDetail: View {
                 .font(compact ? .headline : .title2.bold())
                 .selectableText()
 
-            HStack(spacing: Space.s) {
-                PrBranchBadge(head: pr.head, base: pr.base, behindBy: pr.behindBy)
-                Spacer(minLength: 0)
-                PrDiffStatView(additions: pr.additions, deletions: pr.deletions, changedFiles: pr.changedFiles)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Space.s) {
+                    PrBranchBadge(head: pr.head, base: pr.base, behindBy: pr.behindBy)
+                    Spacer(minLength: 0)
+                    PrDiffStatView(additions: pr.additions, deletions: pr.deletions, changedFiles: pr.changedFiles)
+                }
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    PrBranchBadge(head: pr.head, base: pr.base, behindBy: pr.behindBy)
+                    PrDiffStatView(additions: pr.additions, deletions: pr.deletions, changedFiles: pr.changedFiles)
+                }
             }
 
-            HStack(spacing: Space.s) {
-                if !pr.author.isEmpty {
-                    Label("@\(pr.author)", systemImage: "person")
-                        .font(TypeRole.meta)
-                        .foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: Space.s) {
+                    if !pr.author.isEmpty {
+                        Label("@\(pr.author)", systemImage: "person")
+                            .font(TypeRole.meta)
+                            .foregroundStyle(.secondary)
+                    }
+                    if !pr.reviewStatus.isEmpty {
+                        PrReviewBadge(status: pr.reviewStatus)
+                    }
+                    if !pr.reviewers.isEmpty {
+                        Text("Reviewers: \(pr.reviewers.map { "@\($0)" }.joined(separator: ", "))")
+                            .font(TypeRole.metaSmall)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
-                if !pr.reviewStatus.isEmpty {
-                    PrReviewBadge(status: pr.reviewStatus)
-                }
-                if !pr.reviewers.isEmpty {
-                    Text("Reviewers: \(pr.reviewers.map { "@\($0)" }.joined(separator: ", "))")
-                        .font(TypeRole.metaSmall)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    HStack(spacing: Space.s) {
+                        if !pr.author.isEmpty {
+                            Label("@\(pr.author)", systemImage: "person")
+                                .font(TypeRole.meta)
+                                .foregroundStyle(.secondary)
+                        }
+                        if !pr.reviewStatus.isEmpty {
+                            PrReviewBadge(status: pr.reviewStatus)
+                        }
+                    }
+                    if !pr.reviewers.isEmpty {
+                        Text("Reviewers: \(pr.reviewers.map { "@\($0)" }.joined(separator: ", "))")
+                            .font(TypeRole.metaSmall)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
                 }
             }
 
@@ -596,28 +649,21 @@ struct WorkPullRequestDetail: View {
             }
 
             if pr.behindBy > 0, !pr.updateMethods.isEmpty {
-                HStack(spacing: Space.s) {
-                    Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(Tint.caution)
-                    Text("Branch is \(pr.behindBy) commit\(pr.behindBy == 1 ? "" : "s") behind \(pr.base).")
-                        .font(TypeRole.meta)
-                    Spacer()
-                    if pr.updateMethods.count == 1, let method = pr.updateMethods.first {
-                        Button("Update Branch") {
-                            core.update(.pullRequestAction(key: pr.key, action: "update-branch", mergeMethod: method))
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Space.s) {
+                        Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(Tint.caution)
+                        Text("Branch is \(pr.behindBy) commit\(pr.behindBy == 1 ? "" : "s") behind \(pr.base).")
+                            .font(TypeRole.meta)
+                        Spacer()
+                        updateBranchButton
+                    }
+                    VStack(alignment: .leading, spacing: Space.xs) {
+                        HStack(spacing: Space.xs) {
+                            Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(Tint.caution)
+                            Text("Branch is \(pr.behindBy) commit\(pr.behindBy == 1 ? "" : "s") behind \(pr.base).")
+                                .font(TypeRole.meta)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(busy)
-                    } else {
-                        Menu("Update Branch") {
-                            ForEach(pr.updateMethods, id: \.self) { method in
-                                Button(method == "rebase" ? "Rebase on \(pr.base)" : "Merge \(pr.base) into branch") {
-                                    core.update(.pullRequestAction(key: pr.key, action: "update-branch", mergeMethod: method))
-                                }
-                            }
-                        }
-                        .controlSize(.small)
-                        .disabled(busy)
+                        updateBranchButton
                     }
                 }
                 .padding(Space.s)
@@ -671,6 +717,27 @@ struct WorkPullRequestDetail: View {
             .background(selected ? AnyShapeStyle(.fill.secondary) : AnyShapeStyle(.clear), in: Capsule())
         }
         .buttonStyle(.plain)
+    }
+
+    @ViewBuilder private var updateBranchButton: some View {
+        if pr.updateMethods.count == 1, let method = pr.updateMethods.first {
+            Button("Update Branch") {
+                core.update(.pullRequestAction(key: pr.key, action: "update-branch", mergeMethod: method))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(busy)
+        } else {
+            Menu("Update Branch") {
+                ForEach(pr.updateMethods, id: \.self) { method in
+                    Button(method == "rebase" ? "Rebase on \(pr.base)" : "Merge \(pr.base) into branch") {
+                        core.update(.pullRequestAction(key: pr.key, action: "update-branch", mergeMethod: method))
+                    }
+                }
+            }
+            .controlSize(.small)
+            .disabled(busy)
+        }
     }
 
     @ViewBuilder private var overviewSection: some View {
@@ -1065,6 +1132,10 @@ private struct PullRequestDiffFileCard: View {
     let file: DiffFileView
     let onToggleViewed: (Bool) -> Void
     @State private var expanded = false
+    @AppStorage("diffWraps") private var wraps = false
+    #if os(macOS)
+    @State private var showWide = false
+    #endif
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1090,6 +1161,25 @@ private struct PullRequestDiffFileCard: View {
                 }
                 .buttonStyle(.plain)
 
+                if expanded && !file.hunks.isEmpty {
+                    Button { wraps.toggle() } label: {
+                        Image(systemName: "arrow.turn.down.left")
+                            .font(.caption)
+                            .foregroundStyle(wraps ? Color.accentColor : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(wraps ? "Disable wrap" : "Wrap lines")
+                    #if os(macOS)
+                    Button { showWide = true } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open in Wide View")
+                    #endif
+                }
+
                 Button {
                     onToggleViewed(!file.viewed)
                 } label: {
@@ -1104,17 +1194,26 @@ private struct PullRequestDiffFileCard: View {
             .background(.fill.tertiary)
 
             if expanded {
-                if file.hunks.isEmpty {
+                Divider()
+                if file.hunks.isEmpty && file.images == nil {
                     Text("No text diff available").font(TypeRole.meta).foregroundStyle(.secondary).padding(Space.m)
                 } else {
-                    ScrollView(.horizontal) {
-                        DiffFileBody(file: file).fixedSize(horizontal: true, vertical: false)
-                    }
-                    .defaultScrollAnchor(.leading)
+                    DiffFileBody(file: file, wraps: wraps)
                 }
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: Radius.chip + 2, style: .continuous))
         .cardSurface(Radius.chip + 2)
+        #if os(macOS)
+        .sheet(isPresented: $showWide) {
+            WideDiffSheet(
+                title: "Pull Request",
+                items: [WideDiffItem(path: file.path, oldPath: file.oldPath, change: file.change, additions: file.additions, deletions: file.deletions)],
+                selectedPath: file.path,
+                resolveFile: { _ in (file, false, nil, false) },
+                onEnsureLoaded: { _ in }
+            )
+        }
+        #endif
     }
 }

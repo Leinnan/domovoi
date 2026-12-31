@@ -4,8 +4,8 @@
 //! (explicit ones, inline blocks, plan diagrams and workspace previews).
 
 use crate::artifacts::{
-    ArtifactDetail, ArtifactSummary, list_for_thread, list_gallery_artifacts, read_thread_version,
-    read_version,
+    ArtifactDetail, ArtifactSummary, has_stored_artifact, list_for_thread, list_gallery_artifacts,
+    read_thread_version, read_version,
 };
 use crate::state::ConnCtx;
 use base64::Engine as _;
@@ -86,19 +86,51 @@ async fn read(ctx: Arc<ConnCtx>, input: ReadInput) -> Result<ArtifactDetail, Rpc
 fn thread_and_root(
     store: &crate::store::Store,
     thread_id: &str,
-) -> Result<(domovoi_model::typed::Thread, String), String> {
-    let thread = crate::orchestration::projection::thread(store, thread_id)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("Unknown thread `{thread_id}`."))?;
-    let cwd = match &thread.record.worktree_path {
-        Some(path) => path.clone(),
-        None => store
+) -> Result<(Arc<domovoi_model::typed::Thread>, String), String> {
+    let thread = if let Some(cached) = store.thread_cache().thread(thread_id) {
+        cached
+    } else {
+        Arc::new(
+            crate::orchestration::projection::thread(store, thread_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("Unknown thread `{thread_id}`."))?,
+        )
+    };
+    let cwd = project_cwd(store, &thread)?;
+    Ok((thread, cwd))
+}
+
+fn thread_and_root_for_discovery(
+    store: &crate::store::Store,
+    thread_id: &str,
+) -> Result<(Arc<domovoi_model::typed::Thread>, String), String> {
+    let thread = if let Some(cached) = store.thread_cache().thread(thread_id) {
+        cached
+    } else {
+        Arc::new(
+            store
+                .db()
+                .read(|conn| crate::orchestration::events::load_thread_for_artifacts(conn, thread_id))
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("Unknown thread `{thread_id}`."))?,
+        )
+    };
+    let cwd = project_cwd(store, &thread)?;
+    Ok((thread, cwd))
+}
+
+fn project_cwd(
+    store: &crate::store::Store,
+    thread: &domovoi_model::typed::Thread,
+) -> Result<String, String> {
+    match &thread.record.worktree_path {
+        Some(path) => Ok(path.clone()),
+        None => Ok(store
             .get_project(thread.record.project_id.as_str())
             .map_err(|error| error.to_string())?
             .map(|project| project.workspace_root)
-            .unwrap_or_default(),
-    };
-    Ok((thread, cwd))
+            .unwrap_or_default()),
+    }
 }
 
 /// Transcript artifacts followed by durable artifacts whose rows are absent.
@@ -106,7 +138,7 @@ fn gallery_artifacts(
     store: &crate::store::Store,
     thread_id: &str,
 ) -> Result<Vec<GalleryArtifact>, String> {
-    let (thread, cwd) = thread_and_root(store, thread_id)?;
+    let (thread, cwd) = thread_and_root_for_discovery(store, thread_id)?;
     let mut artifacts: Vec<GalleryArtifact> = discover(&thread, &cwd)
         .iter()
         .map(|a| a.summary())
@@ -134,7 +166,7 @@ fn gallery_artifacts(
 async fn gallery_read<T: Send + 'static>(
     read: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, RpcError> {
-    let permit = crate::orchestration::stream::SYNC_READS
+    let permit = crate::orchestration::stream::ARTIFACT_READS
         .acquire()
         .await
         .map_err(|error| fail(error.to_string()))?;
@@ -189,7 +221,24 @@ async fn gallery(ctx: Arc<ConnCtx>, input: GalleryInput) -> Result<GalleryPage, 
 }
 
 fn has_artifacts(store: &crate::store::Store, thread_id: &str) -> Result<bool, String> {
-    Ok(!gallery_artifacts(store, thread_id)?.is_empty())
+    if has_stored_artifact(store, thread_id)? {
+        return Ok(true);
+    }
+    let last_sequence = store
+        .db()
+        .read(|conn| crate::orchestration::events::thread_last_sequence(conn, thread_id))
+        .map_err(|error| error.to_string())?;
+    if let Some(seq) = last_sequence
+        && let Some(present) = store.artifact_presence().get(thread_id, seq)
+    {
+        return Ok(present);
+    }
+    let (thread, cwd) = thread_and_root_for_discovery(store, thread_id)?;
+    let present = !discover(&thread, &cwd).is_empty();
+    if let Some(seq) = last_sequence {
+        store.artifact_presence().put(thread_id, seq, present);
+    }
+    Ok(present)
 }
 
 async fn presence(ctx: Arc<ConnCtx>, input: PresenceInput) -> Result<GalleryPresence, RpcError> {
@@ -320,6 +369,42 @@ mod tests {
         );
         append(&store, "t1", "turn-item.updated", item, &origin).expect("artifact entry");
         assert!(has_artifacts(&store, "t1").expect("artifact thread"));
+        assert!(
+            store.artifact_presence().get("t1", 2).is_some(),
+            "discovery result should populate presence cache at latest sequence"
+        );
+    }
+
+    #[test]
+    fn presence_short_circuits_on_durable_artifact_row() {
+        use crate::artifacts::{UpsertInput, upsert};
+        use crate::orchestration::events::Origin;
+        use crate::test_records::{append, thread};
+
+        let store = crate::store::Store::new(crate::db::Db::open_in_memory().expect("db"));
+        let origin = Origin::default();
+        append(&store, "t1", "thread.created", thread("t1", "p1"), &origin).expect("thread");
+        assert!(!has_artifacts(&store, "t1").expect("empty"));
+
+        upsert(
+            &store,
+            UpsertInput {
+                id: Some("art-1"),
+                thread_id: "t1",
+                project_id: "p1",
+                title: "Chart",
+                kind: "html",
+                language: Some("html"),
+                source_path: None,
+                hosted_url: None,
+                run_id: None,
+                turn_item_id: None,
+                summary: None,
+                content: "<h1>ok</h1>",
+            },
+        )
+        .expect("store artifact");
+        assert!(has_artifacts(&store, "t1").expect("durable artifact short-circuit"));
     }
 
     #[test]

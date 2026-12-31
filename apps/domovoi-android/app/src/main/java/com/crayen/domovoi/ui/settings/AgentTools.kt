@@ -36,6 +36,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -47,6 +48,7 @@ import com.crayen.domovoi.app.ThreadToolsView
 import com.crayen.domovoi.app.ToolEditorView
 import com.crayen.domovoi.app.ToolServerDraft
 import com.crayen.domovoi.app.ToolServerRowView
+import com.crayen.domovoi.app.ToolSignInView
 import com.crayen.domovoi.app.ToolVariableDraft
 import com.crayen.domovoi.app.ToolsView
 import com.crayen.domovoi.core.Core
@@ -159,7 +161,23 @@ private fun ToolServerRow(row: ToolServerRowView, connected: Boolean, act: (Stri
                 TextButton(enabled = connected, onClick = { act("edit", row.name, "") }) { Text("Edit") }
                 TextButton(enabled = connected, onClick = { confirmRemove = true }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
             }
+            if (row.authLabel.isNotEmpty()) {
+                Text(
+                    row.authLabel, style = MaterialTheme.typography.bodySmall,
+                    color = if (row.auth == "signedIn") MaterialTheme.colorScheme.onSurfaceVariant else LocalTints.current.caution,
+                    modifier = Modifier.padding(horizontal = Space.s),
+                )
+            }
+            // While one is under way its own block has the buttons.
+            if (row.signIn?.let { it.waiting || it.error.isEmpty() } != true) {
+                if (row.auth == "required" || row.auth == "expired") {
+                    TextButton(enabled = connected, onClick = { act("signIn", row.name, "") }) { Text("Sign in") }
+                } else if (row.auth == "signedIn") {
+                    TextButton(enabled = connected, onClick = { act("signOut", row.name, "") }) { Text("Sign out") }
+                }
+            }
         }
+        row.signIn?.let { ToolSignIn(row.name, it, connected, act) }
     }
     if (confirmRemove) {
         AlertDialog(
@@ -171,6 +189,37 @@ private fun ToolServerRow(row: ToolServerRowView, connected: Boolean, act: (Stri
             },
             dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Cancel") } },
         )
+    }
+}
+
+/** A sign-in under way or just failed. */
+@Composable
+private fun ToolSignIn(name: String, signIn: ToolSignInView, connected: Boolean, act: (String, String, String) -> Unit) {
+    var address by remember(signIn.url) { mutableStateOf("") }
+    val open = LocalUriHandler.current
+    Column(Modifier.padding(horizontal = Space.l), verticalArrangement = Arrangement.spacedBy(Space.s)) {
+        if (signIn.error.isNotEmpty()) {
+            Text(signIn.error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+        if (signIn.waiting) {
+            // No app for web pages leaves the link unopened, not the app closed.
+            Button(onClick = { runCatching { open.openUri(signIn.url) } }) { Text("Open sign-in page") }
+            Text(
+                "The sign-in returns to the server's machine. From this device the browser ends on a page it cannot open: copy its address and paste it here.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            ToolField("Address the browser ended on", address) { address = it }
+        } else if (signIn.error.isEmpty()) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+        FlowRow {
+            if (signIn.waiting) {
+                TextButton(enabled = connected && address.isNotBlank(), onClick = { act("completeSignIn", name, address) }) { Text("Complete sign-in") }
+            }
+            TextButton(onClick = { act("cancelSignIn", name, "") }) {
+                Text(if (signIn.waiting || signIn.error.isEmpty()) "Cancel" else "Dismiss")
+            }
+        }
     }
 }
 
@@ -213,6 +262,7 @@ private fun ToolEditorSheet(editor: ToolEditorView, connected: Boolean, update: 
     var command by remember(editor.id) { mutableStateOf(editor.command) }
     var args by remember(editor.id) { mutableStateOf(editor.args) }
     var url by remember(editor.id) { mutableStateOf(editor.url) }
+    var clientId by remember(editor.id) { mutableStateOf(editor.oauthClientId) }
     val variables = remember(editor.id) {
         mutableStateListOf<ToolVariableDraft>().apply {
             editor.variables.forEach { add(ToolVariableDraft(it.name, it.value, it.sensitive, it.saved)) }
@@ -232,6 +282,11 @@ private fun ToolEditorSheet(editor: ToolEditorView, connected: Boolean, update: 
             }
             if (http) {
                 ToolField("Address", url, "https://example.com/mcp") { url = it }
+                ToolField("OAuth client ID", clientId) { clientId = it }
+                Text(
+                    "Only for a server that asks for a sign-in and registers no apps by itself.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             } else {
                 ToolField("Command", command, "npx") { command = it }
                 OutlinedTextField(
@@ -269,7 +324,7 @@ private fun ToolEditorSheet(editor: ToolEditorView, connected: Boolean, update: 
             Row(Modifier.fillMaxWidth().padding(bottom = Space.l), horizontalArrangement = Arrangement.spacedBy(Space.s, Alignment.End)) {
                 TextButton(onClick = close) { Text("Cancel") }
                 Button(enabled = connected && !editor.saving, onClick = {
-                    update(Event.SaveToolServer(ToolServerDraft(name, kind, command, args, url, variables.toList())))
+                    update(Event.SaveToolServer(ToolServerDraft(name, kind, command, args, url, clientId, variables.toList())))
                 }) { Text(if (editor.saving) "Saving…" else "Save") }
             }
         }

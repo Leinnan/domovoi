@@ -335,11 +335,12 @@ pub fn continue_after_restart(orch: std::sync::Arc<Orchestrator>, cut_off: Vec<(
             // Attended as the run it continues was, and owing the same result.
             if let Ok(Some(run)) = orch.store().record::<Run>(&tid, &rid) {
                 resume.attended = run.attended;
+                resume.plan_allowed = run.plan_allowed;
                 if run.output.is_none() {
                     resume.output_schema = run.output_schema.clone();
                 }
             }
-            match orch.dispatch(resume.into()).await {
+            match crate::claude_acp::background::send(&orch, resume).await {
                 Ok(_) => tracing::info!(%tid, %rid, "continuing a turn the restart cut off"),
                 Err(e) => tracing::warn!(%tid, %rid, "could not continue after the restart: {e}"),
             }

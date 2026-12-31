@@ -17,8 +17,8 @@ use crate::scheduled_tasks::{UpsertInput, UpsertSchedule};
 use domovoi_model::typed::{
     Actor, ConversationMessage, CreationSource, InitialMessage, InteractionMode, LinkedThread,
     ModelSelection, ModelServiceRef, NATIVE_MODEL_SERVICE, Run, RunStatus, RuntimeMode,
-    ScheduledTask, ScheduledTaskSchedule, ScheduledTaskThreadMode, ServerProviderModel,
-    ThreadLaunchInput, WorkspaceStrategy,
+    ScheduledTask, ScheduledTaskResultsTo, ScheduledTaskSchedule, ScheduledTaskThreadMode,
+    ServerProviderModel, ThreadLaunchInput, WorkspaceStrategy,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,7 +33,7 @@ pub fn tools() -> Vec<Value> {
         "{\"providerInstanceId\":\"codex\",\"model\":\"...\",\"modelService\":\"service-...\",\"options\":[{\"id\":\"effort\",\"value\":\"high\"}]}: from `orchestrator_capabilities` (or a `model:` mention); modelService only for a model a service offers; default: yours. On a linked machine (a `machine:` mention): add \"environmentId\" (environment_links), and \"projectId\" there unless it has one checkout of this repository.",
     );
     let schedule = object(
-        "{\"type\":\"interval\",\"everyMs\":3600000} (at least 60000), {\"type\":\"fixed_time\",\"timeOfDay\":\"09:00\",\"weekdays\":[1,2,3,4,5]} (0 is Sunday; no weekdays: every day), {\"type\":\"once\",\"runAt\":\"2026-01-01T09:00:00+01:00\"}, or {\"type\":\"webhook\"} (runs on each request to its URL).",
+        "{\"type\":\"interval\",\"everyMs\":3600000} (at least 60000), {\"type\":\"fixed_time\",\"timeOfDay\":\"09:00\",\"weekdays\":[1,2,3,4,5]} (0 is Sunday; no weekdays: every day), {\"type\":\"once\",\"runAt\":\"2026-01-01T09:00:00+01:00\"}, {\"type\":\"cron\",\"expression\":\"0 7 * * mon-fri\"} (minute hour day month weekday), {\"type\":\"webhook\"} (runs on each request to its URL), or {\"type\":\"event\",\"source\":\"pr\",\"events\":[\"ci_failed\"]} (also pr_opened, pr_merged, ci_passed, changes_requested, approved, review_requested; optional \"filters\" on paths such as body.title). fixed_time and cron take \"timeZone\" (IANA, such as \"Europe/Warsaw\"; default: the server's).",
     );
     vec![
         tool(
@@ -48,7 +48,8 @@ pub fn tools() -> Vec<Value> {
             "Start one child agent on `task` in a new thread of this project, for another provider or model, other settings, or a separate checkout (`isolation: \"worktree\"`). It gets no history from you: put everything it needs in `task`. `mode: \"wait\"` waits for it (up to `timeoutMs`); otherwise keep the `taskId`, and you get a message here when it finishes. No secrets in `task`.",
             json!({
                 "task": s("The child's whole brief."), "title": s("A short title for its thread."), "target": target,
-                "isolation": one_of(&["shared", "worktree"], "shared (default): this thread's folder; worktree: a new worktree."),
+                "isolation": one_of(&["shared", "worktree"], "shared (default, but not for a bot in a repository): this thread's folder; worktree: a new worktree."),
+                "projectId": s("Only for a bot: the project to work in, from project_list. Default: the one it is linked to."),
                 "mode": one_of(&["async", "wait"], "async (default) or wait for its result."),
                 "timeoutMs": n("With mode wait: give up waiting after this long (default 600000, at most 1800000)."),
                 "runtimeMode": one_of(&["approval-required", "auto-accept-edits", "full-access"], "Default: yours."),
@@ -115,6 +116,12 @@ pub fn tools() -> Vec<Value> {
                 "bindToCurrentThread": b("true: run in this thread rather than a new one each time; false (on a change): back to a new thread each time."),
                 "threadId": s("Run in this thread of the project (from thread_list) rather than a new one each time."),
                 "freshSession": b("With a thread: each run starts a new agent session."),
+                "runtimeMode": one_of(&["approval-required", "auto-accept-edits", "full-access"], "What each run may do, no more than you may. Default: yours, or as it was for a changed task."),
+                "interactionMode": one_of(&["default", "plan"], "Default: yours, or as it was for a changed task."),
+                "botId": s("Make it an automation of this bot (from bot_list). Default for a new task made in a bot's chat: that bot."),
+                "resultsTo": one_of(&["thread", "bot_chat", "none", "owner_inbox"], "A bot's task goes to its chat unless this says otherwise; `none` tells nobody when a run finishes."),
+                "precheck": s("Shell command run before each unattended run, which starts only when it exits 0, so nothing is spent when there is nothing to do. Needs full access."),
+                "precheckTimeoutSecs": json!({ "type": "integer", "description": "Default 60, at most 600." }),
                 "scheduledTaskId": s("Change this task instead of making one."),
                 "name": s("Same as title."), "thisThread": b("Same as bindToCurrentThread."),
                 "clientRequestId": s("Repeat the same id to retry without making it twice."),
@@ -362,6 +369,18 @@ fn model_service_for(
     }
 }
 
+/// How much a runtime mode lets a run do, for comparing two; a mode this
+/// build does not know counts as the most, so it is never let past a ceiling.
+pub(crate) fn runtime_rank(mode: &RuntimeMode) -> u8 {
+    match mode {
+        RuntimeMode::ApprovalRequired => 0,
+        RuntimeMode::AutoAcceptEdits => 1,
+        RuntimeMode::Auto => 2,
+        RuntimeMode::FullAccess => 3,
+        _ => 4,
+    }
+}
+
 fn mode<T: serde::de::DeserializeOwned>(v: &Value, fallback: T) -> T {
     serde_json::from_value(v.clone()).unwrap_or(fallback)
 }
@@ -372,14 +391,42 @@ async fn delegate(c: &Call<'_>) -> Result<Value, String> {
         .map(str::trim)
         .filter(|id| !id.is_empty() && *id != c.state.environment.environment_id)
     {
+        if c.caller
+            .bot
+            .as_ref()
+            .is_some_and(|b| b.own_project_only == Some(true))
+        {
+            return Err("Your owner lets you start work only in the project you are linked to, on this machine.".into());
+        }
         return crate::peer_delegation::delegate(c, environment).await;
     }
     let task = c.required("task")?;
     let model = child_model(c, c.args).await?;
+    let bot = c.caller.bot.as_ref();
+    let project = super::bots::target_project(
+        c.store(),
+        bot,
+        &c.caller.project_id,
+        c.str("projectId").as_deref(),
+    )?;
+    let runtime_mode =
+        mode::<RuntimeMode>(&c.args["runtimeMode"], c.caller.thread.runtime_mode.clone());
+    super::bots::within_reach(bot, &c.caller.thread.runtime_mode, &runtime_mode)?;
+    let elsewhere = c
+        .store()
+        .get_project(&project)
+        .ok()
+        .flatten()
+        .filter(|_| project != c.caller.project_id)
+        .map(|p| p.workspace_root);
     let strategy = match (
         c.args["isolation"].as_str(),
         c.caller.thread.worktree_path.as_deref(),
     ) {
+        (Some("shared"), _) if elsewhere.is_some() => WorkspaceStrategy::Root { branch: None },
+        (None, _) if elsewhere.is_some() => {
+            super::bots::worker_folder(elsewhere.as_deref().unwrap_or_default()).await
+        }
         (Some("worktree"), _) => WorkspaceStrategy::Worktree {
             base_ref: "HEAD".into(),
             branch: None,
@@ -394,14 +441,10 @@ async fn delegate(c: &Call<'_>) -> Result<Value, String> {
     let child = match c.str("clientRequestId") {
         Some(key) => format!(
             "thread:project:{}:delegate:{}",
-            c.caller.project_id,
+            project,
             crate::orchestration::events::enc(&format!("{}:{key}", c.caller.thread_id))
         ),
-        None => format!(
-            "thread:project:{}:{}",
-            c.caller.project_id,
-            crate::util::new_uuid()
-        ),
+        None => format!("thread:project:{}:{}", project, crate::util::new_uuid()),
     };
     let title = c.title().unwrap_or_else(|| {
         crate::adapters::subagents::child_title("Delegated task", None, &task, 1)
@@ -411,14 +454,11 @@ async fn delegate(c: &Call<'_>) -> Result<Value, String> {
         creation_source: Some(CreationSource::Mcp),
         thread_id: Some(child.as_str().into()),
         reuse_existing_thread: None,
-        project_id: c.caller.project_id.as_str().into(),
+        project_id: project.into(),
         title: title.clone(),
         generate_title: None,
         model_selection: model,
-        runtime_mode: mode::<RuntimeMode>(
-            &c.args["runtimeMode"],
-            c.caller.thread.runtime_mode.clone(),
-        ),
+        runtime_mode,
         interaction_mode: mode::<InteractionMode>(
             &c.args["interactionMode"],
             InteractionMode::Default,
@@ -670,7 +710,7 @@ async fn schedule(c: &Call<'_>) -> Result<Value, String> {
         }
         (other, _) => other.clone(),
     };
-    let schedule = UpsertSchedule::deserialize(&schedule).map_err(|_| "Could not save schedule task: that schedule is not one of interval, fixed_time, once or webhook.")?;
+    let schedule = UpsertSchedule::deserialize(&schedule).map_err(|_| "Could not save schedule task: that schedule is not one of interval, fixed_time, once, cron, webhook or event.")?;
     if let UpsertSchedule::Other(ScheduledTaskSchedule::Interval(every)) = &schedule {
         if every.every_ms < 60_000 {
             return Err(
@@ -749,9 +789,55 @@ async fn schedule(c: &Call<'_>) -> Result<Value, String> {
         _ => agent_task_workspace(c, thread_id.is_some()).await,
     };
     // The task's runtime and interaction mode are those of the thread that
-    // schedules it; a changed task keeps its own.
+    // schedules it, or ones it names; a changed task keeps its own.
     let t = &c.caller.thread;
+    let runtime_mode = match c.args.get("runtimeMode").filter(|v| !v.is_null()) {
+        Some(sent) => {
+            let sent: RuntimeMode = serde_json::from_value(sent.clone())
+                .map_err(|_| "runtimeMode is not one of approval-required, auto-accept-edits or full-access.")?;
+            if runtime_rank(&sent) > runtime_rank(&t.runtime_mode) {
+                return Err(format!(
+                    "A task's runs may do no more than this thread may: runtimeMode can be at most {}.",
+                    t.runtime_mode.as_str()
+                ));
+            }
+            sent
+        }
+        None => existing
+            .as_ref()
+            .map_or_else(|| t.runtime_mode.clone(), |e| e.runtime_mode.clone()),
+    };
+    let interaction_mode = match c.args.get("interactionMode").filter(|v| !v.is_null()) {
+        Some(sent) => serde_json::from_value::<InteractionMode>(sent.clone())
+            .map_err(|_| "interactionMode is not one of default or plan.")?,
+        None => existing.as_ref().map_or_else(
+            || t.interaction_mode.clone(),
+            |e| e.interaction_mode.clone(),
+        ),
+    };
+    // A precheck runs with nobody asked, so only a thread that may already run
+    // any command sets one.
+    let precheck = c.args["precheck"].as_str().map(str::to_owned);
+    if precheck.as_deref().is_some_and(|p| !p.trim().is_empty())
+        && t.runtime_mode != RuntimeMode::FullAccess
+    {
+        return Err("Only a thread with full access can give a task a precheck command.".into());
+    }
+    let own_bot = || c.caller.bot.as_ref().map(|bot| bot.id.clone());
+    let bot_id = c
+        .str("botId")
+        .or_else(|| existing.is_none().then(own_bot).flatten());
+    let results_to = c
+        .str("resultsTo")
+        .map(|to| ScheduledTaskResultsTo::from(to.as_str()));
     let input = UpsertInput {
+        bot_id: bot_id.map(Some),
+        precheck_command: precheck.map(Some),
+        precheck_timeout_secs: c.args["precheckTimeoutSecs"].as_u64().map(Some),
+        missed_run_grace_minutes: None,
+        results_to: results_to.map(Some),
+        may_use_plan: None,
+        by_agent: true,
         id: existing.as_ref().map(|e| e.id.as_str().to_owned()),
         command_id: Some(c.command_id("schedule")),
         require_existing: existing.as_ref().map(|_| true),
@@ -770,15 +856,8 @@ async fn schedule(c: &Call<'_>) -> Result<Value, String> {
         model_selection: existing
             .as_ref()
             .map_or_else(|| t.model_selection.clone(), |e| e.model_selection.clone()),
-        runtime_mode: Some(
-            existing
-                .as_ref()
-                .map_or_else(|| t.runtime_mode.clone(), |e| e.runtime_mode.clone()),
-        ),
-        interaction_mode: Some(existing.as_ref().map_or_else(
-            || t.interaction_mode.clone(),
-            |e| e.interaction_mode.clone(),
-        )),
+        runtime_mode: Some(runtime_mode),
+        interaction_mode: Some(interaction_mode),
         created_by: Some(
             existing
                 .as_ref()
@@ -820,7 +899,7 @@ async fn run_now(c: &Call<'_>) -> Result<Value, String> {
         .ok_or("taskId is required.")?;
     project_task(c, &id)?;
     let (ran, thread) = crate::scheduled_tasks::service(c.state)
-        .run_now_into(&id)
+        .run_now_into(&id, c.attended())
         .await
         .map_err(|e| e.message)?;
     let v = task_view(&ran);
@@ -840,8 +919,13 @@ async fn project_info(c: &Call<'_>) -> Result<Value, String> {
         .ok_or("The project is gone.")?;
     let settings = c.state.settings.read().await.clone();
     let scripts = crate::project_scripts::resolve(&settings, &p.id, &p.scripts, &p.workspace_root);
+    // A bot's folder is no project: the one it is linked to is the news.
+    let linked = c.caller.bot.as_ref().and_then(|bot| {
+        let linked = c.store().get_project(bot.project_id.as_ref()?.as_str()).ok()??;
+        Some(json!({ "projectId": linked.id, "title": linked.title, "workspaceRoot": linked.workspace_root }))
+    });
     Ok(
-        json!({ "projectId": p.id, "title": p.title, "workspaceRoot": p.workspace_root, "threadId": c.caller.thread_id,
+        json!({ "linkedProject": linked, "projectId": p.id, "title": p.title, "workspaceRoot": p.workspace_root, "threadId": c.caller.thread_id,
         "worktreePath": c.caller.thread.worktree_path, "branch": c.caller.thread.branch, "scripts": scripts }),
     )
 }

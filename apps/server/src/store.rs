@@ -40,6 +40,33 @@ pub struct EventHead {
     pub event_type: String,
 }
 
+/// Bounded in-memory cache of `artifacts.presence` results for threads with
+/// no durable artifact row, keyed by `(thread_id, last_sequence)`.
+#[derive(Default)]
+pub(crate) struct ArtifactPresenceCache {
+    entries: std::sync::Mutex<std::collections::HashMap<String, (i64, bool)>>,
+}
+
+const ARTIFACT_PRESENCE_CACHE_CAP: usize = 512;
+
+impl ArtifactPresenceCache {
+    pub(crate) fn get(&self, thread_id: &str, last_sequence: i64) -> Option<bool> {
+        let guard = crate::util::locked(&self.entries);
+        guard
+            .get(thread_id)
+            .filter(|(seq, _)| *seq == last_sequence)
+            .map(|(_, present)| *present)
+    }
+
+    pub(crate) fn put(&self, thread_id: &str, last_sequence: i64, present: bool) {
+        let mut guard = crate::util::locked(&self.entries);
+        if guard.len() >= ARTIFACT_PRESENCE_CACHE_CAP && !guard.contains_key(thread_id) {
+            guard.clear();
+        }
+        guard.insert(thread_id.to_owned(), (last_sequence, present));
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     db: Db,
@@ -48,6 +75,8 @@ pub struct Store {
     model_selection_updates: watch::Sender<()>,
     /// Recently used threads, kept current by every thread event.
     threads: Arc<crate::orchestration::thread_cache::ThreadCache>,
+    /// Cached transcript-artifact discovery presence per `(thread_id, last_sequence)`.
+    artifact_presence: Arc<ArtifactPresenceCache>,
     /// Each thread's shell as the last snapshot of all threads read it, with
     /// the sequence of the thread's last event then.
     snapshot_shells: Arc<SnapshotShells>,
@@ -75,6 +104,7 @@ impl Store {
             tx,
             model_selection_updates: watch::channel(()).0,
             threads: Arc::default(),
+            artifact_presence: Arc::default(),
             snapshot_shells: Arc::default(),
             blobs: None,
         }
@@ -86,19 +116,33 @@ impl Store {
         self
     }
 
-    /// Moves the bytes of the images in a turn item's tool result into the
-    /// image store, when the store has one.
-    pub(crate) fn externalize_images(&self, body: &mut domovoi_model::typed::EventBody) {
-        if let (Some(userdata), domovoi_model::typed::EventBody::TurnItemUpdated(item)) =
-            (&self.blobs, body)
-            && item.has_inline_images()
-        {
-            crate::blobs::externalize(userdata, item);
+    /// The userdata folder of a store opened on one (`with_blobs`), where its
+    /// records' files live (images, webhook signing secrets); `None` for a test's.
+    pub(crate) fn userdata(&self) -> Option<&std::path::Path> {
+        self.blobs.as_deref().map(std::path::PathBuf::as_path)
+    }
+
+    /// Moves tool-result images into the image store (when configured) and caps
+    /// oversized tool/command strings before writing to SQLite. Returns `true`
+    /// when capping rewrote the item (so streaming appends must be sent whole).
+    pub(crate) fn prepare_event_body(&self, body: &mut domovoi_model::typed::EventBody) -> bool {
+        if let domovoi_model::typed::EventBody::TurnItemUpdated(item) = body {
+            if let Some(userdata) = &self.blobs
+                && item.has_inline_images()
+            {
+                crate::blobs::externalize(userdata, item);
+            }
+            return crate::orchestration::item_storage::cap_tool_item_for_storage(item);
         }
+        false
     }
 
     pub(crate) fn thread_cache(&self) -> &crate::orchestration::thread_cache::ThreadCache {
         &self.threads
+    }
+
+    pub(crate) fn artifact_presence(&self) -> &ArtifactPresenceCache {
+        &self.artifact_presence
     }
 
     pub(crate) fn snapshot_shells(&self) -> &SnapshotShells {
@@ -184,7 +228,40 @@ impl Store {
         })? as u64)
     }
 
+    /// Checks `after <= latest && replays_from(after)` and fetches all events
+    /// in `(after, latest]` inside a single read transaction so concurrent
+    /// log trimming cannot drop events.
+    pub fn shell_resume(&self, after: u64) -> Result<Option<(u64, Vec<EventHead>)>, StoreError> {
+        Ok(self.db.read(|c| {
+            let tx = c.unchecked_transaction()?;
+            let (oldest, latest): (i64, i64) = tx.query_row(
+                "SELECT COALESCE(MIN(sequence), 0), COALESCE(MAX(sequence), 0) FROM events",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let high_water = latest as u64;
+            if after > high_water || after.saturating_add(1) < oldest as u64 {
+                return Ok(None);
+            }
+            let mut st = tx.prepare_cached(
+                "SELECT sequence, aggregate_kind, aggregate_id, type FROM events
+                 WHERE sequence > ?1 AND sequence <= ?2 ORDER BY sequence",
+            )?;
+            let rows = st.query_map(params![after as i64, latest], |r| {
+                Ok(EventHead {
+                    sequence: r.get::<_, i64>(0)? as u64,
+                    aggregate_kind: r.get(1)?,
+                    aggregate_id: r.get(2)?,
+                    event_type: r.get(3)?,
+                })
+            })?;
+            let events: Vec<EventHead> = rows.collect::<rusqlite::Result<_>>()?;
+            Ok(Some((high_water, events)))
+        })?)
+    }
+
     /// Which records the events in `(after, through]` changed, in order.
+    #[cfg(test)]
     pub fn events_after(&self, after: u64, through: u64) -> Result<Vec<EventHead>, StoreError> {
         Ok(self.db.read(|c| {
             let mut st = c.prepare_cached(
@@ -269,6 +346,13 @@ impl Store {
             rows.filter_map(|r| r.map(|s| decode_project(&s)).transpose())
                 .collect()
         })?)
+    }
+
+    /// The projects people have: every one but the bots' own workspaces.
+    pub fn people_projects(&self) -> Result<Vec<ProjectShell>, StoreError> {
+        let mut projects = self.list_projects()?;
+        projects.retain(|p| p.bot_id.is_none());
+        Ok(projects)
     }
 
     pub fn get_project(&self, id: &str) -> Result<Option<ProjectShell>, StoreError> {
@@ -413,6 +497,7 @@ mod tests {
 
     fn shell(id: &str, root: &str) -> ProjectShell {
         ProjectShell {
+            tag_ids: None,
             id: id.into(),
             title: "p".into(),
             has_custom_title: false,
@@ -426,6 +511,7 @@ mod tests {
             scripts: vec![],
             pinned_at: None,
             archived_at: None,
+            bot_id: None,
             created_at: "t".into(),
             updated_at: "t".into(),
         }

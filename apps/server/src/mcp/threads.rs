@@ -62,7 +62,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "thread_send",
-            "Send a message to another thread of this project, as its user would. `mode`: auto (default: starts it, or queues behind work in progress), queue, steer (into the running turn), restart (stop the running turn and start with this). `freshContext` starts a new agent session without the conversation so far.",
+            "Send a message to another thread of this project, as its user would, or hand something to a bot by its chat's id (bot_list). `mode`: auto (default: starts it, or queues behind work in progress), queue, steer (into the running turn), restart (stop the running turn and start with this). `freshContext` starts a new agent session without the conversation so far.",
             json!({
                 "threadId": s("The thread to message."), "message": s("What to send."),
                 "mode": one_of(&["auto", "queue", "steer", "restart"], "How it reaches the thread (default auto)."),
@@ -210,9 +210,9 @@ fn list(c: &Call<'_>) -> Result<Value, String> {
         .map_err(|e| e.to_string())?
         .into_iter()
         .filter(|t| {
-            t.project_id.as_str() == c.caller.project_id
-                && t.id.as_str() != c.caller.thread_id
+            t.id.as_str() != c.caller.thread_id
                 && t.deleted_at.is_none()
+                && c.caller.reaches(store, t)
         })
         .filter(|t| c.flag("includeSubagents") || !is_subagent_child(t))
         // Side chats are the user's asides: read one by its id, not listed.
@@ -405,10 +405,10 @@ fn read(c: &Call<'_>) -> Result<Value, String> {
 
 fn search(c: &Call<'_>) -> Result<Value, String> {
     let query = c.required("query")?;
-    let found = crate::rpc::orchestration::search_in_project(
+    let found = crate::rpc::orchestration::search_in_projects(
         c.state,
         &query,
-        &c.caller.project_id,
+        c.caller.projects(),
         c.limit(20, 100),
     )
     .map_err(|e| e.to_string())?;
@@ -424,10 +424,17 @@ async fn send(c: &Call<'_>) -> Result<Value, String> {
     if id == c.caller.thread_id {
         return Err("Use your own reply to talk in this thread.".into());
     }
-    c.caller.peer(c.store(), &id)?;
+    let mode = c.str("mode").unwrap_or_else(|| "auto".into());
+    if let Err(out_of_reach) = c.caller.peer(c.store(), &id) {
+        super::bots::may_be_told(c.store(), &c.caller.thread, &id)?.ok_or(out_of_reach)?;
+        if !matches!(mode.as_str(), "auto" | "queue") || c.flag("freshContext") {
+            return Err(
+                "What you send a bot waits its turn: leave out mode and freshContext.".into(),
+            );
+        }
+    }
     let runs = runs_of(c, &id)?;
     let active = active_run(&runs).map(|r| r.id.as_str().to_owned());
-    let mode = c.str("mode").unwrap_or_else(|| "auto".into());
     let dispatch_mode = match (mode.as_str(), &active) {
         ("steer", Some(run)) => json!({ "type": "steer_active", "targetRunId": run }),
         ("steer", None) => {
@@ -543,15 +550,18 @@ pub(crate) async fn launch_thread(
     let t = &c.caller.thread;
     let thread_id = format!(
         "thread:project:{}:{}",
-        c.caller.project_id,
+        c.caller.work_project(),
         crate::util::new_uuid()
     );
+    if let Ok(asked) = serde_json::from_value(spec["runtimeMode"].clone()) {
+        super::bots::within_reach(c.caller.bot.as_ref(), &t.runtime_mode, &asked)?;
+    }
     let supplied_model = spec.get("modelSelection").filter(|m| m.is_object());
     let model = supplied_model
         .cloned()
         .unwrap_or_else(|| json!(t.model_selection));
     let mut input = json!({
-        "commandId": command_id, "creationSource": "mcp", "createdBy": "agent", "threadId": thread_id, "projectId": c.caller.project_id,
+        "commandId": command_id, "creationSource": "mcp", "createdBy": "agent", "threadId": thread_id, "projectId": c.caller.work_project(),
         "title": spec["title"].as_str().map(crate::util::first_line).filter(|s| !s.is_empty()).unwrap_or("New thread"), "generateTitle": spec["title"].as_str().is_none(),
         "modelSelection": model, "runtimeMode": spec.get("runtimeMode").cloned().filter(Value::is_string).unwrap_or_else(|| json!(t.runtime_mode)),
         "interactionMode": spec.get("interactionMode").cloned().filter(Value::is_string).unwrap_or_else(|| json!("default")),
@@ -670,7 +680,7 @@ async fn transfer(c: &Call<'_>) -> Result<Value, String> {
         "fork" => {
             let target = format!(
                 "thread:project:{}:{}",
-                c.caller.project_id,
+                c.caller.work_project(),
                 crate::util::new_uuid()
             );
             let mut command = json!({ "type": "thread.fork", "commandId": c.command_id("fork"), "sourceThreadId": id, "targetThreadId": target,

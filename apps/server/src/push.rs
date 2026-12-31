@@ -465,6 +465,16 @@ fn collapse(id: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The project a notification names beside a thread titled `title`: none for a
+/// bot's own chat, whose title is the bot's name already.
+pub(crate) fn project_shown(store: &crate::store::Store, project_id: &str, title: &str) -> String {
+    let project = store.get_project(project_id).ok().flatten();
+    project
+        .filter(|p| p.bot_id.is_none() || p.title != title)
+        .map(|p| p.title)
+        .unwrap_or_default()
+}
+
 fn clip_title(title: &str) -> String {
     if title.chars().count() <= TITLE_CHARS {
         return title.to_owned();
@@ -586,7 +596,7 @@ pub struct PushDevice {
 /// Devices with at least one live session, one entry per token.
 pub fn devices(db: &Db) -> rusqlite::Result<Vec<PushDevice>> {
     let now = now_millis();
-    let rows: Vec<(String, String, bool)> = db.with(|c| {
+    let rows: Vec<(String, String, bool)> = db.read(|c| {
         let mut st = c.prepare(
             "SELECT d.token, d.session_hash, d.environment FROM push_devices d
              JOIN auth_sessions s ON s.token_hash = d.session_hash WHERE s.expires_at_ms > ?1 ORDER BY d.token",
@@ -609,7 +619,17 @@ pub fn devices(db: &Db) -> rusqlite::Result<Vec<PushDevice>> {
 }
 
 pub fn device_count(db: &Db) -> usize {
-    devices(db).map(|d| d.len()).unwrap_or(0)
+    let now = now_millis();
+    db.read(|c| {
+        c.query_row(
+            "SELECT COUNT(DISTINCT d.token) FROM push_devices d
+             JOIN auth_sessions s ON s.token_hash = d.session_hash WHERE s.expires_at_ms > ?1",
+            params![now],
+            |r| r.get::<_, i64>(0),
+        )
+    })
+    .map(|n| n.max(0) as usize)
+    .unwrap_or(0)
 }
 
 pub fn valid_token(token: &str) -> bool {
@@ -1414,6 +1434,8 @@ pub fn spawn(state: SharedState, apns: Apns) {
                 .await
                 .unwrap_or_default()
         };
+        let mut asked = HashSet::new();
+        crate::bots::items::newly_asked(&state.store, &mut asked);
         let mut dirty: HashSet<String> = HashSet::new();
         let mut unsnoozed: HashSet<String> = HashSet::new();
         // When the current burst of events is looked at; `None` when idle.
@@ -1479,6 +1501,11 @@ pub fn spawn(state: SharedState, apns: Apns) {
                         !ready
                     });
                     let mut fleet_dirty = look.remove(FLEET_KEY);
+                    if !look.is_empty() {
+                        for asking in crate::bots::items::newly_asked(&state.store, &mut asked) {
+                            notify_asked(&state, &apns, &sends, &statuses, &asking);
+                        }
+                    }
                     for thread_id in look {
                         fleet_dirty = true;
                         check_pull_requests(&state, &apns, &sends, &mut pull_requests, &statuses, &thread_id);
@@ -1832,15 +1859,11 @@ fn start_activities(
     };
     let mut attributes = json!({ "threadId": thread_id, "title": title, "project": "", "serverId": state.environment.environment_id });
     if !private {
-        attributes["project"] = json!(
-            state
-                .store
-                .get_project(shell.project_id.as_str())
-                .ok()
-                .flatten()
-                .map(|p| clip_title(&p.title))
-                .unwrap_or_default()
-        );
+        attributes["project"] = json!(clip_title(&project_shown(
+            &state.store,
+            shell.project_id.as_str(),
+            &shell.title
+        )));
         if let Some(branch) = shell.branch.as_deref().filter(|b| !b.is_empty()) {
             attributes["branch"] = json!(clip_title(branch));
         }
@@ -2082,13 +2105,11 @@ fn fleet_state(
         let project_title = if private {
             String::new()
         } else {
-            state
-                .store
-                .get_project(fshell.project_id.as_str())
-                .ok()
-                .flatten()
-                .map(|p| clip_title(&p.title))
-                .unwrap_or_default()
+            clip_title(&project_shown(
+                &state.store,
+                fshell.project_id.as_str(),
+                &fshell.title,
+            ))
         };
         let shown_status = if *fst == ShellStatus::Completed && fshell.has_actionable_proposed_plan
         {
@@ -2769,6 +2790,53 @@ fn notify_snooze_woke(
     );
 }
 
+/// Sends what a bot asks its owner on an item of its work.
+fn notify_asked(
+    state: &SharedState,
+    apns: &Arc<Apns>,
+    sends: &Arc<tokio::sync::Semaphore>,
+    statuses: &HashMap<String, ShellStatus>,
+    asking: &crate::bots::items::Asking,
+) {
+    let (title, body) = if apns.private_alerts {
+        (state.environment.label.as_str(), "A bot needs you")
+    } else {
+        (asking.bot_name.as_str(), asking.body.as_str())
+    };
+    let waiting = statuses
+        .values()
+        .filter(|s| **s == ShellStatus::Approval)
+        .count();
+    let mut alert = payload(
+        &state.environment.environment_id,
+        &asking.thread_id,
+        title,
+        body,
+        waiting,
+    );
+    apply_urgency(&mut alert, NoticeUrgency::TimeSensitive, false);
+    deliver_rich(
+        state,
+        apns,
+        sends,
+        Arc::new(alert),
+        NoticeCategory::Question,
+        NoticeUrgency::TimeSensitive,
+        &asking.thread_id,
+        &asking.project_id,
+        title,
+        None,
+        body,
+        waiting,
+        None,
+        None,
+        None,
+        None,
+        0,
+        &HashSet::new(),
+    );
+}
+
 /// Sends an alert to every device whose app is closed, evaluating per-device
 /// preferences, quiet thresholds, urgency levels, and E2EE encryption.
 #[expect(clippy::too_many_arguments, reason = "notification delivery metadata")]
@@ -2940,7 +3008,10 @@ fn check(
     {
         covered.extend(fleet_sessions);
     }
-    let Some(spec) = rich_notice(Some(previous), &shell) else {
+    let Some(spec) = rich_notice(Some(previous), &shell).filter(|spec| {
+        spec.category != NoticeCategory::Completed
+            || !crate::scheduled_tasks::is_silent_run(&state.store, thread_id)
+    }) else {
         return later;
     };
     let title = if apns.private_alerts {
@@ -2949,15 +3020,7 @@ fn check(
         shell.title.clone()
     };
     let project_title = (!apns.private_alerts)
-        .then(|| {
-            state
-                .store
-                .get_project(shell.project_id.as_str())
-                .ok()
-                .flatten()
-                .map(|p| p.title)
-        })
-        .flatten();
+        .then(|| project_shown(&state.store, shell.project_id.as_str(), &shell.title));
     let subtitle = match &project_title {
         Some(p) if !p.is_empty() => Some(format!("{p} · {}", state.environment.label)),
         _ => Some(state.environment.label.clone()),
