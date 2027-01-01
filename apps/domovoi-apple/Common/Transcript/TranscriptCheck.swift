@@ -248,6 +248,9 @@ enum TranscriptCheck {
         for row in rows where abs(row.height - row.needed) > 1 {
             fail("\(when): row \(row.id) is \(row.height) tall, its content \(row.needed)")
         }
+        if let (above, below) = zip(rows, rows.dropFirst()).first(where: { $0.1.top < $0.0.top + $0.0.height - 0.5 }) {
+            fail("\(when): row \(below.id) is drawn over \(above.id)")
+        }
         if atRest, table.following, table.distanceToEnd > 1 {
             fail("\(when): following, \(table.distanceToEnd) from the end")
         }

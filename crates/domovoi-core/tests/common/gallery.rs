@@ -519,8 +519,11 @@ pub fn replay(mut snapshot: Value, now: i64, step: usize, sent: Option<&str>) ->
         checkpoints: vec![],
     };
 
-    for n in 0..8 {
-        let began = 6000 - n * 500;
+    // Some 2,000 rows: a table that long works out its rows' places lazily, and
+    // a fault in how it is answered only shows there.
+    const HISTORY: i64 = 400;
+    for n in 0..HISTORY {
+        let began = 100 + (HISTORY - n) * 50;
         thread.turn(
             &format!("Question {n}: which height is wrong?"),
             json!([]),

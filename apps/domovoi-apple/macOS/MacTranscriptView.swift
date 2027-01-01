@@ -317,6 +317,10 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
     private var heightFlushScheduled = false
     private var isSettlingHeights = false
     private var visibleSettleScheduled = false
+    /// The rows in view at the last settle, for `heightOfRow`, which must not ask
+    /// the table where its rows are: it is being asked while the table works that
+    /// out, and the reentry leaves rows drawn over each other in a long thread.
+    private var shownRows: Range<Int> = 0..<0
     private var widthRelayoutScheduled = false
     private var observers: [NSObjectProtocol] = []
     private var keyMonitor: Any?
@@ -1268,6 +1272,7 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
         for _ in 0..<3 {
             let visible = tableView.rows(in: scrollView.contentView.bounds)
             guard visible.location != NSNotFound, visible.length > 0 else { break }
+            shownRows = visible.location..<(visible.location + visible.length)
             var changed = IndexSet()
             for row in visible.location..<min(entries.count, visible.location + visible.length) {
                 let entry = entries[row]
@@ -1366,9 +1371,8 @@ final class MacTranscriptController: NSObject, NSTableViewDataSource, NSTableVie
 
         let scale = MacTranscriptTypography.scaleFactor(for: textScale)
         if entry.isNative {
-            let visible = tableView.rows(in: scrollView.contentView.bounds)
             let nearEnd = row >= max(0, entries.count - 30)
-            let nearView = visible.length > 0 && row >= max(0, visible.location - 15) && row < visible.location + visible.length + 15
+            let nearView = !shownRows.isEmpty && row >= shownRows.lowerBound - 15 && row < shownRows.upperBound + 15
             if !nearEnd && !nearView {
                 return estimateNativeHeight(entry, width: CGFloat(width), scale: scale)
             }

@@ -762,11 +762,12 @@ fn verify_held_message(ui: &mut Ui) -> Result<(), Box<dyn std::error::Error>> {
             id: id.into(),
             kind: kind.into(),
             text: format!("Message {id}").into(),
-            blocks: std::sync::Arc::new(vec![MarkdownBlock {
-                kind: "paragraph".into(),
-                text: "A line of the reply. ".repeat(6),
-                ..Default::default()
-            };
+            blocks: std::sync::Arc::new(vec![
+                MarkdownBlock {
+                    kind: "paragraph".into(),
+                    text: "A line of the reply. ".repeat(6),
+                    ..Default::default()
+                };
                 paragraphs
             ]),
             ..Default::default()
@@ -860,7 +861,11 @@ fn verify_held_message(ui: &mut Ui) -> Result<(), Box<dyn std::error::Error>> {
     page.items.push(item("reply", "assistant", 60));
     ui.update(&view, &all, false, true);
     if (end() - offset(scroll)).abs() > 2.0 {
-        return Err(format!("At the end, the view was left {} behind", end() - offset(scroll)).into());
+        return Err(format!(
+            "At the end, the view was left {} behind",
+            end() - offset(scroll)
+        )
+        .into());
     }
     if !super::widgets::is_visible(asked) {
         return Err("A message scrolled off was not named above its reply".into());
