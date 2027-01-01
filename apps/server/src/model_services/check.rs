@@ -75,7 +75,7 @@ impl Target {
 
 pub(super) fn client_with_timeout(timeout: Duration) -> Result<reqwest::Client, String> {
     // Installed once per process; a second install is refused harmlessly.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    domovoi_forge::install_crypto_provider();
     reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())

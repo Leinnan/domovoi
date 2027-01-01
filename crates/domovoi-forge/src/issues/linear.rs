@@ -442,7 +442,7 @@ fn client() -> Option<&'static reqwest::Client> {
     CLIENT
         .get_or_init(|| {
             // The process installs ring at start; a test run has not.
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            crate::install_crypto_provider();
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .build()

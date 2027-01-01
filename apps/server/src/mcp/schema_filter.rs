@@ -406,7 +406,7 @@ mod tests {
     /// the route takes its own token alone.
     #[tokio::test]
     async fn a_server_at_a_url_is_filtered_only_when_a_tool_needs_it() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        domovoi_forge::install_crypto_provider();
         let _ = super::super::ENDPOINT.set("http://127.0.0.1:1/mcp".into());
         async fn serve(tools: &'static str, events: bool) -> String {
             let answer = move |headers: HeaderMap, body: Bytes| async move {

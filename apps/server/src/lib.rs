@@ -467,7 +467,7 @@ fn run() -> Fallible {
         args.no_startup_code = true;
     }
     // iroh brings reqwest's rustls backend without a crypto provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    domovoi_forge::install_crypto_provider();
     provider_switch::set_start_up(provider_switch::start_up_ids(
         &args.disable_provider,
         std::env::var("DOMOVOI_DISABLED_PROVIDERS").ok().as_deref(),

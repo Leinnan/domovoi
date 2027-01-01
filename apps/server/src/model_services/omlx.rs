@@ -165,7 +165,7 @@ struct HealthBody {
 #[derive(Deserialize)]
 struct DetailErrorBody {
     #[expect(dead_code, reason = "only presence of the FastAPI detail field is checked")]
-    detail: serde_json::Value,
+    detail: serde::de::IgnoredAny,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

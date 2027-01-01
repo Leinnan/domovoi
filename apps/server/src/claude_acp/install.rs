@@ -489,7 +489,7 @@ async fn download(release: &Release, to: &Path) -> Result<(), String> {
         return std::fs::write(to, bytes).map_err(|e| e.to_string());
     }
     let failed = "Could not download the Claude runtime from GitHub. Check the network connection and any proxy settings, then try again.".to_owned();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    domovoi_forge::install_crypto_provider();
     let client = reqwest::Client::builder()
         .timeout(DOWNLOAD_TIMEOUT)
         .build()

@@ -516,7 +516,7 @@ pub struct WebPush {
 impl WebPush {
     pub fn new(vapid: Vapid) -> Result<WebPush, String> {
         // reqwest's rustls backend comes without a crypto provider (see main).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        domovoi_forge::install_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()

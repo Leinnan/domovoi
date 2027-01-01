@@ -166,6 +166,12 @@
       },
       {
         "payload": {
+          "cwd": "/w"
+        },
+        "rpc": "vcs.listWorktrees"
+      },
+      {
+        "payload": {
           "requestCompletionMarker": true,
           "threadId": "t1"
         },
@@ -1243,6 +1249,12 @@
           "refKind": "local"
         },
         "rpc": "vcs.listRefs"
+      },
+      {
+        "payload": {
+          "cwd": "/w"
+        },
+        "rpc": "vcs.listWorktrees"
       },
       {
         "payload": {
@@ -3624,6 +3636,12 @@
           "refKind": "local"
         },
         "rpc": "vcs.listRefs"
+      },
+      {
+        "payload": {
+          "cwd": "/w"
+        },
+        "rpc": "vcs.listWorktrees"
       },
       {
         "payload": {

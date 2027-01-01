@@ -769,7 +769,7 @@ fn export_loop(sinks: &Sinks, rx: &Receiver<Arc<TraceRecord>>) {
     };
     // The client's connector needs a runtime around it.
     let _inside = runtime.enter();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    domovoi_forge::install_crypto_provider();
     let Ok(client) = reqwest::Client::builder().timeout(OTLP_TIMEOUT).build() else {
         return;
     };

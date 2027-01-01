@@ -207,7 +207,7 @@ impl RawResponse {
 }
 
 fn http_client() -> Result<reqwest::Client, FetchError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    domovoi_forge::install_crypto_provider();
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())

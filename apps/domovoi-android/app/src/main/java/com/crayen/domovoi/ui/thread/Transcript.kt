@@ -2421,7 +2421,8 @@ private fun DiffImageSideCard(
                     SubcomposeAsyncImage(
                         model = readyUrl,
                         contentDescription = "$title image",
-                        contentScale = ContentScale.Fit,
+                        // A vector fills the card; a small raster stays its own size.
+                        contentScale = if (side.isSvg) ContentScale.Fit else ContentScale.Inside,
                         modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp).padding(Space.xs),
                         loading = { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) },
                     )

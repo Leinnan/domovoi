@@ -1436,11 +1436,9 @@ pub fn view(model: &Model) -> ModelServicesView {
             .iter()
             .map(|d| DetectedServiceView {
                 id: d.id.clone(),
-                preset_id: d.preset_id.clone(),
                 label: d.label.clone(),
                 base_url: d.base_url.clone(),
                 source: d.source.clone().unwrap_or_default(),
-                auth_required: d.auth_required,
                 model_count: d.models.len() as u32,
                 loaded_model_count: d.loaded_model_count,
                 configured_service_id: d.configured_service_id.clone().unwrap_or_default(),

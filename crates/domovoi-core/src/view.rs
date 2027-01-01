@@ -2992,12 +2992,10 @@ pub struct ModelServicesView {
 #[derive(Facet, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DetectedServiceView {
     pub id: String,
-    pub preset_id: String,
     pub label: String,
     pub base_url: String,
     /// Where this endpoint came from (e.g. `~/.omlx/settings.json`, `default port 8000`).
     pub source: String,
-    pub auth_required: bool,
     pub model_count: u32,
     pub loaded_model_count: u32,
     /// Matching saved service id when already configured; empty otherwise.

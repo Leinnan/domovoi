@@ -1493,7 +1493,7 @@ for line in sys.stdin:
 "###;
 
 fn http() -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    domovoi_forge::install_crypto_provider();
     reqwest::Client::new()
 }
 

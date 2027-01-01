@@ -204,7 +204,7 @@ impl Apns {
         let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &der, &rng)
             .map_err(|e| format!("APNs key is not a P-256 PKCS#8 key: {e}"))?;
         // reqwest's rustls backend comes without a crypto provider (see main).
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        domovoi_forge::install_crypto_provider();
         let client = reqwest::Client::builder()
             .http2_prior_knowledge()
             .timeout(Duration::from_secs(20))

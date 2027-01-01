@@ -120,6 +120,7 @@ dependencies {
     implementation(libs.navigation3.ui)
     implementation(libs.coil.compose)
     implementation(libs.coil.okhttp)
+    implementation(libs.coil.svg)
     debugImplementation(libs.compose.ui.tooling)
 
     implementation(libs.okhttp)

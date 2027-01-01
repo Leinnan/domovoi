@@ -994,7 +994,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_or_failed_ports_do_not_hide_a_working_agent_or_poison_asked() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        domovoi_forge::install_crypto_provider();
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         async fn serve(body: &'static str, status: u16) -> (u16, tokio::task::JoinHandle<()>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

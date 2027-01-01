@@ -1091,7 +1091,7 @@ async fn fetch(url: &str, accept: &str, validators: Option<&Meta>) -> Option<Fet
     let body = if let Some(path) = url.strip_prefix("file://") {
         tokio::fs::read(path).await.ok()?
     } else {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        domovoi_forge::install_crypto_provider();
         let client = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
             .build()

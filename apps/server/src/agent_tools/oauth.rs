@@ -1067,7 +1067,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sign_in_is_kept_by_domovoi_and_sent_for_the_agent() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        domovoi_forge::install_crypto_provider();
         let _ = crate::mcp::ENDPOINT.set("http://127.0.0.1:1/mcp".into());
         let userdata = std::env::temp_dir().join(crate::util::new_uuid());
         let fake = served().await;

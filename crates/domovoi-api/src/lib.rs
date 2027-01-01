@@ -378,6 +378,7 @@ methods! {
     "terminal.open" => Unary, TERMINAL_OPERATE, Kept(kept::SINGLE_CALLS);
     "terminal.resize" => Unary, TERMINAL_OPERATE, Client;
     "terminal.write" => Unary, TERMINAL_OPERATE, Client;
+    "threads.dismissDetectedWorkspace" => Unary, ORCHESTRATION_OPERATE, Client;
     "threads.handoff.cancel" => Unary, ORCHESTRATION_OPERATE, Client;
     "threads.handoff.cloneProject" => Unary, SOURCE_CONTROL_WRITE, Client;
     "threads.handoff.options" => Unary, ORCHESTRATION_READ, Client;
@@ -399,6 +400,7 @@ methods! {
     "vcs.createWorktree" => Unary, SOURCE_CONTROL_WRITE, Client;
     "vcs.init" => Unary, SOURCE_CONTROL_WRITE, Kept(kept::VERSION_CONTROL);
     "vcs.listRefs" => Unary, ORCHESTRATION_READ, Client;
+    "vcs.listWorktrees" => Unary, ORCHESTRATION_READ, Client;
     "vcs.pull" => Unary, SOURCE_CONTROL_WRITE, Client;
     "vcs.refreshStatus" => Unary, ORCHESTRATION_READ, Client;
     "vcs.removeWorktree" => Unary, SOURCE_CONTROL_WRITE, Client;

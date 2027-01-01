@@ -12,7 +12,7 @@ use domovoi_core::view::{
 };
 use raven::*;
 
-use super::media::{FetchImage, create_texture};
+use super::media::{FetchImage, create_svg_texture, create_texture};
 use super::ui::Action;
 use super::widgets::*;
 
@@ -20,6 +20,8 @@ struct DiffImageStore {
     textures: HashMap<String, Rid>,
     pending: HashSet<String>,
     failed: HashSet<String>,
+    /// The addresses of SVG sides, which are drawn rather than decoded.
+    svg: HashSet<String>,
 }
 
 impl DiffImageStore {
@@ -28,6 +30,7 @@ impl DiffImageStore {
             textures: HashMap::new(),
             pending: HashSet::new(),
             failed: HashSet::new(),
+            svg: HashSet::new(),
         }
     }
 }
@@ -49,7 +52,11 @@ pub fn record_image(url: &str, bytes: Option<&[u8]>) -> bool {
                 if store.textures.contains_key(url) {
                     return false;
                 }
-                let texture = create_texture(bytes);
+                let texture = if store.svg.contains(url) {
+                    create_svg_texture(bytes)
+                } else {
+                    create_texture(bytes)
+                };
                 if texture != R_INVALID_ID {
                     store.failed.remove(url);
                     store.textures.insert(url.to_owned(), texture);
@@ -354,6 +361,9 @@ fn image_side_card(
     {
         let (texture, failed, need_fetch) = DIFF_IMAGES.with(|store| {
             let mut store = store.borrow_mut();
+            if side.is_svg {
+                store.svg.insert(url.clone());
+            }
             if let Some(&tex) = store.textures.get(url) {
                 (Some(tex), false, false)
             } else if store.failed.contains(url) {

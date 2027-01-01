@@ -53,7 +53,7 @@ fn system_path(first: Option<&Path>) -> std::ffi::OsString {
 /// iroh (through domovoi-remote) turns on reqwest's rustls backend without a crypto
 /// provider, so every client needs one installed first.
 fn http_client() -> reqwest::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    domovoi_forge::install_crypto_provider();
     reqwest::Client::new()
 }
 

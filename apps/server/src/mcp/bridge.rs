@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 pub async fn run() -> Result<(), String> {
     let url = std::env::var("DOMOVOI_MCP_URL").map_err(|_| "DOMOVOI_MCP_URL is not set.")?;
     let token = std::env::var("DOMOVOI_MCP_TOKEN").map_err(|_| "DOMOVOI_MCP_TOKEN is not set.")?;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    domovoi_forge::install_crypto_provider();
     let http = reqwest::Client::new();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();

@@ -75,7 +75,7 @@ pub async fn registry(force: bool) -> Result<Value, Failure> {
     let fetched = if let Some(path) = url.strip_prefix("file://") {
         std::fs::read_to_string(path).map_err(|e| e.to_string())
     } else {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        domovoi_forge::install_crypto_provider();
         match reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()
@@ -578,7 +578,7 @@ async fn download(url: &str) -> Result<Vec<u8>, Failure> {
         return std::fs::read(path)
             .map_err(|e| fail(AcpRegistryReason::DownloadFailed, e.to_string()));
     }
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    domovoi_forge::install_crypto_provider();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10 * 60))
         .build()

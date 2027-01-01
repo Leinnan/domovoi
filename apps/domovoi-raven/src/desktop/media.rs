@@ -184,6 +184,13 @@ fn render_svg_rgba(bytes: &[u8]) -> Option<(i32, i32, Vec<u8>)> {
     ))
 }
 
+/// The texture for an SVG document.
+pub fn create_svg_texture(bytes: &[u8]) -> Rid {
+    render_svg_rgba(bytes).map_or(R_INVALID_ID, |(width, height, rgba)| unsafe {
+        Rtexture_create_from_pixels(rgba.as_ptr(), width, height)
+    })
+}
+
 /// The texture for encoded picture bytes (PNG, JPEG, GIF or WebP).
 pub fn create_texture(bytes: &[u8]) -> Rid {
     unsafe {
@@ -393,9 +400,7 @@ impl ImagePreview {
         self.clear_texture();
         self.texture = unsafe {
             if self.svg {
-                render_svg_rgba(bytes).map_or(R_INVALID_ID, |(width, height, rgba)| {
-                    Rtexture_create_from_pixels(rgba.as_ptr(), width, height)
-                })
+                create_svg_texture(bytes)
             } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
                 image::load_from_memory_with_format(bytes, image::ImageFormat::WebP).map_or(
                     R_INVALID_ID,
