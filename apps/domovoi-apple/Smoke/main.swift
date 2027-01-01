@@ -5,6 +5,7 @@
 //        DomovoiSmoke <domovoi://connect?… link>   (remote, over iroh)
 //        DomovoiSmoke --transcript-deltas <fixture folder>
 //        DomovoiSmoke --view-patches <fixture folder>
+//        DomovoiSmoke --transcript-model <fixture folder>
 // DOMOVOI_SMOKE_THREAD=<thread id> opens that thread instead of the newest finished one.
 // DOMOVOI_SMOKE_MAX_STALL_MS=<ms> fails the run if the main thread stalls longer.
 import App
@@ -104,6 +105,14 @@ func run() async -> Int32 {
             return try checkViewPatches(at: args[2])
         } catch {
             print("FAIL view patches: \(error)")
+            return 1
+        }
+    }
+    if args.count == 3 && args[1] == "--transcript-model" {
+        do {
+            return try checkTranscriptModel(at: args[2])
+        } catch {
+            print("FAIL transcript model: \(error)")
             return 1
         }
     }

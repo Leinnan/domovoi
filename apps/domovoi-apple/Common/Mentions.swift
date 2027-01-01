@@ -32,9 +32,10 @@ extension MentionItemView {
 struct MentionText: View {
     let segments: [TextSegmentView]
     let open: (String) -> Void
+    @Environment(\.findQuery) private var findQuery
 
     var body: some View {
-        Text(attributed)
+        Text(attributed.marking(findQuery))
             .environment(\.openURL, OpenURLAction { url in
                 guard url.scheme == "domovoi-thread", let id = url.absoluteString
                     .dropFirst("domovoi-thread:".count)

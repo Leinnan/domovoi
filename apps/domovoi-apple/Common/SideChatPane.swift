@@ -195,19 +195,13 @@ struct SideChatEmptyHint: View {
     }
 }
 
-/// Dedicated transcript view so composer keystrokes never redraw rows.
-/// Uses the native AppKit virtualized `NSTableView` on macOS, and a bounded
-/// SwiftUI transcript reading precomputed `CoreEngine.prepQueue` lines on iOS.
+/// Dedicated transcript view so composer keystrokes never redraw rows: the
+/// same lists the thread is drawn in.
 private struct SideChatTranscriptView: View {
     @ObservedObject var core: Core
     let chat: SideChatChrome
+    #if os(macOS)
     @State private var showLoadingSpinner = false
-    #if !os(macOS)
-    @State private var switchedFolds: Set<String> = []
-    @AppStorage(AppPreferenceKeys.keepWorkOpen) private var keepWorkOpen = false
-    @State private var shownLines = Transcript.window
-    @State private var position = ScrollPosition(edge: .bottom)
-    private var actions: TranscriptActions { TranscriptActions(send: { [weak core] in core?.update($0) }) }
     #endif
 
     var body: some View {
@@ -226,103 +220,8 @@ private struct SideChatTranscriptView: View {
                 if !Task.isCancelled { showLoadingSpinner = true }
             }
         #else
-        let all = PreparedTranscriptLine.shown(
-            core.view.sideChatLines,
-            folds: FoldState(switched: switchedFolds, keepOpen: keepWorkOpen)
-        )
-        let lines = all.suffix(shownLines)
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: ChatMetrics.rowGap) {
-                    if lines.startIndex > all.startIndex {
-                        let earlier = min(Transcript.window, lines.startIndex)
-                        Button {
-                            let keeping = lines.first?.id
-                            shownLines += Transcript.window
-                            if let keeping {
-                                DispatchQueue.main.async { proxy.scrollTo(keeping, anchor: .top) }
-                            }
-                        } label: {
-                            Text("Show \(earlier) Earlier").frame(maxWidth: .infinity).tapTarget()
-                        }
-                        .buttonStyle(.borderless)
-                        .font(TypeRole.note)
-                        .id("side-chat-earlier")
-                    } else if chat.hasEarlier {
-                        Button {
-                            core.update(.loadEarlierSideChat)
-                        } label: {
-                            HStack(spacing: Space.s) {
-                                if chat.loadingEarlier {
-                                    ProgressView().controlSize(.small)
-                                    Text("Loading earlier messages…")
-                                } else {
-                                    Text("Show Earlier Messages")
-                                }
-                            }
-                            .frame(maxWidth: .infinity)
-                            .tapTarget()
-                        }
-                        .buttonStyle(.borderless)
-                        .font(TypeRole.note)
-                        .disabled(chat.loadingEarlier)
-                        .id("side-chat-remote-earlier")
-                    }
-                    ForEach(lines) { line in
-                        switch line {
-                        case .item(let prepared):
-                            ItemRow(prepared: prepared, retryBlocked: false, actions: actions).equatable()
-                        case .group(let group):
-                            StepGroup(group: group, live: chat.working && line.id == all.last?.id, actions: actions).equatable()
-                        case .fold(let fold):
-                            WorkFoldRow(fold: fold) { id in
-                                if switchedFolds.remove(id) == nil { switchedFolds.insert(id) }
-                            }.equatable()
-                        case .mark(let mark):
-                            ConversationMarkRow(mark: mark).equatable()
-                        case .asked(let asked):
-                            AskedRow(asked: asked) { id in
-                                if switchedFolds.remove(id) == nil { switchedFolds.insert(id) }
-                            }.equatable()
-                        case .turnEnd(let turn):
-                            TurnEndRow(turn: turn, actions: actions).equatable()
-                        }
-                    }
-                    ForEach(chat.pendingSends, id: \.id) { pending in
-                        PendingSendRow(core: core, pending: pending)
-                    }
-                    if chat.working {
-                        WorkingRow(status: chat.status, since: chat.workingSinceMs, hasBackgroundWork: false, activity: chat.workingActivity) { _ in }
-                    } else if chat.loading && chat.itemsEmpty {
-                        ProgressView().frame(maxWidth: .infinity)
-                    } else if all.isEmpty, chat.pendingSends.isEmpty {
-                        SideChatEmptyHint()
-                    }
-                    Color.clear.frame(height: 1).id(Self.end)
-                }
-                .padding(Space.l)
-            }
+        TranscriptList(core: core, chrome: TranscriptChrome(sideChat: chat), mode: .sideChat)
             .id(chat.key)
-            .scrollPosition($position)
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .defaultScrollAnchor(chat.itemsEmpty ? .top : .bottom, for: .alignment)
-            .onChange(of: chat.pendingSends.count) { old, new in
-                if new > old {
-                    DispatchQueue.main.async {
-                        position.scrollTo(edge: .bottom)
-                        proxy.scrollTo(Self.end, anchor: .bottom)
-                    }
-                }
-            }
-            .onChange(of: chat.key) {
-                shownLines = Transcript.window
-                switchedFolds = []
-            }
-        }
         #endif
     }
-
-    #if !os(macOS)
-    private static let end = "side-chat-end"
-    #endif
 }

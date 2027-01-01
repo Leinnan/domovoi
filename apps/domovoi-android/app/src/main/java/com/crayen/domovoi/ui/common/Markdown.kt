@@ -1,5 +1,9 @@
 package com.crayen.domovoi.ui.common
 
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.material.icons.automirrored.outlined.WrapText
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.CornerRadius
@@ -161,8 +165,29 @@ private fun styledMarkdown(
 private const val INLINE_CODE = "inline-code"
 
 /** Text with a rounded tile behind its inline code. */
+/** What the thread is being searched for; its text marks every place it says so. */
+val LocalFindQuery = compositionLocalOf { "" }
+
+/** Marks behind every place `query` appears, ignoring case. */
+fun AnnotatedString.marking(query: String): AnnotatedString {
+    if (query.isEmpty()) return this
+    var at = text.indexOf(query, ignoreCase = true)
+    if (at < 0) return this
+    return buildAnnotatedString {
+        append(this@marking)
+        while (at >= 0) {
+            addStyle(SpanStyle(background = FindMark), at, at + query.length)
+            at = text.indexOf(query, at + query.length, ignoreCase = true)
+        }
+    }
+}
+
+private val FindMark = Color(0x66FFCC00)
+
 @Composable
-private fun ProseText(text: AnnotatedString, style: TextStyle, modifier: Modifier = Modifier, color: Color = Color.Unspecified, fontWeight: FontWeight? = null, textAlign: TextAlign? = null) {
+private fun ProseText(prose: AnnotatedString, style: TextStyle, modifier: Modifier = Modifier, color: Color = Color.Unspecified, fontWeight: FontWeight? = null, textAlign: TextAlign? = null) {
+    val query = LocalFindQuery.current
+    val text = remember(prose, query) { prose.marking(query) }
     val codes = remember(text) { text.getStringAnnotations(INLINE_CODE, 0, text.length) }
     if (codes.isEmpty()) {
         Text(text, style = style, color = color, fontWeight = fontWeight, textAlign = textAlign, modifier = modifier)
@@ -386,7 +411,9 @@ fun CodeBlock(code: String, language: String, spans: List<CodeSpan>) {
     val context = LocalContext.current
     val lineCount = remember(code) { code.count { it == '\n' } + 1 }
     var expanded by rememberSaveable(code.hashCode()) { mutableStateOf(false) }
+    var wraps by rememberSaveable(code.hashCode()) { mutableStateOf(false) }
     val folded = lineCount > 24 && !expanded
+    val query = LocalFindQuery.current
     Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
         Column {
             Row(Modifier.fillMaxWidth().padding(start = Space.m), verticalAlignment = Alignment.CenterVertically) {
@@ -395,15 +422,21 @@ fun CodeBlock(code: String, language: String, spans: List<CodeSpan>) {
                     // "Code, kotlin": the bare word of a language says little before the code is read.
                     modifier = Modifier.weight(1f).semantics { contentDescription = if (language.isEmpty()) "Code" else "Code, $language" },
                 )
+                IconButton(onClick = { wraps = !wraps }, modifier = Modifier.semantics { stateDescription = if (wraps) "On" else "Off" }) {
+                    Icon(
+                        Icons.AutoMirrored.Outlined.WrapText, "Wrap long lines", modifier = Modifier.width(18.dp),
+                        tint = if (wraps) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+                    )
+                }
                 IconButton(onClick = { copyText(context, code) }) { Icon(Icons.Outlined.ContentCopy, "Copy code", modifier = Modifier.width(18.dp)) }
             }
             Text(
-                highlighted(spans, code, if (folded) 24 else null),
+                highlighted(spans, code, if (folded) 24 else null).marking(query),
                 fontFamily = Mono,
                 fontSize = 13.sp,
                 lineHeight = 18.sp,
-                softWrap = false,
-                modifier = Modifier.horizontalScroll(rememberScrollState()).padding(start = Space.m, end = Space.m, bottom = Space.m),
+                softWrap = wraps,
+                modifier = Modifier.then(if (wraps) Modifier else Modifier.horizontalScroll(rememberScrollState())).padding(start = Space.m, end = Space.m, bottom = Space.m),
             )
             if (lineCount > 24) {
                 TextButton(onClick = { expanded = !expanded }, modifier = Modifier.padding(start = Space.xs)) {

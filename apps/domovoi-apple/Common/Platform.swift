@@ -59,6 +59,9 @@ extension EnvironmentValues {
     /// Rows shown in a side chat, which offer no side chat or fork of their own.
     @Entry var inSideChat = false
 
+    /// What the find bar is looking for: rows mark it in their text.
+    @Entry var findQuery = ""
+
     /// The core, for views deep in rows that hold no reference to it
     /// (`DiagramPreview` asks it for the server's drawing).
     var core: Core? {

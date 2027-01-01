@@ -8,6 +8,8 @@ import com.crayen.domovoi.app.TranscriptRowKind
 import com.crayen.domovoi.app.TurnEndView
 import com.crayen.domovoi.app.ViewDelta
 import com.crayen.domovoi.screens.Fixtures
+import androidx.compose.ui.text.AnnotatedString
+import com.crayen.domovoi.ui.common.marking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -138,5 +140,26 @@ class TranscriptRowsTest {
         assertNotNull(view.transcript.value)
         view.apply(ViewDelta(thread = ThreadChange.Closed))
         assertNull(view.transcript.value)
+    }
+
+    /** Copy Turn takes one turn: its question quoted and its replies, no steps. */
+    @Test fun aTurnAsMarkdownIsWhatWasAskedAndAnswered() {
+        val end = TurnEndView(replyId = "", canFork = false, startedMs = 0, durationMs = 1)
+        val turns = listOf(
+            row("u1", text = "First", kind = TranscriptRowKind.USER),
+            row("a1", text = "Done.", kind = TranscriptRowKind.ASSISTANT).copy(turnEnd = end),
+            row("u2", text = "Two\nlines", kind = TranscriptRowKind.USER),
+            row("c", text = "cargo test", kind = TranscriptRowKind.COMMAND),
+            row("a2", text = "Passed.", kind = TranscriptRowKind.ASSISTANT).copy(turnEnd = end),
+        )
+        assertEquals("> Two\n> lines\n\nPassed.", turnMarkdown(turns, "a2"))
+        assertEquals("> First\n\nDone.", turnMarkdown(turns, "a1"))
+        assertEquals("", turnMarkdown(turns, "gone"))
+    }
+
+    @Test fun findMarksEveryPlaceWhateverItsCase() {
+        val marked = AnnotatedString("Test the tests").marking("test")
+        assertEquals(listOf(0 to 4, 9 to 13), marked.spanStyles.map { it.start to it.end })
+        assertEquals(emptyList<Any>(), AnnotatedString("nothing").marking("test").spanStyles)
     }
 }

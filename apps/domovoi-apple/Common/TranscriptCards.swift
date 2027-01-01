@@ -11,7 +11,10 @@ struct PlanItemCard: View {
     var preparedSegments: [PreparedMarkdownSegment]? = nil
     let actions: TranscriptActions
     var onLayoutChange: (() -> Void)? = nil
-    @State private var expanded = false
+    private var expanded: Bool {
+        get { TranscriptDisclosures.shared["plan:\(item.id)"] ?? false }
+        nonmutating set { TranscriptDisclosures.shared["plan:\(item.id)"] = newValue }
+    }
     @State private var fullHeight: CGFloat = 0
     @State private var saving = false
     @State private var savePath = ""
@@ -199,7 +202,10 @@ private struct PlanFoldLayout: Layout {
 struct TodoCard: View {
     let item: ItemView
     var onLayoutChange: (() -> Void)? = nil
-    @State private var expanded: Bool?
+    private var expanded: Bool? {
+        get { TranscriptDisclosures.shared["todo:\(item.id)"] }
+        nonmutating set { TranscriptDisclosures.shared["todo:\(item.id)"] = newValue }
+    }
 
     var body: some View {
         let isOpen = expanded ?? !item.collapsed
@@ -316,7 +322,7 @@ struct NoticeRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
         } else {
-            Collapsible(title: item.title, icon: "info.circle", status: item.status, startCollapsed: item.collapsed, onLayoutChange: onLayoutChange) {
+            Collapsible(key: "notice:\(item.id)", title: item.title, icon: "info.circle", status: item.status, startCollapsed: item.collapsed, onLayoutChange: onLayoutChange) {
                 Text(item.text)
                     .font(.callout)
                     .foregroundStyle(.secondary)

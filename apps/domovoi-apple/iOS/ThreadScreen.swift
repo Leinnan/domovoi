@@ -273,7 +273,7 @@ struct ThreadScreen: View {
                     }
                 )
                 if let chrome = core.view.threadChrome, chrome.id == thread.id {
-                    Transcript(core: core, thread: chrome, artifactJump: artifactJump)
+                    TranscriptList(core: core, chrome: TranscriptChrome(chrome), artifactJump: artifactJump)
                         .id(thread.id)
                         .environment(\.openDiff) { open(.diff) }
                         .environment(\.openThread) { open(.thread($0)) }

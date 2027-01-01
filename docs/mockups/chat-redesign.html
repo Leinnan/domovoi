@@ -1,0 +1,155 @@
+<!doctype html><meta charset="utf-8"><title>Domovoi chat redesign</title><style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font:14px/22px -apple-system,system-ui,sans-serif;background:#8884;padding:20px;color:#000}
+h1{font-size:15px;margin:18px 0 8px}
+.notes{max-width:760px;margin-bottom:6px}
+.win{background:var(--bg);color:var(--fg);border-radius:12px;overflow:hidden;border:1px solid var(--line);display:flex;margin-bottom:20px}
+.light{--bg:#fff;--fg:#1d1d1f;--dim:#6e6e73;--line:#0000001a;--fill:#00000009;--bubble:#00000012;--acc:#007aff;--code:#00000008}
+.dark{--bg:#1e1e1f;--fg:#f2f2f4;--dim:#9a9aa0;--line:#ffffff1f;--fill:#ffffff0d;--bubble:#ffffff17;--acc:#0a84ff;--code:#ffffff0a}
+.col{flex:1;min-width:0;padding:0 24px 12px;display:flex;flex-direction:column;gap:8px;align-items:stretch}
+.col>*{width:100%;max-width:736px;margin-inline:auto;flex-shrink:0}
+.side{width:300px;border-left:1px solid var(--line);padding:12px;background:var(--fill)}
+.pin{display:flex;gap:8px;align-items:center;color:var(--dim);font-size:12px;padding:8px 0;border-bottom:1px solid var(--line)}
+.pin span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.earlier,.steps{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--dim);height:26px}
+.steps{border-radius:6px}
+.steps .st{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.steps.sel{background:var(--fill);padding:0 6px}
+.dot{width:7px;height:7px;border-radius:4px;background:var(--acc);flex:none}
+.me{display:flex;justify-content:flex-end;margin-top:16px}
+.me div{background:var(--bubble);border-radius:18px;padding:8px 14px;max-width:80%}
+.block{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--code)}
+.bh{display:flex;justify-content:space-between;align-items:center;padding:3px 8px 3px 12px;font-size:11px;color:var(--dim);border-bottom:1px solid var(--line)}
+.acts{display:flex;gap:10px;align-items:center}
+.i{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round;flex:none;vertical-align:-2px}
+pre{font:12px/18px ui-monospace,Menlo,monospace;padding:10px 12px;overflow-x:auto}
+.c{color:var(--dim)}.k{color:#c0399a}
+table{border-collapse:collapse;width:100%;font-size:13px}td,th{text-align:left;padding:4px 12px;border-bottom:1px solid var(--line)}
+.foot{display:flex;white-space:nowrap;gap:14px;align-items:center;font-size:12px;color:var(--dim);height:26px}
+.foot .files{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.foot em,.step b,.step em{font-style:normal}
+.add{color:#28a745}.del,.bad{color:#d93025}
+.stream::after{content:" ▍";color:var(--acc)}
+.room{height:90px}
+.ph{display:flex;justify-content:space-between;font-weight:600;font-size:13px;margin-bottom:8px}
+.step{display:flex;justify-content:space-between;gap:8px;font-size:12px;padding:5px 0;color:var(--dim)}
+.step span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.out{background:var(--code);border-radius:6px;font-size:11px;line-height:16px;white-space:pre-wrap}
+.phones{display:flex;gap:16px;flex-wrap:wrap}
+.phone{width:340px;border-radius:36px;flex-direction:column;height:820px;position:relative}
+.phone .col{padding:14px 16px;overflow:hidden;font-size:15px}
+.sheet{position:absolute;left:0;right:0;bottom:0;height:390px;border-radius:24px 24px 0 0;background:var(--bg);border-top:1px solid var(--line);box-shadow:0 -10px 30px #0006;padding:16px}
+</style>
+<div class="notes"><b>Nothing moves unless you move it.</b> Sending puts your message at the top and the reply grows into the room below. A run of steps is one line that updates in place; it opens beside the chat. Code, tables and diagrams share one frame. The question you are reading about stays pinned. Colours and type are today's.</div>
+<h1>Desktop, light: a turn running, its steps open in the panel</h1><div class="win light"><div class="col">
+<div class="pin"><svg viewBox="0 0 16 16" class="i"><path d="m4 10 4-4 4 4"/></svg><span>Fix the table height bug and add a test that fails without the fix.</span></div>
+<div class="earlier"><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg> Worked for 4m 12s</div>
+<p>The table was measured without its header. Fixed, with a test.</p>
+<div class="foot"><span class="files">present.rs <em class="add">+12</em> <em class="del">−4</em> · table.rs <em class="add">+40</em></span><span>14:37 · 5m</span><span class="acts"><svg viewBox="0 0 16 16" class="i"><rect x="5" y="5" width="8" height="9" rx="2"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10"/></svg><svg viewBox="0 0 16 16" class="i"><path d="M4 2v5a3 3 0 0 0 3 3h5M4 7v7M10 8l2 2-2 2"/></svg><svg viewBox="0 0 16 16" class="i"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.4"/></svg></span></div>
+<div class="me"><div>Now do the same for the phone, and run every test.</div></div>
+<div class="steps "><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg><span class="st">Read 3 files, searched 2 times</span><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg></div>
+<p>The phone measures the header in a second place. Changing both.</p>
+<div class="steps "><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg><span class="st">Ran 5 commands, edited 2 files (+52 −4) <span class="bad">· 1 failed</span></span><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg></div>
+<p>One test still fails at narrow widths. The wrap width ignores the cell padding:</p>
+<div class="block"><div class="bh"><span>rust · present.rs</span><span class="acts"><svg viewBox="0 0 16 16" class="i"><rect x="5" y="5" width="8" height="9" rx="2"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10"/></svg><svg viewBox="0 0 16 16" class="i"><path d="M2 4h12M2 8h10a2.2 2.2 0 0 1 0 4.4H9M10.5 10.8 9 12.4 10.5 14M2 12h3.5"/></svg><svg viewBox="0 0 16 16" class="i"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M10 3v10"/></svg></span></div><pre><span class="c">/// The header is measured with the body.</span>
+<span class="k">fn</span> height(table: &amp;Table, width: f32) -&gt; f32 {
+    table.rows().map(|row| row.height(width)).sum()
+}</pre></div>
+<div class="block"><div class="bh"><span>table</span><span class="acts"><svg viewBox="0 0 16 16" class="i"><rect x="5" y="5" width="8" height="9" rx="2"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10"/></svg><svg viewBox="0 0 16 16" class="i"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M10 3v10"/></svg></span></div><table><tr><th>Client</th><th>Body</th><th>Line</th></tr><tr><td>Mac</td><td>14</td><td>22</td></tr><tr><td>iPhone</td><td>17</td><td>24</td></tr></table></div>
+<div class="steps sel"><span class="dot"></span><span class="st">Running cargo test -p domovoi_core · step 4 · 1m 02s</span><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg></div>
+<p class="stream">Every row now matches. While the last suite runs, the change is ready to be</p>
+<div class="room"></div>
+</div><div class="side">
+<div class="ph"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 4 4 4-4 4M8.5 12H13"/></svg> Ran 5 commands</span><span class="x">✕</span></div>
+<div class="step"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg> rg -n height src</span></div>
+<div class="step"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg> cargo test -p domovoi_core table</span><em class="bad">exit 101</em></div>
+<pre class="out">running 12 tests
+test table::header ... FAILED
+  left: 44
+ right: 66
+test result: FAILED. 11 passed; 1 failed</pre>
+<div class="step"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg> present.rs</span><em><b class="add">+12</b> <b class="del">−4</b></em></div>
+<div class="step"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg> cargo test -p domovoi_core table</span></div>
+</div></div>
+<h1>Desktop, dark</h1><div class="win dark"><div class="col">
+<div class="pin"><svg viewBox="0 0 16 16" class="i"><path d="m4 10 4-4 4 4"/></svg><span>Fix the table height bug and add a test that fails without the fix.</span></div>
+<div class="earlier"><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg> Worked for 4m 12s</div>
+<p>The table was measured without its header. Fixed, with a test.</p>
+<div class="foot"><span class="files">present.rs <em class="add">+12</em> <em class="del">−4</em> · table.rs <em class="add">+40</em></span><span>14:37 · 5m</span><span class="acts"><svg viewBox="0 0 16 16" class="i"><rect x="5" y="5" width="8" height="9" rx="2"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10"/></svg><svg viewBox="0 0 16 16" class="i"><path d="M4 2v5a3 3 0 0 0 3 3h5M4 7v7M10 8l2 2-2 2"/></svg><svg viewBox="0 0 16 16" class="i"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.4"/></svg></span></div>
+<div class="me"><div>Now do the same for the phone, and run every test.</div></div>
+<div class="steps "><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg><span class="st">Read 3 files, searched 2 times</span><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg></div>
+<p>The phone measures the header in a second place. Changing both.</p>
+<div class="steps "><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg><span class="st">Ran 5 commands, edited 2 files (+52 −4) <span class="bad">· 1 failed</span></span><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg></div>
+<p>One test still fails at narrow widths. The wrap width ignores the cell padding:</p>
+<div class="block"><div class="bh"><span>rust · present.rs</span><span class="acts"><svg viewBox="0 0 16 16" class="i"><rect x="5" y="5" width="8" height="9" rx="2"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10"/></svg><svg viewBox="0 0 16 16" class="i"><path d="M2 4h12M2 8h10a2.2 2.2 0 0 1 0 4.4H9M10.5 10.8 9 12.4 10.5 14M2 12h3.5"/></svg><svg viewBox="0 0 16 16" class="i"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M10 3v10"/></svg></span></div><pre><span class="c">/// The header is measured with the body.</span>
+<span class="k">fn</span> height(table: &amp;Table, width: f32) -&gt; f32 {
+    table.rows().map(|row| row.height(width)).sum()
+}</pre></div>
+<div class="block"><div class="bh"><span>table</span><span class="acts"><svg viewBox="0 0 16 16" class="i"><rect x="5" y="5" width="8" height="9" rx="2"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10"/></svg><svg viewBox="0 0 16 16" class="i"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M10 3v10"/></svg></span></div><table><tr><th>Client</th><th>Body</th><th>Line</th></tr><tr><td>Mac</td><td>14</td><td>22</td></tr><tr><td>iPhone</td><td>17</td><td>24</td></tr></table></div>
+<div class="steps sel"><span class="dot"></span><span class="st">Running cargo test -p domovoi_core · step 4 · 1m 02s</span><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg></div>
+<p class="stream">Every row now matches. While the last suite runs, the change is ready to be</p>
+<div class="room"></div>
+</div><div class="side">
+<div class="ph"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 4 4 4-4 4M8.5 12H13"/></svg> Ran 5 commands</span><span class="x">✕</span></div>
+<div class="step"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg> rg -n height src</span></div>
+<div class="step"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg> cargo test -p domovoi_core table</span><em class="bad">exit 101</em></div>
+<pre class="out">running 12 tests
+test table::header ... FAILED
+  left: 44
+ right: 66
+test result: FAILED. 11 passed; 1 failed</pre>
+<div class="step"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg> present.rs</span><em><b class="add">+12</b> <b class="del">−4</b></em></div>
+<div class="step"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg> cargo test -p domovoi_core table</span></div>
+</div></div>
+<h1>Phone: the same rows, steps open in a sheet</h1>
+<div class="phones">
+<div class="win phone light"><div class="col">
+<div class="pin"><svg viewBox="0 0 16 16" class="i"><path d="m4 10 4-4 4 4"/></svg><span>Fix the table height bug and add a test that fails without the fix.</span></div>
+<div class="earlier"><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg> Worked for 4m 12s</div>
+<p>The table was measured without its header. Fixed, with a test.</p>
+<div class="foot"><span class="files">present.rs <em class="add">+12</em> <em class="del">−4</em> · table.rs <em class="add">+40</em></span><span>14:37 · 5m</span><span class="acts"><svg viewBox="0 0 16 16" class="i"><rect x="5" y="5" width="8" height="9" rx="2"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10"/></svg><svg viewBox="0 0 16 16" class="i"><path d="M4 2v5a3 3 0 0 0 3 3h5M4 7v7M10 8l2 2-2 2"/></svg><svg viewBox="0 0 16 16" class="i"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.4"/></svg></span></div>
+<div class="me"><div>Now do the same for the phone, and run every test.</div></div>
+<div class="steps "><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg><span class="st">Read 3 files, searched 2 times</span><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg></div>
+<p>The phone measures the header in a second place. Changing both.</p>
+<div class="steps "><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg><span class="st">Ran 5 commands, edited 2 files (+52 −4) <span class="bad">· 1 failed</span></span><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg></div>
+<p>One test still fails at narrow widths. The wrap width ignores the cell padding:</p>
+<div class="block"><div class="bh"><span>rust · present.rs</span><span class="acts"><svg viewBox="0 0 16 16" class="i"><rect x="5" y="5" width="8" height="9" rx="2"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10"/></svg><svg viewBox="0 0 16 16" class="i"><path d="M2 4h12M2 8h10a2.2 2.2 0 0 1 0 4.4H9M10.5 10.8 9 12.4 10.5 14M2 12h3.5"/></svg><svg viewBox="0 0 16 16" class="i"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M10 3v10"/></svg></span></div><pre><span class="c">/// The header is measured with the body.</span>
+<span class="k">fn</span> height(table: &amp;Table, width: f32) -&gt; f32 {
+    table.rows().map(|row| row.height(width)).sum()
+}</pre></div>
+<div class="block"><div class="bh"><span>table</span><span class="acts"><svg viewBox="0 0 16 16" class="i"><rect x="5" y="5" width="8" height="9" rx="2"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10"/></svg><svg viewBox="0 0 16 16" class="i"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M10 3v10"/></svg></span></div><table><tr><th>Client</th><th>Body</th><th>Line</th></tr><tr><td>Mac</td><td>14</td><td>22</td></tr><tr><td>iPhone</td><td>17</td><td>24</td></tr></table></div>
+<div class="steps sel"><span class="dot"></span><span class="st">Running cargo test -p domovoi_core · step 4 · 1m 02s</span><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg></div>
+<p class="stream">Every row now matches. While the last suite runs, the change is ready to be</p>
+<div class="room"></div>
+</div></div>
+<div class="win phone dark"><div class="col">
+<div class="pin"><svg viewBox="0 0 16 16" class="i"><path d="m4 10 4-4 4 4"/></svg><span>Fix the table height bug and add a test that fails without the fix.</span></div>
+<div class="earlier"><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg> Worked for 4m 12s</div>
+<p>The table was measured without its header. Fixed, with a test.</p>
+<div class="foot"><span class="files">present.rs <em class="add">+12</em> <em class="del">−4</em> · table.rs <em class="add">+40</em></span><span>14:37 · 5m</span><span class="acts"><svg viewBox="0 0 16 16" class="i"><rect x="5" y="5" width="8" height="9" rx="2"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10"/></svg><svg viewBox="0 0 16 16" class="i"><path d="M4 2v5a3 3 0 0 0 3 3h5M4 7v7M10 8l2 2-2 2"/></svg><svg viewBox="0 0 16 16" class="i"><path d="M3.5 8h.01M8 8h.01M12.5 8h.01" stroke-width="2.4"/></svg></span></div>
+<div class="me"><div>Now do the same for the phone, and run every test.</div></div>
+<div class="steps "><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg><span class="st">Read 3 files, searched 2 times</span><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg></div>
+<p>The phone measures the header in a second place. Changing both.</p>
+<div class="steps "><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg><span class="st">Ran 5 commands, edited 2 files (+52 −4) <span class="bad">· 1 failed</span></span><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg></div>
+<p>One test still fails at narrow widths. The wrap width ignores the cell padding:</p>
+<div class="block"><div class="bh"><span>rust · present.rs</span><span class="acts"><svg viewBox="0 0 16 16" class="i"><rect x="5" y="5" width="8" height="9" rx="2"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10"/></svg><svg viewBox="0 0 16 16" class="i"><path d="M2 4h12M2 8h10a2.2 2.2 0 0 1 0 4.4H9M10.5 10.8 9 12.4 10.5 14M2 12h3.5"/></svg><svg viewBox="0 0 16 16" class="i"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M10 3v10"/></svg></span></div><pre><span class="c">/// The header is measured with the body.</span>
+<span class="k">fn</span> height(table: &amp;Table, width: f32) -&gt; f32 {
+    table.rows().map(|row| row.height(width)).sum()
+}</pre></div>
+<div class="block"><div class="bh"><span>table</span><span class="acts"><svg viewBox="0 0 16 16" class="i"><rect x="5" y="5" width="8" height="9" rx="2"/><path d="M3 11V3.5A1.5 1.5 0 0 1 4.5 2H10"/></svg><svg viewBox="0 0 16 16" class="i"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M10 3v10"/></svg></span></div><table><tr><th>Client</th><th>Body</th><th>Line</th></tr><tr><td>Mac</td><td>14</td><td>22</td></tr><tr><td>iPhone</td><td>17</td><td>24</td></tr></table></div>
+<div class="steps sel"><span class="dot"></span><span class="st">Running cargo test -p domovoi_core · step 4 · 1m 02s</span><svg viewBox="0 0 16 16" class="i"><path d="m6 4 4 4-4 4"/></svg></div>
+<p class="stream">Every row now matches. While the last suite runs, the change is ready to be</p>
+<div class="room"></div>
+</div><div class="sheet">
+<div class="ph"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 4 4 4-4 4M8.5 12H13"/></svg> Ran 5 commands</span><span class="x">✕</span></div>
+<div class="step"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg> rg -n height src</span></div>
+<div class="step"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg> cargo test -p domovoi_core table</span><em class="bad">exit 101</em></div>
+<pre class="out">running 12 tests
+test table::header ... FAILED
+  left: 44
+ right: 66
+test result: FAILED. 11 passed; 1 failed</pre>
+<div class="step"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg> present.rs</span><em><b class="add">+12</b> <b class="del">−4</b></em></div>
+<div class="step"><span><svg viewBox="0 0 16 16" class="i"><path d="m3 8.5 3.2 3L13 4.5"/></svg> cargo test -p domovoi_core table</span></div>
+</div></div>
+</div>

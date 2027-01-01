@@ -6747,14 +6747,30 @@ fn a_turns_steps_fold_into_a_summary_and_finished_turns_show_their_time() {
         1,
         "only the turn's last row"
     );
+    assert!(
+        page.items.iter().all(|i| i.fold.is_empty()),
+        "the latest turn stays as it was watched"
+    );
+    assert!(page.items[0].starts_turn && !page.items[1].starts_turn);
+    let thread = model.thread.as_mut().unwrap();
+    thread.apply(records::domain_event(
+        "turn-item.updated",
+        "9",
+        item(
+            "i7",
+            7,
+            "user_message",
+            json!({ "messageId": "m3", "runId": "r2" }),
+        ),
+    ));
+    let page = DomovoiApp.view(&model).thread.unwrap();
     let folds: Vec<&str> = page.items.iter().map(|i| i.fold.as_str()).collect();
     assert_eq!(
         folds,
-        ["", "work-r1", "work-r1", "work-r1", "work-r1", ""],
-        "the message and the reply stay out"
+        ["", "work-r1", "work-r1", "work-r1", "work-r1", "", ""],
+        "the messages and the reply stay out"
     );
     assert_eq!(page.items[1].fold_summary.as_ref(), "Worked for 42s");
-    assert!(page.items[0].starts_turn && !page.items[1].starts_turn);
 
     // Edit & Resend puts the text in the composer.
     let _ = run(
@@ -10308,7 +10324,13 @@ fn a_turn_ends_with_a_line_however_it_went() {
             .collect()
     };
 
-    let completed = turn_rows("completed", json!([]), work.clone());
+    let latest = turn_rows("completed", json!([]), work.clone());
+    assert!(folded(&latest).is_empty(), "the latest turn is not folded");
+    let mut followed = work.clone();
+    let mut next = turn_item("next", 9, "user_message", json!({ "messageId": "m2" }));
+    next["runId"] = json!("r2");
+    followed.as_array_mut().unwrap().push(next);
+    let completed = turn_rows("completed", json!([]), followed);
     assert_eq!(ends(&completed), ["a"]);
     assert_eq!(folded(&completed), ["c1", "c2", "c3"]);
     assert_eq!(completed[1].fold_summary.as_ref(), "Worked for 1m 05s");
@@ -11356,7 +11378,8 @@ fn side_chat_caches_rows_folds_finished_work_and_ignores_mismatched_chunks() {
                 { "id": "c1", "runId": "sr1", "type": "command_execution", "command": "ls", "ordinal": 2, "status": "completed" },
                 { "id": "c2", "runId": "sr1", "type": "command_execution", "command": "pwd", "ordinal": 3, "status": "completed" },
                 { "id": "c3", "runId": "sr1", "type": "command_execution", "command": "git status", "ordinal": 4, "status": "completed" },
-                { "id": "a1", "runId": "sr1", "type": "assistant_message", "messageId": "sm2", "text": "All done.", "ordinal": 5, "status": "completed" }
+                { "id": "a1", "runId": "sr1", "type": "assistant_message", "messageId": "sm2", "text": "All done.", "ordinal": 5, "status": "completed" },
+                { "id": "u2", "runId": "sr2", "type": "user_message", "messageId": "sm3", "ordinal": 6, "status": "completed" }
             ],
         }),
     );

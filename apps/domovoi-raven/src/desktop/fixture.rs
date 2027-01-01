@@ -194,6 +194,7 @@ pub fn run(output: &Path) -> Result<(), Box<dyn std::error::Error>> {
     verify_machine_warning(&mut ui, &view)?;
     verify_thread_move(&mut ui, &view)?;
     verify_long_transcript(&mut ui)?;
+    verify_held_message(&mut ui)?;
     ui.clear_menu();
     unsafe { Rwindow_close(ui.window) };
     Ok(())
@@ -748,6 +749,140 @@ fn verify_long_transcript(ui: &mut Ui) -> Result<(), Box<dyn std::error::Error>>
     ui.transcript(false).jump_to_latest();
     if (end() - offset(scroll)).abs() > 2.0 || find(ROWS - 1).is_none() {
         return Err("Jump to latest did not reach the last row".into());
+    }
+    Ok(())
+}
+
+/// A sent message is held at the top while its reply grows under it, and only
+/// a reader who goes to the end is followed.
+fn verify_held_message(ui: &mut Ui) -> Result<(), Box<dyn std::error::Error>> {
+    use super::widgets::{offset, rect};
+    let item = |id: &str, kind: &str, paragraphs: usize| {
+        std::sync::Arc::new(ItemView {
+            id: id.into(),
+            kind: kind.into(),
+            text: format!("Message {id}").into(),
+            blocks: std::sync::Arc::new(vec![MarkdownBlock {
+                kind: "paragraph".into(),
+                text: "A line of the reply. ".repeat(6),
+                ..Default::default()
+            };
+                paragraphs
+            ]),
+            ..Default::default()
+        })
+    };
+    let mut view = fixture();
+    let page = view.thread.as_mut().ok_or("Missing fixture thread")?;
+    page.id = "held-thread".into();
+    page.items = (0..40)
+        .map(|n| {
+            let kind = if n % 2 == 0 { "user" } else { "assistant" };
+            item(&format!("held-{n}"), kind, 1)
+        })
+        .collect();
+    let all = Changes {
+        thread_header: true,
+        thread_order: true,
+        ..Default::default()
+    };
+    let still = Changes::default();
+    unsafe { Rwindow_set_size(ui.window, 1000, 700) };
+    ui.update(&view, &all, false, true);
+    ui.update(&view, &still, false, true);
+    let scroll = widget(ui.window, c"transcript-scroll")?;
+    let content = widget(ui.window, c"transcript-content")?;
+    let window = ui.window;
+    let end = || rect(content).1 - rect(scroll).1;
+    let place = |id: &str| {
+        let name = super::widgets::string(&format!("transcript-row-{id}"));
+        let row = unsafe { Rwidget_find(window, name.as_ptr()) };
+        (row != R_INVALID_ID).then(|| rect(row).0 - rect(scroll).0)
+    };
+    let held = |what: &str| match place("ask") {
+        Some(at) if (at - 8.0).abs() <= 2.0 => Ok(()),
+        at => Err(format!("{what}: the sent message is at {at:?}")),
+    };
+
+    // Sent: on its way, then a row with its reply.
+    let page = view.thread.as_mut().ok_or("Missing fixture thread")?;
+    page.pending_sends = vec![PendingSendView {
+        id: "send".into(),
+        text: "Message ask".into(),
+        state: "sending".into(),
+    }]
+    .into();
+    ui.update(&view, &all, false, true);
+    let page = view.thread.as_mut().ok_or("Missing fixture thread")?;
+    page.pending_sends = Default::default();
+    page.items.push(item("ask", "user", 1));
+    ui.update(&view, &all, false, true);
+    ui.update(&view, &still, false, true);
+    held("As it was sent")?;
+    let asked = widget(ui.window, c"pinned-question")?;
+    if super::widgets::is_visible(asked) {
+        return Err("A message in view was named above it".into());
+    }
+
+    // Its reply grows past the window, shrinks, and rows above it go.
+    for (paragraphs, rows_gone) in [(1, false), (4, false), (60, false), (1, false), (2, true)] {
+        let page = view.thread.as_mut().ok_or("Missing fixture thread")?;
+        if page.items.last().is_some_and(|last| last.id == "reply") {
+            page.items.pop();
+        }
+        page.items.push(item("reply", "assistant", paragraphs));
+        if rows_gone {
+            page.items.drain(30..38);
+        }
+        ui.update(&view, &all, false, true);
+        ui.update(&view, &still, false, true);
+        held(&format!("With a reply of {paragraphs} paragraphs"))?;
+    }
+
+    // A reader who scrolled up is left there.
+    unsafe { Rscroll_box_set_offset(scroll, 0.0, (offset(scroll) - 300.0).max(0.0)) };
+    ui.update(&view, &still, false, true);
+    let before = place("held-27").ok_or("No row to watch")?;
+    let page = view.thread.as_mut().ok_or("Missing fixture thread")?;
+    page.items.pop();
+    page.items.push(item("reply", "assistant", 40));
+    ui.update(&view, &all, false, true);
+    let after = place("held-27").ok_or("The row being read is gone")?;
+    if (after - before).abs() > 2.0 {
+        return Err(format!("A growing reply moved the reader by {}", after - before).into());
+    }
+
+    // One who goes to the end is followed.
+    unsafe { Rscroll_box_scroll_to_end(scroll) };
+    ui.update(&view, &still, false, true);
+    let page = view.thread.as_mut().ok_or("Missing fixture thread")?;
+    page.items.pop();
+    page.items.push(item("reply", "assistant", 60));
+    ui.update(&view, &all, false, true);
+    if (end() - offset(scroll)).abs() > 2.0 {
+        return Err(format!("At the end, the view was left {} behind", end() - offset(scroll)).into());
+    }
+    if !super::widgets::is_visible(asked) {
+        return Err("A message scrolled off was not named above its reply".into());
+    }
+
+    // With "Follow output", a send goes to the end.
+    ui.transcript(false).set_follow_output(true);
+    let page = view.thread.as_mut().ok_or("Missing fixture thread")?;
+    page.pending_sends = vec![PendingSendView {
+        id: "again".into(),
+        text: "Again".into(),
+        state: "sending".into(),
+    }]
+    .into();
+    ui.update(&view, &all, false, true);
+    let page = view.thread.as_mut().ok_or("Missing fixture thread")?;
+    page.pending_sends = Default::default();
+    page.items.push(item("again", "user", 1));
+    ui.update(&view, &all, false, true);
+    ui.transcript(false).set_follow_output(false);
+    if (end() - offset(scroll)).abs() > 2.0 {
+        return Err("Follow output did not keep the end on a send".into());
     }
     Ok(())
 }

@@ -37,7 +37,10 @@ struct TurnEndRow: View, @MainActor Equatable {
     @Environment(\.openDiff) private var openDiff
     @Environment(\.dynamicTypeSize) private var typeSize
     /// The turn's files are listed.
-    @State private var expanded = false
+    private var expanded: Bool {
+        get { TranscriptDisclosures.shared[turn.id] ?? false }
+        nonmutating set { TranscriptDisclosures.shared[turn.id] = newValue }
+    }
     @State private var confirmRevert = false
     #if os(macOS)
     @State private var hovering = false
@@ -107,8 +110,11 @@ struct TurnEndRow: View, @MainActor Equatable {
                         .help("Fork from Here").accessibilityLabel("Fork from Here")
                 }
             }
-            if checkpoint?.canRevert == true {
-                Menu { revert } label: { Image(systemName: "ellipsis") }
+            if !end.replyId.isEmpty || checkpoint?.canRevert == true {
+                Menu {
+                    if !end.replyId.isEmpty { copyTurn }
+                    if checkpoint?.canRevert == true { revert }
+                } label: { Image(systemName: "ellipsis") }
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .help("More for this turn").accessibilityLabel("More for this turn")
@@ -129,6 +135,7 @@ struct TurnEndRow: View, @MainActor Equatable {
                 Menu {
                     if !end.replyId.isEmpty {
                         Button { copy() } label: { Label("Copy Markdown", systemImage: "doc.on.doc") }
+                        copyTurn
                         if canAsk { Button { ask() } label: { Label("Ask about This Message", systemImage: "text.bubble") } }
                         if canFork { Button { fork() } label: { Label("Fork from Here", systemImage: "arrow.branch") } }
                     }
@@ -148,6 +155,10 @@ struct TurnEndRow: View, @MainActor Equatable {
     #if os(iOS)
     private var hasMenu: Bool { !end.replyId.isEmpty || checkpoint?.canRevert == true }
     #endif
+
+    private var copyTurn: some View {
+        Button { Platform.copy(turn.markdown) } label: { Label("Copy Turn", systemImage: "doc.on.clipboard") }
+    }
 
     private var revert: some View {
         Button(role: .destructive) { confirmRevert = true } label: { Label("Revert to Here…", systemImage: "arrow.uturn.backward") }

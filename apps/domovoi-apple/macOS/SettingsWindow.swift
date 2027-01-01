@@ -502,6 +502,7 @@ struct AppearanceSettings: View {
     @AppStorage(AppPreferenceKeys.appearance) private var rawAppearance = AppAppearance.system.rawValue
     @AppStorage(AppPreferenceKeys.transcriptTextScale) private var rawScale = TranscriptTextScale.default.rawValue
     @AppStorage(AppPreferenceKeys.keepWorkOpen) private var keepWorkOpen = false
+    @AppStorage(AppPreferenceKeys.followOutput) private var followOutput = false
     @AppStorage(AppPreferenceKeys.readingLine) private var line = Reading.Line.standard.rawValue
     @AppStorage(AppPreferenceKeys.readingWidth) private var width = Reading.Width.standard.rawValue
     @AppStorage(AppPreferenceKeys.readingCode) private var code = Reading.Code.standard.rawValue
@@ -556,6 +557,8 @@ struct AppearanceSettings: View {
                 }
                 .pickerStyle(.segmented)
                 Toggle("Keep finished work open", isOn: $keepWorkOpen)
+                Toggle("Follow output", isOn: $followOutput)
+                    .help("Go to the end when you send, and follow the reply")
             } header: {
                 Text("Reading")
             } footer: {

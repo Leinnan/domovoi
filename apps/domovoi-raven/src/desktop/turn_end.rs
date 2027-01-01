@@ -340,6 +340,14 @@ impl TurnEnd {
                 },
                 "Copy",
             );
+            place(
+                "clipboard-list",
+                Action::CopyTurn {
+                    id: item.id.clone(),
+                    side,
+                },
+                "Copy turn",
+            );
             if end.can_fork && !side {
                 place(
                     "git-branch",

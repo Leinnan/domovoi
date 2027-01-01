@@ -146,7 +146,10 @@ struct SubagentRow: View {
     let actions: TranscriptActions
     var onLayoutChange: (() -> Void)? = nil
     @Environment(\.openThread) private var openThread
-    @State private var expanded = false
+    private var expanded: Bool {
+        get { TranscriptDisclosures.shared["subagent:\(item.id)"] ?? false }
+        nonmutating set { TranscriptDisclosures.shared["subagent:\(item.id)"] = newValue }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.s) {

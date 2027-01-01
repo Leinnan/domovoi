@@ -955,6 +955,7 @@ struct SettingsScreen: View {
     @EnvironmentObject private var companion: CompanionBrain
     @AppStorage(AppPreferenceKeys.appearance) private var rawAppearance = AppAppearance.system.rawValue
     @AppStorage(AppPreferenceKeys.keepWorkOpen) private var keepWorkOpen = false
+    @AppStorage(AppPreferenceKeys.followOutput) private var followOutput = false
     @State private var adding = false
     @State private var renaming: EnvironmentView?
     @State private var newName = ""
@@ -1083,6 +1084,7 @@ struct SettingsScreen: View {
                     }
                 }
                 Toggle("Keep Finished Work Open", isOn: $keepWorkOpen)
+                Toggle("Follow Output", isOn: $followOutput)
                 NavigationLink(value: Screen.notificationSettings) {
                     LabeledContent("Notifications & Live Activities", value: notificationsLine)
                 }

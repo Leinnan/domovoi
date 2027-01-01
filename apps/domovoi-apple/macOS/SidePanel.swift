@@ -31,6 +31,16 @@ struct SidePanel: View {
     }
 
     var body: some View {
+        // A step opened from the chat stands over the tabs until closed.
+        if let shown = TranscriptDetail.shared.shown {
+            TranscriptDetailView(core: core, shown: shown) { TranscriptDetail.shared.shown = nil }
+                .id(shown.id)
+        } else {
+            panes
+        }
+    }
+
+    private var panes: some View {
         VStack(spacing: 0) {
             HStack(spacing: Space.xxs) {
                 ForEach(tabs, id: \.id) { tab in

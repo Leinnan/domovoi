@@ -159,3 +159,21 @@ class TranscriptRows private constructor(
 /** The open thread's page with its rows ready to list: one object, so a screen never sees one without the other. */
 @Immutable
 class LoadedThread(val page: ThreadPageView, val rows: TranscriptRows)
+
+/**
+ * The turn that ends at the row `rowId`, as Markdown: what was asked, quoted,
+ * and what was answered.
+ */
+fun turnMarkdown(items: List<ItemView>, rowId: String): String {
+    val end = items.indexOfFirst { it.id == rowId }
+    if (end < 0) return ""
+    var start = end
+    while (start > 0 && items[start - 1].turnEnd == null) start--
+    return items.subList(start, end + 1).mapNotNull { item ->
+        when (item.kind) {
+            TranscriptRowKind.USER -> item.text.lineSequence().joinToString("\n") { "> $it" }.takeIf { item.text.isNotEmpty() }
+            TranscriptRowKind.ASSISTANT -> item.text.takeIf { it.isNotEmpty() }
+            else -> null
+        }
+    }.joinToString("\n\n")
+}

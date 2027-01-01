@@ -245,7 +245,7 @@ pub fn menu_button(text: &str, actions: &Actions, intent: Action) -> Rid {
     })
 }
 
-fn action_button(
+pub fn action_button(
     text: &str,
     style: RButtonStyle,
     actions: &Actions,

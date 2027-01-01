@@ -3,7 +3,7 @@
 //! popovers, only menus, dialogs and inline widgets).
 
 use domovoi_core::Event;
-use domovoi_core::view::{ComposerView, ProjectIconView, SidebarView};
+use domovoi_core::view::{ComposerView, ProjectIconView, SidebarView, WorktreeView};
 use raven::*;
 
 use super::project_icons::{IconTile, ProjectIcons};

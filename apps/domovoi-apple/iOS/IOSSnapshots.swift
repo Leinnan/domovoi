@@ -21,6 +21,7 @@ enum IOSSnapshots {
         if env["DOMOVOI_GALLERY"] != nil {
             await settle(1)
             if let thread = core.view.page { navigate.send([.thread(thread.id)]) }
+            if let folder = TranscriptCheck.folder { await TranscriptCheck.run(core, folder: folder) }
             return
         }
         if let state = env["DOMOVOI_WALK_ACTIVITY"] {

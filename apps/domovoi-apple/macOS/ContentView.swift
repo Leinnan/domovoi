@@ -84,7 +84,7 @@ struct MainView: View {
     @State private var sidebarHiddenNeeding: CGFloat?
 
     private var showsPanel: Bool { !Core.pageRoutes.contains(core.view.route) }
-    private var panelShown: Bool { core.view.panelOpen && showsPanel }
+    private var panelShown: Bool { (core.view.panelOpen || TranscriptDetail.shared.shown != nil) && showsPanel }
 
     var body: some View {
         #if DEBUG
@@ -104,7 +104,13 @@ struct MainView: View {
                 // not shown over Pull Requests, Usage or Terminals.
                 .inspector(isPresented: Binding(
                     get: { panelShown },
-                    set: { open in if open != core.view.panelOpen { core.update(.togglePanel) } }
+                    set: { open in
+                        // Closing closes both; a step alone doesn't open the panel's tabs.
+                        if !open { TranscriptDetail.shared.shown = nil }
+                        if open != core.view.panelOpen, !open || TranscriptDetail.shared.shown == nil {
+                            core.update(.togglePanel)
+                        }
+                    }
                 )) {
                     SidePanel(core: core)
                         .inspectorColumnWidth(min: 280, ideal: 420, max: 900)
@@ -121,6 +127,10 @@ struct MainView: View {
             fitColumns()
         })
         .environment(\.mainWindowMetrics, windowMetrics)
+        // An opened step belongs to its thread, and asking for a tab leaves it.
+        .onChange(of: core.view.threadId) { TranscriptDetail.shared.shown = nil }
+        .onChange(of: core.view.panelOpen) { TranscriptDetail.shared.shown = nil }
+        .onChange(of: core.view.panelChrome.tab) { TranscriptDetail.shared.shown = nil }
         .onChange(of: panelShown) { _, shown in
             // The panel closed: the room it took is back, so try the sidebar
             // again (it hides once more if that still doesn't fit).

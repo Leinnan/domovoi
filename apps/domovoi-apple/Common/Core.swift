@@ -387,6 +387,13 @@ final class Core: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
         #endif
     }
 
+    #if DEBUG
+    /// Shows a recorded delta as a render of the core's would (`TranscriptCheck`).
+    func replay(_ bytes: Data) {
+        view.apply(engine.replay(bytes))
+    }
+    #endif
+
     /// `update`, with `then` run here once the core has taken the event and
     /// the effects it asked for have been carried out.
     func update(_ event: Event, then: @escaping @MainActor @Sendable () -> Void) {
@@ -1330,6 +1337,13 @@ final class CoreEngine: @unchecked Sendable {
     /// the core's own (`tools/chat-gallery.sh`).
     static let gallery: Data? = ProcessInfo.processInfo.environment["DOMOVOI_GALLERY"]
         .flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }
+    #endif
+
+    #if DEBUG
+    /// A recorded delta, applied as a render of the core's would be.
+    func replay(_ bytes: Data) -> ViewUpdate {
+        prepQueue.sync { decode(bytes: bytes, start: Perf.now(), built: Perf.now(), trace: nil, firstSwitchView: false, switchResumesStream: false, lastSocketReceived: nil) }
+    }
     #endif
 
     /// The core's first view (every part), read before any event.
@@ -2322,7 +2336,7 @@ struct SideChatPageState {
         items = nextItems
         prepared = nextPrepared
         index = Dictionary(items.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
+        let (builtLines, map) = PreparedTranscriptLine.lines(prepared)
         lines = builtLines
         itemToLine = map
         return true
@@ -2341,7 +2355,7 @@ struct SideChatPageState {
             }
         }
         if rebuildNeeded {
-            let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
+            let (builtLines, map) = PreparedTranscriptLine.lines(prepared)
             lines = builtLines
             itemToLine = map
         }
@@ -2703,7 +2717,7 @@ struct ThreadPageState {
             appendedAny = true
         }
         if needGroupRebuild {
-            let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
+            let (builtLines, map) = PreparedTranscriptLine.lines(prepared)
             lines = builtLines
             itemToLine = map
         }
@@ -2823,7 +2837,7 @@ struct ThreadPageState {
         items = nextItems
         prepared = nextPrepared
         index = Dictionary(items.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
+        let (builtLines, map) = PreparedTranscriptLine.lines(prepared)
         lines = builtLines
         itemToLine = map
     }
@@ -2841,7 +2855,7 @@ struct ThreadPageState {
             }
         }
         if groupRebuildNeeded {
-            let (builtLines, map) = PreparedTranscriptLine.lines(prepared) { allocateVersion() }
+            let (builtLines, map) = PreparedTranscriptLine.lines(prepared)
             lines = builtLines
             itemToLine = map
         }

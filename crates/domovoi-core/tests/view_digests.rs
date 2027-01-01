@@ -2270,10 +2270,9 @@ fn steps(sink: &mut dyn FnMut(Step)) {
     }
 }
 
-/// The chat gallery in the place of a recorded thread, finished and working
-/// (`thread-gallery.*`; named to sort after the recorded sessions).
-fn walk_gallery(sink: &mut dyn FnMut(Step)) {
-    let mut walk = Walk::connected("fixture:thread-gallery", sink);
+/// Fills `walk` from the recorded session and gives the thread the gallery takes
+/// the place of: its id, its snapshot and its row in the thread list.
+fn gallery_thread(walk: &mut Walk) -> (String, Value, Value) {
     for frame in recorded("session1") {
         let route = match text(&frame.request["tag"]).as_str() {
             "subscribeServerConfig" => Route::Config,
@@ -2313,6 +2312,14 @@ fn walk_gallery(sink: &mut dyn FnMut(Step)) {
         })
         .last()
         .expect("the recorded thread in the list");
+    (thread, snapshot, listed)
+}
+
+/// The chat gallery in the place of a recorded thread, finished and working
+/// (`thread-gallery.*`; named to sort after the recorded sessions).
+fn walk_gallery(sink: &mut dyn FnMut(Step)) {
+    let mut walk = Walk::connected("fixture:thread-gallery", sink);
+    let (thread, snapshot, listed) = gallery_thread(&mut walk);
     for (label, working) in [("finished", false), ("working", true)] {
         let mut row = listed.clone();
         row["title"] = json!(gallery::TITLE);
@@ -2764,6 +2771,87 @@ fn views_for_the_shells() {
     steps(&mut |_| written += 1);
     walk_gallery(&mut |_| written += 1);
     println!("{written} views written to {}", folder.display());
+}
+
+/// The id of the message a frame carries.
+fn message_id(frame: &Value) -> Option<String> {
+    match frame {
+        Value::Object(fields) => fields
+            .get("messageId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| fields.values().find_map(message_id)),
+        Value::Array(values) => values.iter().find_map(message_id),
+        _ => None,
+    }
+}
+
+/// A turn happening a step at a time over a long thread, as the deltas a client
+/// gets: what the Mac's transcript check replays
+/// (`tools/apple/transcript-check.sh`).
+#[test]
+fn transcript_replay() {
+    let folder = fixture_dir().map(|dir| dir.join("transcript-replay"));
+    if let Some(folder) = &folder {
+        std::fs::create_dir_all(folder).expect("the replay folder");
+    }
+    let mut sink = |_: Step| {};
+    let mut walk = Walk::connected("fixture:transcript-replay", &mut sink);
+    let (thread, snapshot, listed) = gallery_thread(&mut walk);
+    let mut previous: Option<ViewModel> = None;
+    let mut sent: Option<String> = None;
+    for step in 0..gallery::REPLAY_STEPS {
+        let mut row = listed.clone();
+        row["title"] = json!(gallery::TITLE);
+        let idle = matches!(step, 10 | 13 | gallery::REPLAY_SEND);
+        row["status"] = json!(if idle { "completed" } else { "running" });
+        assert!(walk.chunk(
+            |route| *route == Route::Shell,
+            &[json!({ "kind": "thread.updated", "sequence": 1_000_000 + step, "location": "active", "thread": row })],
+        ));
+        if step == 0 {
+            walk.ev(Event::NewThread { project_id: None });
+            walk.ev(Event::SelectThread {
+                thread_id: thread.clone(),
+            });
+        }
+        if step == gallery::REPLAY_SEND {
+            walk.ev(Event::SetDraft {
+                text: "Once more, please.".into(),
+            });
+            let before = walk.sent.len();
+            walk.ev(Event::Send);
+            sent = walk.sent[before..].iter().find_map(message_id);
+            assert!(
+                sent.is_some(),
+                "the message is sent: {:?}",
+                walk.view().toast
+            );
+        } else {
+            assert!(walk.chunk(
+                |route| matches!(route, Route::Thread(_)),
+                &[gallery::replay(
+                    snapshot.clone(),
+                    NOW,
+                    step,
+                    sent.as_deref()
+                )],
+            ));
+        }
+        let view = walk.view();
+        assert_ne!(
+            previous.as_ref().and_then(|view| view.thread.as_ref()),
+            view.thread.as_ref(),
+            "step {step} shows something new"
+        );
+        if let Some(folder) = &folder {
+            let mut bytes = Vec::new();
+            BincodeFfiFormat::serialize(&mut bytes, &ViewDelta::between(previous.as_ref(), &view))
+                .expect("a delta serializes");
+            std::fs::write(folder.join(format!("{step:03}.bin")), bytes).expect("a replay step");
+        }
+        previous = Some(view);
+    }
 }
 
 /// The exact bincode patches applied by Rust, Swift and Kotlin.

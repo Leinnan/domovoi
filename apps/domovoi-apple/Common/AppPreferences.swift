@@ -91,6 +91,9 @@ enum AppPreferenceKeys {
     static let appearance = "appAppearance"
     static let transcriptTextScale = "transcriptTextScale"
     static let keepWorkOpen = "keepWorkOpen"
+    /// The transcript goes to the end when a message is sent, and follows the
+    /// reply; off, the message stands at the top and the reply grows under it.
+    static let followOutput = "transcriptFollowOutput"
     static let readingLine = Reading.lineKey
     static let readingWidth = Reading.widthKey
     static let readingCode = Reading.codeKey

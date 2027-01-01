@@ -1040,7 +1040,18 @@ pub(super) fn fold_finished_work(
             of_run.entry(run).or_default().push(idx);
         }
     }
+    // The latest turn stays as the reader watched it: folding it would take
+    // its height from under them. It folds when the next message is sent.
+    let latest = shown
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(idx, item)| item.run_id().is_some() || items[*idx].kind == Kind::User)
+        .and_then(|(_, item)| item.run_id());
     for (run_id, rows) in of_run {
+        if latest == Some(run_id) {
+            continue;
+        }
         let Some(run) = thread
             .runs
             .get(run_id)

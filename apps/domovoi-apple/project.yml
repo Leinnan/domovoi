@@ -114,6 +114,10 @@ targets:
       - path: Common/ModelOptionSection.swift
       - path: Common/CodeHighlight.swift
       - path: Common/TranscriptRenderModel.swift
+      - path: Common/Transcript/ReplyPart.swift
+      - path: Common/Transcript/RowDiff.swift
+      - path: Common/Transcript/ScrollFollow.swift
+      - path: Common/Transcript/TranscriptRow.swift
       - path: Common/ChatMetrics.swift
       - path: Common/Reading.swift
       - path: Common/SecureStore.swift

@@ -1,5 +1,12 @@
 package com.crayen.domovoi.ui.thread
 
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.foundation.lazy.LazyListState
+import com.crayen.domovoi.core.turnMarkdown
+import com.crayen.domovoi.ui.common.marking
+import com.crayen.domovoi.ui.common.LocalFindQuery
 import com.crayen.domovoi.ui.common.ConversationMarkRow
 import com.crayen.domovoi.ui.common.BotPicture
 import com.crayen.domovoi.ui.common.BotWelcome
@@ -15,7 +22,8 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.Scaffold
@@ -63,8 +71,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -248,15 +254,17 @@ class TranscriptActions(
 )
 
 /**
- * The conversation, newest at the bottom. The list is laid out from the
- * bottom (reversed), so output growing at the end keeps the end in view;
- * a reader who scrolled up stays where they are, with a jump button that
- * dots when something new arrived.
+ * The conversation, newest at the bottom. Nothing moves unless the reader
+ * moves it ([TranscriptScroll]): a message just sent is held at the top while
+ * its reply fills in under it, and only a reader who went to the end is
+ * followed. Anyone else has a jump button, which dots when something new
+ * arrived.
  */
 @Composable
 fun Transcript(loaded: LoadedThread, retryBlocked: Boolean, actions: TranscriptActions, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues(), artifactJump: String? = null) {
     val thread = loaded.page
-    val state = remember(thread.id) { LazyListState() }
+    val scroll = rememberTranscriptScroll(thread.id)
+    val state = scroll.list
     // The step the working row points at, once tapped (again: a new count).
     var step by remember(thread.id) { mutableStateOf<Pair<String, Int>?>(null) }
     // Find: bring the active match into view.
@@ -268,113 +276,54 @@ fun Transcript(loaded: LoadedThread, retryBlocked: Boolean, actions: TranscriptA
     val scope = rememberCoroutineScope()
     // Animations off in the system: the list jumps where it would have glided (as on iOS).
     val reduceMotion = rememberReduceMotion()
-    val atEnd by remember(state) { derivedStateOf { state.firstVisibleItemIndex == 0 && state.firstVisibleItemScrollOffset < 80 } }
+    val followOutput by AppPreferences.followOutput.collectAsState()
+    val away by remember(scroll) { derivedStateOf { scroll.away } }
     var unseen by remember(thread.id) { mutableStateOf(false) }
-    // Back where the reader left this thread: the end, unless they had scrolled up.
-    var placed by remember(thread.id) { mutableStateOf(false) }
-    LaunchedEffect(thread.id, lines.isNotEmpty()) {
-        if (placed || lines.isEmpty()) return@LaunchedEffect
-        placed = true
-        val (key, offset) = ScrollMemory.anchors[thread.id] ?: return@LaunchedEffect
-        val target = lines.indexOfFirst { it.key == key }
-        if (target >= 0) state.scrollToItem(tailCount(thread) + (lines.size - 1 - target), offset)
-    }
-    LaunchedEffect(state) {
-        snapshotFlow { state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset }.collect { (index, offset) ->
-            if (!placed) return@collect
-            val key = state.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }?.key as? String
-            if (key == null || (index == 0 && offset < 80)) ScrollMemory.anchors.remove(thread.id) else ScrollMemory.anchors[thread.id] = key to offset
-        }
-    }
+    val loading = thread.loading && thread.items.isEmpty()
+    val empty = !loading && (thread.bot?.welcome != null || thread.items.isEmpty() && thread.pendingSends.isEmpty() && thread.queued.isEmpty() && !thread.working && thread.backgroundTasks.isEmpty())
+    // The items above the lines.
+    val head = listOf(thread.parent != null, loading, empty, thread.hasEarlier).count { it }
+    val sends = remember(thread.pendingSends) { thread.pendingSends.map { "pending-${it.id}" } }
+    val keys = remember(lines, sends) { lines.map { it.key } + sends }
+    SideEffect { scroll.update(keys, head, sends, rows.lastUserId, followOutput) }
     val last = thread.items.lastOrNull()
     val signature = Triple(thread.items.size, thread.pendingSends.size, thread.working) to
         Triple(last?.text, last?.output, last?.status)
-    LaunchedEffect(signature) {
-        // Only output marks the jump button: a finished thread read from further up has nothing new.
-        if (atEnd) state.scrollToItem(0) else if (thread.working) unseen = true
-    }
-    LaunchedEffect(atEnd) { if (atEnd) unseen = false }
-    // Sending: back to the end, where the message is.
-    val sent = remember(thread.id) { arrayOf<Any?>(thread.pendingSends.size, rows.lastUserId) }
-    val lastUser = rows.lastUserId
-    LaunchedEffect(thread.pendingSends.size, lastUser) {
-        val more = thread.pendingSends.size > sent[0] as Int || (sent[1] != null && lastUser != null && lastUser != sent[1])
-        sent[0] = thread.pendingSends.size
-        sent[1] = lastUser ?: sent[1]
-        if (more) { state.scrollToItem(0); unseen = false }
-    }
-    LaunchedEffect(atEnd) { if (atEnd) step = null }
-    suspend fun scrollTo(id: String?) {
-        val target = rows.lineOf(id) ?: return
+    // Only output marks the jump button: a finished thread read from further up has nothing new.
+    LaunchedEffect(signature) { if (thread.working && !scroll.following) unseen = true }
+    LaunchedEffect(away) { if (!away) { unseen = false; step = null } }
+    suspend fun scrollToLine(line: Int) {
         if (state.layoutInfo.totalItemsCount > 0) {
-            val row = tailCount(thread) + (lines.size - 1 - target)
-            if (reduceMotion) state.scrollToItem(row) else state.animateScrollToItem(row)
+            scroll.hold()
+            if (reduceMotion) state.scrollToItem(head + line) else state.animateScrollToItem(head + line)
         }
     }
-    folds.pending?.let { (key, offset) ->
-        folds.pending = null
-        val target = lines.indexOfFirst { it.key == key }
-        if (target >= 0) state.requestScrollToItem(tailCount(thread) + (lines.size - 1 - target), -offset)
+    suspend fun scrollTo(id: String?) {
+        scrollToLine(rows.lineOf(id) ?: return)
     }
     val activeLine = rows.lineOf(active)
     val targetLoaded = activeLine != null
     LaunchedEffect(active, step, targetLoaded) { if (targetLoaded) scrollTo(active) }
 
+    val items = rememberUpdatedState(thread.items)
+    val turnText = remember { { rowId: String -> turnMarkdown(items.value, rowId) } }
+    CompositionLocalProvider(LocalTurnText provides turnText, LocalFindQuery provides thread.find?.query.orEmpty()) {
     Box(modifier) {
         LazyColumn(
             state = state,
-            reverseLayout = true,
             contentPadding = PaddingValues(
                 start = Space.l, end = Space.l,
                 top = contentPadding.calculateTopPadding() + Space.l,
                 bottom = contentPadding.calculateBottomPadding() + Space.l,
             ),
             verticalArrangement = Arrangement.spacedBy(ChatMetrics.rowGap, Alignment.Bottom),
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().nestedScroll(scroll),
         ) {
-            // Reversed: the end first.
-            item("bottom") { Spacer(Modifier.height(1.dp)) }
-            if (thread.limitResets.isNotEmpty()) item("limit") { UsageLimitBanner(thread.limitResets, thread.limitPlan, actions) }
-            thread.subscriptionChoice?.let { choice ->
-                item("subscription") {
-                    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
-                        SubscriptionChoiceCard(choice, { actions.send(it) }, Modifier.padding(Space.m))
-                    }
-                }
-            }
-            thread.untrustedFolder?.let { folder ->
-                item("untrusted-folder") {
-                    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
-                        UntrustedFolderCard(folder, { actions.send(it) }, Modifier.padding(Space.m))
-                    }
-                }
-            }
-            if (thread.backgroundTasks.isNotEmpty()) {
-                item("background-activity") {
-                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-                        Column(Modifier.widthIn(max = Space.column).fillMaxWidth()) {
-                            BackgroundActivity(thread.backgroundTasks, actions)
-                        }
-                    }
-                }
-            }
-            if (thread.working) {
-                item("working") {
-                    WorkingRow(thread.status, thread.workingSinceMs, thread.workingActivity, thread.background.ifEmpty { liveSummary(lines) }) { id ->
-                        step = id to (step?.second ?: 0) + 1
-                    }
-                }
-            } else if (thread.status == "interrupted" && thread.pendingSends.isEmpty() && thread.items.isNotEmpty()) {
-                item("stopped") { StoppedRow(retryBlocked) { actions.send(Event.Retry) } }
-            }
-            if (thread.queued.isNotEmpty()) item("queued") { QueuedSection(thread.queued, thread.queueHeld, actions) }
-            for (pending in thread.pendingSends.asReversed()) item("pending-${pending.id}") { PendingSendRow(pending) { actions.send(Event.CancelSend(pending.id)) } }
-            transcriptLines(lines) { index, line ->
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
-                    Column(Modifier.widthIn(max = Space.column).fillMaxWidth()) {
-                        TranscriptLineRow(line, retryBlocked, live = thread.working && index == lines.lastIndex, active.takeIf { index == activeLine }, actions, thread.bot) { fold -> folds.toggle(fold, state) }
-                    }
-                }
+            thread.parent?.let { parent -> item("parent") { ParentBanner(parent, thread.canMergeBack, actions) } }
+            if (loading) {
+                item("loading") { Box(Modifier.fillMaxWidth().padding(Space.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
+            } else if (empty) {
+                item("empty") { EmptyThreadHint(thread, actions) }
             }
             if (thread.hasEarlier) {
                 item("earlier") {
@@ -385,51 +334,108 @@ fun Transcript(loaded: LoadedThread, retryBlocked: Boolean, actions: TranscriptA
                     }
                 }
             }
-            if (thread.loading && thread.items.isEmpty()) {
-                item("loading") { Box(Modifier.fillMaxWidth().padding(Space.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
-            } else if (thread.bot?.welcome != null || thread.items.isEmpty() && thread.pendingSends.isEmpty() && thread.queued.isEmpty() && !thread.working && thread.backgroundTasks.isEmpty()) {
-                item("empty") { EmptyThreadHint(thread, actions) }
+            transcriptLines(lines) { index, line ->
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                    Column(Modifier.widthIn(max = Space.column).fillMaxWidth()) {
+                        TranscriptLineRow(line, retryBlocked, active.takeIf { index == activeLine }, actions, scroll::hold, thread.bot) { fold -> scroll.hold(); folds.toggle(fold) }
+                    }
+                }
             }
-            thread.parent?.let { parent -> item("parent") { ParentBanner(parent, thread.canMergeBack, actions) } }
+            for (pending in thread.pendingSends) item("pending-${pending.id}") { PendingSendRow(pending) { actions.send(Event.CancelSend(pending.id)) } }
+            if (thread.queued.isNotEmpty()) item("queued") { QueuedSection(thread.queued, thread.queueHeld, actions) }
+            if (thread.working) {
+                item("working") {
+                    WorkingRow(thread.status, thread.workingSinceMs, thread.workingActivity, thread.background.ifEmpty { liveSummary(lines) }) { id ->
+                        step = id to (step?.second ?: 0) + 1
+                    }
+                }
+            } else if (thread.status == "interrupted" && thread.pendingSends.isEmpty() && thread.items.isNotEmpty()) {
+                item("stopped") { StoppedRow(retryBlocked) { actions.send(Event.Retry) } }
+            }
+            if (thread.backgroundTasks.isNotEmpty()) {
+                item("background-activity") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                        Column(Modifier.widthIn(max = Space.column).fillMaxWidth()) {
+                            BackgroundActivity(thread.backgroundTasks, actions)
+                        }
+                    }
+                }
+            }
+            thread.untrustedFolder?.let { folder ->
+                item("untrusted-folder") {
+                    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+                        UntrustedFolderCard(folder, { actions.send(it) }, Modifier.padding(Space.m))
+                    }
+                }
+            }
+            thread.subscriptionChoice?.let { choice ->
+                item("subscription") {
+                    Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.medium, modifier = Modifier.fillMaxWidth()) {
+                        SubscriptionChoiceCard(choice, { actions.send(it) }, Modifier.padding(Space.m))
+                    }
+                }
+            }
+            if (thread.limitResets.isNotEmpty()) item("limit") { UsageLimitBanner(thread.limitResets, thread.limitPlan, actions) }
+            item(END_KEY) { scroll.EndRoom() }
         }
-        AnimatedVisibility(!atEnd, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = contentPadding.calculateBottomPadding() + Space.l)) {
+        PinnedQuestion(lines, state, Modifier.align(Alignment.TopCenter).padding(start = Space.l, end = Space.l, top = contentPadding.calculateTopPadding() + Space.xs)) { line ->
+            scope.launch { scrollToLine(line) }
+        }
+        AnimatedVisibility(away, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = contentPadding.calculateBottomPadding() + Space.l)) {
             Box {
-                SmallFloatingActionButton(onClick = { scope.launch { if (reduceMotion) state.scrollToItem(0) else state.animateScrollToItem(0) } }) {
+                SmallFloatingActionButton(onClick = { scope.launch { scroll.jumpToEnd(animate = !reduceMotion) } }) {
                     Icon(Icons.Outlined.KeyboardArrowDown, if (unseen) "New output, jump to the end" else "Jump to the end")
                 }
                 if (unseen) Badge(Modifier.align(Alignment.TopEnd))
             }
         }
     }
+    }
 }
 
-/** How many rows sit below the items in the reversed list. */
-private fun tailCount(t: ThreadPageView): Int =
-    1 + (if (t.limitResets.isNotEmpty()) 1 else 0) + (if (t.subscriptionChoice != null) 1 else 0) + (if (t.untrustedFolder != null) 1 else 0) + (if (t.backgroundTasks.isNotEmpty()) 1 else 0) +
-        (if (t.working || (t.status == "interrupted" && t.pendingSends.isEmpty() && t.items.isNotEmpty())) 1 else 0) +
-        (if (t.queued.isNotEmpty()) 1 else 0) + t.pendingSends.size
-
-/** Where each thread was left, scrolled up (the row at the bottom of the screen and how far into it), while the app runs. */
-private object ScrollMemory { val anchors = HashMap<String, Pair<String, Int>>() }
-
-/** The lines of a reversed list, the newest first. One entry for all of them: the list asks for a key only as it needs one. */
+/** The lines of the transcript, oldest first. One entry for all of them: the list asks for a key only as it needs one. */
 private fun LazyListScope.transcriptLines(lines: List<TranscriptLine>, row: @Composable (index: Int, line: TranscriptLine) -> Unit) {
     items(
         count = lines.size,
-        key = { lines[lines.lastIndex - it].key },
-        contentType = { val line = lines[lines.lastIndex - it]; (line as? TranscriptLine.Item)?.item?.kind ?: line::class },
-    ) { at ->
-        val index = lines.lastIndex - at
-        row(index, lines[index])
+        key = { lines[it].key },
+        contentType = { val line = lines[it]; (line as? TranscriptLine.Item)?.item?.kind ?: line::class },
+    ) { index -> row(index, lines[index]) }
+}
+
+/** A turn as Markdown by its last row's id, read when it is copied. */
+private val LocalTurnText = staticCompositionLocalOf<((String) -> String)?> { null }
+
+/** The message the reader is under: the last one above the first line on screen. */
+@Composable
+private fun PinnedQuestion(lines: List<TranscriptLine>, list: LazyListState, modifier: Modifier, onShow: (line: Int) -> Unit) {
+    val indexOf = remember(lines) { HashMap<Any, Int>(lines.size).apply { lines.forEachIndexed { i, line -> put(line.key, i) } } }
+    val asked = remember(lines) { lines.indices.filter { val line = lines[it]; line is TranscriptLine.Item && line.item.kind == TranscriptRowKind.USER && line.item.text.isNotBlank() } }
+    val at by remember(lines, list) {
+        derivedStateOf {
+            val info = list.layoutInfo
+            // The first line with any of it below the top edge.
+            val first = info.visibleItemsInfo.firstNotNullOfOrNull { item -> indexOf[item.key]?.takeIf { item.offset + item.size > 0 } }
+            first?.let { top -> asked.lastOrNull { it < top } }
+        }
+    }
+    val line = at?.let { lines.getOrNull(it) as? TranscriptLine.Item } ?: return
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.small, shadowElevation = 2.dp,
+        modifier = modifier.widthIn(max = Space.column).fillMaxWidth().clip(MaterialTheme.shapes.small).clickable(onClickLabel = "Show the message") { at?.let(onShow) },
+    ) {
+        Text(
+            line.item.text.replace('\n', ' '), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = Space.m, vertical = Space.s).semantics { contentDescription = "Asked: ${line.item.text}" },
+        )
     }
 }
 
 /** One line, skipped while it and what it is told stay the same. */
 @Composable
-private fun TranscriptLineRow(line: TranscriptLine, retryBlocked: Boolean, live: Boolean, active: String?, actions: TranscriptActions, bot: ThreadBotView? = null, toggleFold: (TranscriptLine) -> Unit) {
+private fun TranscriptLineRow(line: TranscriptLine, retryBlocked: Boolean, active: String?, actions: TranscriptActions, hold: () -> Unit, bot: ThreadBotView? = null, toggleFold: (TranscriptLine) -> Unit) {
     when (line) {
         is TranscriptLine.Item -> ItemRow(line.item, retryBlocked, actions)
-        is TranscriptLine.Group -> StepGroup(line.summary, line.items, live, active, actions)
+        is TranscriptLine.Group -> StepGroup(line.summary, line.items, active, actions, hold)
         is TranscriptLine.Fold -> WorkFoldRow(line) { toggleFold(line) }
         is TranscriptLine.Mark -> ConversationMarkRow(line, bot)
         is TranscriptLine.Asked -> AskedRow(line, bot != null) { toggleFold(line) }
@@ -441,23 +447,15 @@ private fun TranscriptLineRow(line: TranscriptLine, retryBlocked: Boolean, live:
 private class Folds(private val state: MutableState<Set<String>>) {
     val value get() = state.value
 
-    /** Opens or closes a turn's work, its line staying where it is on the screen. */
-    fun toggle(fold: TranscriptLine, list: LazyListState) {
-        val (id, open) = when (fold) {
-            is TranscriptLine.Fold -> fold.id to fold.open
-            is TranscriptLine.Asked -> fold.id to fold.open
+    /** Opens or closes a turn's work; the list holds its line, and the work opens under it. */
+    fun toggle(fold: TranscriptLine) {
+        val id = when (fold) {
+            is TranscriptLine.Fold -> fold.id
+            is TranscriptLine.Asked -> fold.id
             else -> return
         }
-        val at = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key == fold.key }
-        val hidden = !open
         state.value = if (id in value) value - id else value + id
-        // The list is laid out from its end and would hold the row there still:
-        // the work would open upwards and take the line out of view.
-        if (at != null && hidden) pending = fold.key to at.offset
     }
-
-    /** The line to hold in place in the next layout, and how far it is from the list's end. */
-    var pending: Pair<String, Int>? = null
 }
 
 @Composable
@@ -468,34 +466,32 @@ private fun rememberFolds(threadId: String): Folds {
 
 private fun liveSummary(lines: List<TranscriptLine>): String? = (lines.lastOrNull() as? TranscriptLine.Group)?.summary?.ifEmpty { null }
 
-/** A side chat's rows, as the transcript draws them: newest at the bottom, kept in view as they grow. */
+/** A side chat's rows, as the transcript draws them and holding still by the same rules. */
 @Composable
 fun SideChatTranscript(chat: SideChatView, actions: TranscriptActions, modifier: Modifier = Modifier, contentPadding: PaddingValues = PaddingValues()) {
-    val state = rememberLazyListState()
+    val scroll = rememberTranscriptScroll("side-${chat.parentThreadId}")
     val folds = rememberFolds(chat.parentThreadId)
     val keepOpen by AppPreferences.keepWorkOpen.collectAsState()
+    val followOutput by AppPreferences.followOutput.collectAsState()
     val rows = remember(chat.items) { TranscriptRows.of(chat.items) }
     val lines = remember(rows, folds.value, keepOpen) { rows.shown(folds.value, keepOpen, null).lines }
-    val last = chat.items.lastOrNull()
-    LaunchedEffect(chat.items.size, chat.pendingSends.size, chat.working, last?.text) {
-        if (state.firstVisibleItemIndex <= 1) state.scrollToItem(0)
-    }
+    val loading = chat.loading && chat.items.isEmpty()
+    val head = listOf(loading, chat.hasEarlier).count { it }
+    val sends = remember(chat.pendingSends) { chat.pendingSends.map { "pending-${it.id}" } }
+    val keys = remember(lines, sends) { lines.map { it.key } + sends }
+    SideEffect { scroll.update(keys, head, sends, rows.lastUserId, followOutput) }
     LazyColumn(
-        state = state,
-        reverseLayout = true,
+        state = scroll.list,
         contentPadding = PaddingValues(
             start = Space.l, end = Space.l,
             top = contentPadding.calculateTopPadding() + Space.l,
             bottom = contentPadding.calculateBottomPadding() + Space.l,
         ),
         verticalArrangement = Arrangement.spacedBy(ChatMetrics.rowGap, Alignment.Bottom),
-        modifier = modifier,
+        modifier = modifier.nestedScroll(scroll),
     ) {
-        item("bottom") { Spacer(Modifier.height(1.dp)) }
-        if (chat.working) item("working") { WorkingRow(chat.status, chat.workingSinceMs, chat.workingActivity, liveSummary(lines)) {} }
-        for (pending in chat.pendingSends.asReversed()) item("pending-${pending.id}") { PendingSendRow(pending) { actions.send(Event.CancelSend(pending.id)) } }
-        transcriptLines(lines) { index, line ->
-            TranscriptLineRow(line, retryBlocked = true, live = chat.working && index == lines.lastIndex, null, actions) { fold -> folds.toggle(fold, state) }
+        if (loading) {
+            item("loading") { Box(Modifier.fillMaxWidth().padding(Space.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
         }
         if (chat.hasEarlier) {
             item("earlier") {
@@ -506,9 +502,12 @@ fun SideChatTranscript(chat: SideChatView, actions: TranscriptActions, modifier:
                 }
             }
         }
-        if (chat.loading && chat.items.isEmpty()) {
-            item("loading") { Box(Modifier.fillMaxWidth().padding(Space.xxl), contentAlignment = Alignment.Center) { CircularProgressIndicator() } }
+        transcriptLines(lines) { _, line ->
+            TranscriptLineRow(line, retryBlocked = true, null, actions, scroll::hold) { fold -> scroll.hold(); folds.toggle(fold) }
         }
+        for (pending in chat.pendingSends) item("pending-${pending.id}") { PendingSendRow(pending) { actions.send(Event.CancelSend(pending.id)) } }
+        if (chat.working) item("working") { WorkingRow(chat.status, chat.workingSinceMs, chat.workingActivity, liveSummary(lines)) {} }
+        item(END_KEY) { scroll.EndRoom() }
     }
 }
 
@@ -699,7 +698,7 @@ private fun ItemContent(
                         val said = spokenSegments(item.segments)
                         val colors = MaterialTheme.colorScheme
                         Text(
-                            mentionText(item.segments, colors.primary, colors.surface.copy(alpha = 0.6f), actions.openThread),
+                            mentionText(item.segments, colors.primary, colors.surface.copy(alpha = 0.6f), actions.openThread).marking(LocalFindQuery.current),
                             style = MaterialTheme.typography.bodyLarge, color = colors.onSurface,
                             modifier = Modifier.semantics { contentDescription = "You: $said" },
                         )
@@ -707,7 +706,7 @@ private fun ItemContent(
                         // Said with who wrote it: only the bubble's side and colour tell a reader that.
                         val said = item.text
                         Text(
-                            said, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface,
+                            AnnotatedString(said).marking(LocalFindQuery.current), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.semantics { contentDescription = "You: $said" },
                         )
                     }
@@ -1386,12 +1385,15 @@ private fun Pulsing(low: Float, millis: Int, label: String, content: @Composable
     content(Modifier.alpha(pulse.value))
 }
 
-/** Steps of a turn folded under one summary; open while the agent is on them. */
+/**
+ * Steps of a turn under one summary line, live or finished. It opens only when
+ * the reader opens it (or a find match is inside): never by itself.
+ */
 @Composable
-private fun StepGroup(summary: String, items: List<ItemView>, live: Boolean, active: String?, actions: TranscriptActions) {
+private fun StepGroup(summary: String, items: List<ItemView>, active: String?, actions: TranscriptActions, hold: () -> Unit) {
     // Keyed by the first step only: the summary changes as the steps run.
-    var expanded by rememberSaveable(items.first().id) { mutableStateOf<Boolean?>(null) }
-    val open = items.any { it.id == active } || (expanded ?: live)
+    var expanded by rememberSaveable(items.first().id) { mutableStateOf(false) }
+    val open = items.any { it.id == active } || expanded
     val running = items.any { it.status == "running" || it.status == "waiting" }
     val stopped = items.any { it.status == "interrupted" }
     val failed = items.any { it.status == "failed" || it.badgeTone == "failed" }
@@ -1408,7 +1410,7 @@ private fun StepGroup(summary: String, items: List<ItemView>, live: Boolean, act
         Row(
             Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
                 .semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
-                .clickable(role = Role.Button, onClickLabel = if (open) "Hide the steps" else "Show the steps") { expanded = !open }
+                .clickable(role = Role.Button, onClickLabel = if (open) "Hide the steps" else "Show the steps") { hold(); expanded = !open }
                 .heightIn(min = ChatMetrics.stepHeight),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Space.s),
@@ -1480,6 +1482,7 @@ private fun Chevron(open: Boolean) =
  */
 @Composable
 private fun TurnEndRow(turn: TranscriptLine.End, actions: TranscriptActions) {
+    val turnText = LocalTurnText.current
     var confirm by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var expanded by rememberSaveable(turn.rowId) { mutableStateOf(false) }
@@ -1530,6 +1533,9 @@ private fun TurnEndRow(turn: TranscriptLine.End, actions: TranscriptActions) {
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     if (end.replyId.isNotEmpty()) {
                         DropdownMenuItem(text = { Text("Copy Markdown") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, turn.reply) })
+                        turnText?.let { text ->
+                            DropdownMenuItem(text = { Text("Copy Turn") }, leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) }, onClick = { menu = false; copyText(context, text(turn.rowId)) })
+                        }
                         actions.askInSideChat?.let { ask ->
                             DropdownMenuItem(text = { Text("Ask about this message") }, leadingIcon = { Icon(Icons.Outlined.QuestionAnswer, null) }, onClick = { menu = false; ask(end.replyId, "") })
                         }

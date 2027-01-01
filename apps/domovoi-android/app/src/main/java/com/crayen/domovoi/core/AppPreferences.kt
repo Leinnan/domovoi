@@ -22,6 +22,7 @@ object AppPreferences {
     private const val KEY_APPEARANCE = "appearance"
     private const val KEY_DYNAMIC_COLOR = "dynamic_color"
     private const val KEY_KEEP_WORK_OPEN = "keep_work_open"
+    private const val KEY_FOLLOW_OUTPUT = "follow_output"
     private const val KEY_NOTIFICATIONS_ASKED = "notifications_asked"
     private const val KEY_TERMINAL_TEXT_SCALE = "terminal_text_scale"
 
@@ -38,6 +39,10 @@ object AppPreferences {
     private val _keepWorkOpen = MutableStateFlow(false)
     val keepWorkOpen: StateFlow<Boolean> = _keepWorkOpen.asStateFlow()
 
+    /** The transcript stays at its end as a reply grows, instead of holding the sent message at the top. */
+    private val _followOutput = MutableStateFlow(false)
+    val followOutput: StateFlow<Boolean> = _followOutput.asStateFlow()
+
     private val _terminalTextScale = MutableStateFlow(1f)
     val terminalTextScale: StateFlow<Float> = _terminalTextScale.asStateFlow()
 
@@ -50,6 +55,7 @@ object AppPreferences {
         _appearance.value = AppAppearance.fromKey(prefs.getString(KEY_APPEARANCE, null))
         _dynamicColor.value = prefs.getBoolean(KEY_DYNAMIC_COLOR, true)
         _keepWorkOpen.value = prefs.getBoolean(KEY_KEEP_WORK_OPEN, false)
+        _followOutput.value = prefs.getBoolean(KEY_FOLLOW_OUTPUT, false)
         // A size outside the range (or not a number) would draw nothing readable.
         _terminalTextScale.value = prefs.getFloat(KEY_TERMINAL_TEXT_SCALE, 1f).takeIf { it in TERMINAL_TEXT_SCALES } ?: 1f
     }
@@ -79,6 +85,12 @@ object AppPreferences {
         _keepWorkOpen.value = enabled
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_KEEP_WORK_OPEN, enabled).apply()
+    }
+
+    fun setFollowOutput(context: Context, enabled: Boolean) {
+        _followOutput.value = enabled
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_FOLLOW_OUTPUT, enabled).apply()
     }
 
     /** The terminal's own text size (pinch, Larger / Smaller text), kept across launches. */

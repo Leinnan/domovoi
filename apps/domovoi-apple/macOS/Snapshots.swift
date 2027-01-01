@@ -29,6 +29,9 @@ enum Snapshots {
         }
         let env = ProcessInfo.processInfo.environment
         #if DEBUG
+        if let folder = TranscriptCheck.folder {
+            await TranscriptCheck.run(core, folder: folder)
+        }
         if env["DOMOVOI_GALLERY"] != nil {
             for (name, width, height, look) in [
                 ("light", 1280, 1400, NSAppearance.Name.aqua), ("dark", 1280, 1400, .darkAqua), ("narrow", 760, 1000, .aqua),
@@ -413,7 +416,7 @@ enum Snapshots {
                 progress: [],
                 error: nil,
                 hasRemote: true,
-                worktrees: [WorktreeView(path: fixture ?? "/repo", branch: "main", current: true, threads: ["Fix diff UI"])],
+                worktrees: [WorktreeView(path: fixture ?? "/repo", branch: "main", current: true, detached: false, missing: false, threads: ["Fix diff UI"])],
                 scripts: [],
                 commit: CommitDraftView(commitWorkspace: fixture ?? "/repo", commitRevision: 1, commitSubject: "Fix macOS diff gutter alignment", commitDescription: "", commitLocked: false, canCommit: true, commitGenerateOffered: true, canGenerateCommit: true, commitGenerateHint: nil, commitGenerating: nil, commitConfirming: false, commitError: nil)
             )

@@ -77,28 +77,34 @@ impl Thread<'_> {
 
     /// A turn that began `began` seconds ago and, unless it still runs, `ended`.
     fn turn(&mut self, text: &str, attachments: Value, began: i64, ended: Option<i64>) {
+        let message = format!("question-{}", self.runs.len() + 1);
+        self.turn_for(&message, text, attachments, began, ended);
+    }
+
+    /// [`Self::turn`], asked by the message with this id.
+    fn turn_for(
+        &mut self,
+        message: &str,
+        text: &str,
+        attachments: Value,
+        began: i64,
+        ended: Option<i64>,
+    ) {
         let n = self.runs.len() + 1;
         let (began, ended) = (self.at(began), ended.map(|ago| self.at(ago)));
         self.ordinal = n as u64 * 1_000_000;
         self.runs.push(json!({
             "id": format!("run-{n}"), "threadId": self.id, "ordinal": n, "providerInstanceId": self.selection["instanceId"],
-            "modelSelection": self.selection, "providerThreadId": self.provider_thread, "userMessageId": format!("question-{n}"),
+            "modelSelection": self.selection, "providerThreadId": self.provider_thread, "userMessageId": message,
             "rootNodeId": null, "activeAttemptId": null, "status": if ended.is_some() { "completed" } else { "running" },
             "requestedAt": began, "startedAt": began, "completedAt": ended, "checkpointId": null, "contextHandoffId": null,
         }));
-        self.message(
-            &format!("question-{n}"),
-            "user",
-            text,
-            attachments.clone(),
-            &began,
-            false,
-        );
+        self.message(message, "user", text, attachments.clone(), &began, false);
         self.item(
             "user_message",
             "completed",
             json!({
-                "createdBy": "user", "creationSource": "web", "messageId": format!("question-{n}"), "inputIntent": "turn_start",
+                "createdBy": "user", "creationSource": "web", "messageId": message, "inputIntent": "turn_start",
                 "text": text, "attachments": attachments, "startedAt": began, "completedAt": began, "updatedAt": began,
             }),
         );
@@ -479,6 +485,130 @@ pub fn snapshot(mut snapshot: Value, now: i64, working: bool) -> Value {
     }
 
     let last = thread.at(if working { 0 } else { 590 });
+    finish(projection, &thread, TITLE, &last);
+    snapshot
+}
+
+/// How many steps [`replay`] has.
+pub const REPLAY_STEPS: usize = 18;
+/// The step at which the person sends a message: nothing new from the server,
+/// the client sends it. The steps after are the server's answer.
+pub const REPLAY_SEND: usize = 14;
+
+/// A long thread whose last turns happen a piece at a time, up to `step`: what
+/// a transcript must follow without moving the reader
+/// (`tools/apple/transcript-check.sh`).
+///
+/// `sent` is the id the client gave the message it sent.
+pub fn replay(mut snapshot: Value, now: i64, step: usize, sent: Option<&str>) -> Value {
+    let projection = &mut snapshot["projection"];
+    let id = projection["thread"]["id"]
+        .as_str()
+        .expect("a thread")
+        .to_owned();
+    let mut thread = Thread {
+        id: &id,
+        provider_thread: projection["providerThreads"][0]["id"].clone(),
+        selection: projection["thread"]["modelSelection"].clone(),
+        now,
+        ordinal: 0,
+        runs: vec![],
+        messages: vec![],
+        items: vec![],
+        requests: vec![],
+        checkpoints: vec![],
+    };
+
+    for n in 0..8 {
+        let began = 6000 - n * 500;
+        thread.turn(
+            &format!("Question {n}: which height is wrong?"),
+            json!([]),
+            began,
+            Some(began - 40),
+        );
+        thread.command("rg -n height src", "present.rs:12: height", 0);
+        thread.command("sed -n '1,40p' src/present.rs", "fn height()", 0);
+        thread.command("cargo test -p domovoi_core table", "ok", 0);
+        thread.reply(if n % 3 == 2 { BLOCKS } else { PROSE }, false);
+    }
+
+    // The turn that happens: it ends at step 10.
+    let done = step >= 10;
+    thread.turn(
+        "Now fix it and run the tests.",
+        json!([]),
+        100,
+        done.then_some(40),
+    );
+    if step >= 1 {
+        thread.item(
+            "reasoning",
+            if step == 1 { "running" } else { "completed" },
+            json!({ "text": "The heights come from two places.", "streaming": step == 1 }),
+        );
+    }
+    if step >= 2 {
+        thread.reply("I'll look at the row code first.", step == 2);
+    }
+    for (at, command) in [
+        (3, "rg -n measureHeight"),
+        (4, "sed -n '40,90p' src/present.rs"),
+        (5, "cargo test -p domovoi_core"),
+    ] {
+        if step == at {
+            thread.item(
+                "command_execution",
+                "running",
+                json!({ "input": command, "output": "running 12 tests\n" }),
+            );
+        } else if step > at {
+            thread.command(command, "running 12 tests\ntest height ... ok", 0);
+        }
+    }
+    if step >= 6 {
+        let paragraph = "The table is measured without its header, so every thread with a table is short by one line. I fixed the measure and added a test for it.";
+        let list = "\n\n- The header is measured with the body\n- A test fails without the fix\n- Nothing else about tables changes";
+        let text = match step {
+            6 => paragraph.to_owned(),
+            7 => format!("{paragraph}{list}"),
+            8 => format!("{paragraph}{list}\n\n{BLOCKS}"),
+            _ => format!("{paragraph}{list}\n\n{BLOCKS}\n\n{PROSE}"),
+        };
+        thread.reply(&text, !done);
+    }
+    if done {
+        thread.checkpoint(json!([
+            { "path": "src/present.rs", "kind": "modified", "additions": 12, "deletions": 3 },
+        ]));
+    }
+    // The next message folds the turn above.
+    if step >= 11 {
+        thread.turn(
+            "And on the phone?",
+            json!([]),
+            20,
+            (step >= 13).then_some(10),
+        );
+    }
+    if step >= 12 {
+        thread.reply("The phone measures the same header.", step == 12);
+    }
+    // The server's copy of what was sent, and the reply to it: short, then
+    // longer than any view.
+    if step > REPLAY_SEND {
+        let sent = sent.expect("the id of the message sent");
+        thread.turn_for(sent, "Once more, please.", json!([]), 5, None);
+        if step >= 16 {
+            let text = match step {
+                16 => "Running it again now.".to_owned(),
+                _ => format!("Running it again now.\n\n{PROSE}\n\n{BLOCKS}\n\n{PROSE}"),
+            };
+            thread.reply(&text, true);
+        }
+    }
+
+    let last = thread.at(0);
     finish(projection, &thread, TITLE, &last);
     snapshot
 }

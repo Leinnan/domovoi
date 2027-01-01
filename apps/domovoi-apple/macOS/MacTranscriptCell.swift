@@ -2,121 +2,6 @@ import App
 import AppKit
 import SwiftUI
 
-/// Flattened row entries displayed inside the macOS virtualized `NSTableView`.
-enum MacTranscriptEntry: Identifiable {
-    case parent(ThreadLinkView, canMergeBack: Bool)
-    case loadingEarlier(loading: Bool)
-    case emptyHint(ThreadChrome)
-    case sideChatEmpty
-    case line(PreparedTranscriptLine)
-    case pendingSend(PendingSendView)
-    case queued([QueuedMessageView], held: Bool)
-    case working(status: String, since: Int64, activity: WorkingActivityView?, backgroundTasks: [BackgroundTaskView], threadId: String)
-    case stopped(retryBlocked: Bool)
-    case limitBanner(resets: String, plan: String)
-    case subscriptionChoice(SubscriptionChoiceView)
-    case untrustedFolder(UntrustedFolderView)
-
-    var id: String {
-        switch self {
-        case .parent: return "parent"
-        case .loadingEarlier: return "earlier"
-        case .emptyHint: return "empty"
-        case .sideChatEmpty: return "side-chat-empty"
-        case .line(let line): return line.id
-        case .pendingSend(let pending): return "pending-\(pending.id)"
-        case .queued: return "queued"
-        case .working: return "working"
-        case .stopped: return "stopped"
-        case .limitBanner: return "limit"
-        case .subscriptionChoice: return "subscription"
-        case .untrustedFolder: return "untrusted-folder"
-        }
-    }
-
-    /// Version token used to invalidate cached heights and determine whether a visible cell needs reconfiguration.
-    var cacheToken: UInt64 {
-        switch self {
-        case .line(let line): return line.renderVersion
-        case .parent(let link, let canMerge):
-            var h = Hasher()
-            h.combine(link.threadId); h.combine(link.title); h.combine(link.relation); h.combine(canMerge)
-            return UInt64(bitPattern: Int64(h.finalize()))
-        case .loadingEarlier(let loading): return loading ? 1 : 0
-        case .emptyHint(let chrome):
-            var h = Hasher()
-            h.combine(chrome.id); h.combine(chrome.projectTitle); h.combine(chrome.branch); h.combine(chrome.modelLabel); h.combine(chrome.interactionMode)
-            h.combine(chrome.bot)
-            return UInt64(bitPattern: Int64(h.finalize()))
-        case .sideChatEmpty: return 0
-        case .pendingSend(let p):
-            var h = Hasher()
-            h.combine(p.id); h.combine(p.text); h.combine(p.state)
-            return UInt64(bitPattern: Int64(h.finalize()))
-        case .queued(let items, let held):
-            var h = Hasher()
-            h.combine(held); h.combine(items.count)
-            for item in items { h.combine(item.runId); h.combine(item.text); h.combine(item.canSteer) }
-            return UInt64(bitPattern: Int64(h.finalize()))
-        case .working(let status, let since, let activity, let tasks, let threadId):
-            var h = Hasher()
-            h.combine(status); h.combine(since); h.combine(activity?.kind); h.combine(activity?.stepItemId); h.combine(tasks.count); h.combine(threadId)
-            for t in tasks { h.combine(t.id); h.combine(t.status); h.combine(t.progress); h.combine(t.label) }
-            return UInt64(bitPattern: Int64(h.finalize()))
-        case .stopped(let blocked): return blocked ? 1 : 0
-        case .limitBanner(let resets, let plan):
-            var h = Hasher()
-            h.combine(resets); h.combine(plan)
-            return UInt64(bitPattern: Int64(h.finalize()))
-        case .subscriptionChoice(let choice):
-            var h = Hasher()
-            h.combine(choice.title); h.combine(choice.detail); h.combine(choice.choices.count)
-            return UInt64(bitPattern: Int64(h.finalize()))
-        case .untrustedFolder(let folder):
-            var h = Hasher()
-            h.combine(folder.folderPath); h.combine(folder.title)
-            return UInt64(bitPattern: Int64(h.finalize()))
-        }
-    }
-
-    func containsItem(_ itemId: String) -> Bool {
-        if id == itemId { return true }
-        if case .line(let line) = self { return line.contains(itemId) }
-        return false
-    }
-
-    /// Whether this entry qualifies for the fast native AppKit `NSTextView` prose cell.
-    /// Pure-prose streaming assistant replies also use this path (with an inline caret),
-    /// avoiding `NSHostingController` diffing during streaming and cell-swap reloads on completion.
-    var isNativeProseEligible: Bool {
-        guard case .line(.item(let prepared)) = self else { return false }
-        let item = prepared.item
-        guard item.kind == "assistant", item.findMatches == 0, prepared.isPureProseAssistant else {
-            return false
-        }
-        return item.blocks.allSatisfy { block in
-            switch block.kind {
-            case "paragraph", "heading", "list_item", "quote":
-                return true
-            default:
-                return false
-            }
-        }
-    }
-
-    /// Whether this entry qualifies for the fast native AppKit user-bubble cell.
-    var isNativeUserEligible: Bool {
-        guard case .line(.item(let prepared)) = self else { return false }
-        let item = prepared.item
-        return item.kind == "user"
-            && item.findMatches == 0
-            && item.images.isEmpty
-            && item.attachments.isEmpty
-            && item.issueCard == nil
-            && !item.text.isEmpty
-    }
-}
-
 /// The transcript column's horizontal geometry, shared by the height measurement
 /// and the cells' layout so the two can never disagree.
 enum MacTranscriptColumn {
@@ -163,11 +48,16 @@ enum MacTranscriptMeasure {
     /// The height of `attributed` with lines `width` wide.
     static func height(for attributed: NSAttributedString, width: CGFloat, padding: CGFloat = 0) -> CGFloat {
         guard attributed.length > 0 else { return 20 }
+        return ceil(size(for: attributed, width: width, padding: padding).height)
+    }
+
+    /// The room `attributed` takes with lines no wider than `width`.
+    static func size(for attributed: NSAttributedString, width: CGFloat, padding: CGFloat = 0) -> CGSize {
         storage.setAttributedString(attributed)
         container.lineFragmentPadding = padding
         container.containerSize = NSSize(width: max(1, width) + padding * 2, height: .greatestFiniteMagnitude)
         layoutManager.ensureLayout(for: container)
-        return ceil(layoutManager.usedRect(for: container).height)
+        return layoutManager.usedRect(for: container).size
     }
 }
 
@@ -179,6 +69,25 @@ extension NSAttributedString.Key {
 }
 
 /// Draws the rounded tile behind inline code and the bar beside a quote, under the selection.
+private extension NSTextView {
+    /// Marks behind every place `query` appears, ignoring case. The marks are
+    /// the layout's own: the text, and a selection in it, stay as they are.
+    func markFinds(_ query: String) {
+        guard let layoutManager, let text = textStorage?.string as NSString? else { return }
+        let all = NSRange(location: 0, length: text.length)
+        layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: all)
+        guard !query.isEmpty else { return }
+        var rest = all
+        while true {
+            let found = text.range(of: query, options: .caseInsensitive, range: rest)
+            guard found.location != NSNotFound else { return }
+            layoutManager.addTemporaryAttribute(
+                .backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.4), forCharacterRange: found)
+            rest = NSRange(location: NSMaxRange(found), length: text.length - NSMaxRange(found))
+        }
+    }
+}
+
 final class InlineCodeLayoutManager: NSLayoutManager {
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
         drawQuoteBars(forGlyphRange: glyphsToShow, at: origin)
@@ -347,18 +256,27 @@ enum MacTranscriptTypography {
         return f
     }
 
-    /// Converts a pure-prose `PreparedItem` into a single `NSAttributedString` for fast
-    /// TextKit layout and native macOS selection (cached per `PreparedItem` & scale).
-    static func attributedString(for prepared: PreparedItem, scale: CGFloat) -> NSAttributedString {
-        prepared.macTextCache.attributed(scale: scale) {
-            buildAttributedString(for: prepared, scale: scale)
-        }
+    /// A text part as one `NSAttributedString`, for TextKit layout and native
+    /// selection across its blocks. Kept by what it says, so a part of a reply
+    /// being written that has not changed is not built again.
+    static func attributedString(for part: ReplyPart, scale: CGFloat) -> NSAttributedString {
+        let key = "\(part.id)|\(part.token)|\(Int((scale * 1000).rounded()))" as NSString
+        if let hit = partCache.object(forKey: key) { return hit }
+        let built = buildAttributedString(for: part, scale: scale)
+        partCache.setObject(built, forKey: key)
+        return built
     }
 
-    private static func buildAttributedString(for prepared: PreparedItem, scale: CGFloat) -> NSAttributedString {
+    private static let partCache: NSCache<NSString, NSAttributedString> = {
+        let cache = NSCache<NSString, NSAttributedString>()
+        cache.countLimit = 1_000
+        return cache
+    }()
+
+    private static func buildAttributedString(for part: ReplyPart, scale: CGFloat) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let body = bodyFont(scale: scale)
-        let blocks = prepared.item.blocks
+        let blocks = Array(part.blocks)
 
         for (index, block) in blocks.enumerated() {
             let isLast = index == blocks.count - 1
@@ -460,7 +378,7 @@ enum MacTranscriptTypography {
                 ]))
             }
         }
-        if prepared.item.streaming {
+        if part.caret {
             result.append(NSAttributedString(string: " ▍", attributes: [
                 .font: body,
                 .foregroundColor: NSColor.controlAccentColor,
@@ -722,6 +640,7 @@ final class NativeProseCellView: NSTableCellView {
     private var boundItemId: String = ""
     private var boundVersion: UInt64 = 0
     private var boundScale: CGFloat = 0
+    private var markedQuery = ""
     private var lastLayoutItemId: String = ""
     private var lastLayoutVersion: UInt64 = 0
     private var lastLayoutScale: CGFloat = 0
@@ -733,6 +652,9 @@ final class NativeProseCellView: NSTableCellView {
     /// Asks about this reply (an empty quote) or text selected in it.
     private var onAsk: ((String, String) -> Void)?
     var gutter: CGFloat = Space.gutter
+    /// The reply the part shown is of.
+    private var replyId = ""
+    private var lead: CGFloat = 0
 
     override init(frame frameRect: NSRect) {
         let storage = NSTextStorage()
@@ -768,8 +690,9 @@ final class NativeProseCellView: NSTableCellView {
     required init?(coder: NSCoder) { fatalError("built in code") }
 
     func configure(
-        prepared: PreparedItem,
+        part: ReplyPart,
         scale: CGFloat,
+        findQuery: String,
         onOpenWorkspacePath: ((String) -> Void)?,
         onFork: ((String) -> Void)?,
         onAsk: ((String, String) -> Void)?
@@ -777,24 +700,45 @@ final class NativeProseCellView: NSTableCellView {
         self.onFork = onFork
         self.onAsk = onAsk
         textView.onOpenWorkspacePath = onOpenWorkspacePath
-        let itemId = prepared.id
+        let itemId = part.prepared.id
         textView.onAsk = onAsk.map { ask in { quote in ask(itemId, quote) } }
-        copyText = prepared.item.text
-        canFork = prepared.item.canForkHere
-        let needsTextUpdate = boundItemId != prepared.id || boundVersion != prepared.renderVersion || boundScale != scale
-        if needsTextUpdate {
-            boundItemId = prepared.id
-            boundVersion = prepared.renderVersion
+        copyText = part.prepared.item.text
+        canFork = part.prepared.item.canForkHere
+        replyId = itemId
+        lead = part.lead
+        if boundItemId != part.id || boundVersion != part.token || boundScale != scale {
+            boundItemId = part.id
+            boundVersion = part.token
             boundScale = scale
-            let attr = MacTranscriptTypography.attributedString(for: prepared, scale: scale)
-            textView.textStorage?.setAttributedString(attr)
+            show(MacTranscriptTypography.attributedString(for: part, scale: scale))
             needsLayout = true
+            markedQuery = findQuery
+            textView.markFinds(findQuery)
+        } else if markedQuery != findQuery {
+            markedQuery = findQuery
+            textView.markFinds(findQuery)
         }
     }
 
     override func prepareForReuse() {
         super.prepareForReuse()
         textView.setSelectedRange(NSRange(location: 0, length: 0))
+    }
+
+    /// Takes the new text by what changed at its end, so a selection in a reply
+    /// being written stays.
+    private func show(_ text: NSAttributedString) {
+        guard let storage = textView.textStorage else { return }
+        let common = storage.commonPrefixLength(with: text)
+        if common == 0 {
+            storage.setAttributedString(text)
+            textView.setSelectedRange(NSRange(location: 0, length: 0))
+        } else if common < storage.length || common < text.length {
+            storage.replaceCharacters(
+                in: NSRange(location: common, length: storage.length - common),
+                with: text.attributedSubstring(from: NSRange(location: common, length: text.length - common))
+            )
+        }
     }
 
     override func layout() {
@@ -848,23 +792,15 @@ final class NativeProseCellView: NSTableCellView {
     }
 
     @objc private func contextCopy() { Platform.copy(copyText) }
-    @objc private func contextFork() { onFork?(boundItemId) }
+    @objc private func contextFork() { onFork?(replyId) }
     /// About the text selected in the reply, or the whole reply.
-    @objc private func contextAsk() { onAsk?(boundItemId, textView.selectedText ?? "") }
+    @objc private func contextAsk() { onAsk?(replyId, textView.selectedText ?? "") }
 
-    /// Exact synchronous height measurement for `NSTableViewDelegate.heightOfRow`,
-    /// cached on `prepared.macTextCache` so layout & re-queries skip TextKit re-layout.
-    static func measureHeight(prepared: PreparedItem, contentWidth: CGFloat, scale: CGFloat) -> CGFloat {
-        let proseWidth = min(contentWidth, Reading.column)
-        let bucket = Int(proseWidth.rounded())
-        if let hit = prepared.macTextCache.height(widthBucket: bucket, scale: scale) {
-            return hit
-        }
-        let attr = MacTranscriptTypography.attributedString(for: prepared, scale: scale)
-        let height = MacTranscriptMeasure.height(for: attr, width: proseWidth, padding: Prose.codeInset)
-        let total = max(20, height) + prepared.turnLead
-        prepared.macTextCache.storeHeight(total, widthBucket: bucket, scale: scale)
-        return total
+    /// The height `heightOfRow` gives a text part, and `layout()` fills.
+    static func measureHeight(part: ReplyPart, contentWidth: CGFloat, scale: CGFloat) -> CGFloat {
+        let text = MacTranscriptTypography.attributedString(for: part, scale: scale)
+        let height = MacTranscriptMeasure.height(for: text, width: min(contentWidth, Reading.column), padding: Prose.codeInset)
+        return height + part.lead
     }
 }
 
@@ -927,7 +863,7 @@ final class NativeUserBubbleCellView: NSTableCellView {
 
     required init?(coder: NSCoder) { fatalError("built in code") }
 
-    func configure(prepared: PreparedItem, scale: CGFloat, inSideChat: Bool = false, onEdit: @escaping (String) -> Void) {
+    func configure(prepared: PreparedItem, scale: CGFloat, findQuery: String, inSideChat: Bool = false, onEdit: @escaping (String) -> Void) {
         self.inSideChat = inSideChat
         self.onEdit = onEdit
         copyText = prepared.item.text
@@ -945,6 +881,7 @@ final class NativeUserBubbleCellView: NSTableCellView {
             )
             needsLayout = true
         }
+        textView.markFinds(findQuery)
     }
 
     override func prepareForReuse() {
@@ -986,20 +923,11 @@ final class NativeUserBubbleCellView: NSTableCellView {
             textWidth = lastLayoutTextWidth
             textHeight = lastLayoutTextHeight
         } else {
-            if let layoutManager = textView.layoutManager, let container = textView.textContainer {
-                container.containerSize = NSSize(width: maxTextWidth, height: .greatestFiniteMagnitude)
-                layoutManager.ensureLayout(for: container)
-                let used = layoutManager.usedRect(for: container)
-                textWidth = min(maxTextWidth, ceil(used.width) + 2)
-                textHeight = ceil(used.height)
-            } else {
-                let tightRect = textView.attributedString().boundingRect(
-                    with: NSSize(width: maxTextWidth, height: .greatestFiniteMagnitude),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading]
-                )
-                textWidth = min(maxTextWidth, ceil(tightRect.width) + 2)
-                textHeight = ceil(tightRect.height)
-            }
+            // Measured apart from the text view, whose own layout follows the
+            // width it had for the message before.
+            let used = MacTranscriptMeasure.size(for: textView.attributedString(), width: maxTextWidth)
+            textWidth = min(maxTextWidth, ceil(used.width) + 2)
+            textHeight = ceil(used.height)
             lastLayoutItemId = boundItemId
             lastLayoutVersion = boundVersion
             lastLayoutScale = boundScale
@@ -1068,6 +996,8 @@ final class HostedTranscriptCellView: NSTableCellView {
         hosting = NSHostingController(rootView: AnyView(EmptyView()))
         hosting.sizingOptions = []
         super.init(frame: frameRect)
+        // A row not yet remeasured is cut off rather than drawn over the next.
+        clipsToBounds = true
         addSubview(hosting.view)
     }
 
@@ -1107,5 +1037,35 @@ final class HostedTranscriptCellView: NSTableCellView {
         let contentX = MacTranscriptColumn.columnX(cellWidth: bounds.width, scrollWidth: enclosingScrollView?.frame.width) + gutter
         let contentWidth = MacTranscriptColumn.contentWidth(cellWidth: bounds.width, gutter: gutter)
         hostingView.frame = NSRect(x: contentX, y: 0, width: contentWidth, height: bounds.height)
+    }
+}
+
+extension TranscriptRow {
+    /// Drawn by an AppKit cell, and measured by its text.
+    var isNative: Bool { textPart != nil || plainMessage != nil }
+}
+
+extension NSAttributedString {
+    /// How many characters from the start are the same, attributes included:
+    /// never ending inside a character.
+    func commonPrefixLength(with other: NSAttributedString) -> Int {
+        let mine = string as NSString
+        let theirs = other.string as NSString
+        let limit = min(mine.length, theirs.length)
+        var at = 0
+        while at < limit {
+            var myRun = NSRange()
+            var theirRun = NSRange()
+            let a = attributes(at: at, effectiveRange: &myRun)
+            let b = other.attributes(at: at, effectiveRange: &theirRun)
+            guard NSDictionary(dictionary: a).isEqual(to: b) else { break }
+            let end = min(NSMaxRange(myRun), NSMaxRange(theirRun), limit)
+            while at < end, mine.character(at: at) == theirs.character(at: at) { at += 1 }
+            if at < end { break }
+        }
+        if at > 0, at < mine.length {
+            at = mine.rangeOfComposedCharacterSequence(at: at).location
+        }
+        return at
     }
 }

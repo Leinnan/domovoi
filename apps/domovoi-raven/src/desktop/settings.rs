@@ -160,13 +160,14 @@ impl SettingsPane {
         use domovoi_desktop_host::prefs::{Appearance, GlassBackdrop, ThemeLook};
 
         let sig = format!(
-            "{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}",
             prefs.appearance.name(),
             prefs.theme_look.name(),
             prefs.glass_backdrop.name(),
             system_glass,
             prefs.keep_work_open,
-            prefs.wide_column
+            prefs.wide_column,
+            prefs.follow_output
         );
         if self.appearance_signature == sig {
             return;
@@ -221,6 +222,16 @@ impl SettingsPane {
         );
         name(keep, "keep-work-open");
         unsafe { Rcheckbox_set_checked(keep, prefs.keep_work_open.into()) };
+        let follow = add(
+            reading_box,
+            checkbox(
+                "Follow output",
+                actions,
+                Action::SetFollowOutput(!prefs.follow_output),
+            ),
+        );
+        name(follow, "follow-output");
+        unsafe { Rcheckbox_set_checked(follow, prefs.follow_output.into()) };
         let wide = add(
             reading_box,
             checkbox(

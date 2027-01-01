@@ -207,9 +207,11 @@ mac-transcript-test: mac-typegen
     fp=$(cat {{mac}}/generated/schema-fingerprint.txt) && cd crates/domovoi-ffi && DOMOVOI_SCHEMA_FINGERPRINT="$fp" boltffi pack apple --overlay boltffi-macos.toml
     cd {{mac}} && xcodegen -q --spec project-macos.yml
     DOMOVOI_FIXTURE_DIR="{{justfile_directory()}}/{{derived}}/fixtures" cargo test -q -p domovoi_core --test view_digests conformance
+    DOMOVOI_FIXTURE_DIR="{{justfile_directory()}}/{{derived}}/fixtures" cargo test -q -p domovoi_core --test view_digests transcript_replay
     xcodebuild -project {{mac}}/DomovoiMacRelease.xcodeproj -scheme DomovoiSmoke -configuration Debug -derivedDataPath {{derived}} -destination 'platform=macOS,arch=arm64' -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO -quiet build
     "{{derived}}/Build/Products/Debug/DomovoiSmoke" --transcript-deltas "{{derived}}/fixtures/transcript-deltas"
     "{{derived}}/Build/Products/Debug/DomovoiSmoke" --view-patches "{{derived}}/fixtures/view-patches"
+    "{{derived}}/Build/Products/Debug/DomovoiSmoke" --transcript-model "{{derived}}/fixtures/transcript-replay"
 
 # Headless check of the app's core against a running server (mints a pairing
 # code). Fails if the main thread stalls longer than half a frame. The smoke

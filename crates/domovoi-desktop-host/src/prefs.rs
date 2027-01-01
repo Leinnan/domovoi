@@ -186,6 +186,9 @@ pub struct Prefs {
     pub keep_work_open: bool,
     /// The conversation takes a wider column.
     pub wide_column: bool,
+    /// The transcript stays at its end as a reply grows, instead of holding
+    /// the sent message at the top.
+    pub follow_output: bool,
     /// Where the window was when it was last moved or sized (`None`: never, so the default size).
     pub window: Option<WindowFrame>,
 }
@@ -202,6 +205,7 @@ impl Default for Prefs {
             show_sidebar: true,
             keep_work_open: false,
             wide_column: false,
+            follow_output: false,
             window: None,
         }
     }
@@ -254,6 +258,7 @@ impl Prefs {
                 "show_sidebar" => prefs.show_sidebar = value == "true",
                 "keep_work_open" => prefs.keep_work_open = value == "true",
                 "wide_column" => prefs.wide_column = value == "true",
+                "follow_output" => prefs.follow_output = value == "true",
                 "window" => prefs.window = WindowFrame::parse(value),
                 _ => {}
             }
@@ -263,7 +268,7 @@ impl Prefs {
 
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "appearance = {}\ntheme_look = {}\nglass_backdrop = {}\ntext_size = {}\nsidebar_width = {}\npanel_width = {}\nshow_sidebar = {}\nkeep_work_open = {}\nwide_column = {}\n",
+            "appearance = {}\ntheme_look = {}\nglass_backdrop = {}\ntext_size = {}\nsidebar_width = {}\npanel_width = {}\nshow_sidebar = {}\nkeep_work_open = {}\nwide_column = {}\nfollow_output = {}\n",
             self.appearance.name(),
             self.theme_look.name(),
             self.glass_backdrop.name(),
@@ -273,6 +278,7 @@ impl Prefs {
             self.show_sidebar,
             self.keep_work_open,
             self.wide_column,
+            self.follow_output,
         );
         if let Some(w) = self.window {
             text.push_str(&format!(
@@ -336,6 +342,7 @@ mod tests {
             show_sidebar: false,
             keep_work_open: true,
             wide_column: true,
+            follow_output: true,
             window,
         };
         assert_eq!(Prefs::parse(&prefs.serialize()), prefs);

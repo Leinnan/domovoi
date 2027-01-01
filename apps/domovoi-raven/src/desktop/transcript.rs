@@ -50,6 +50,14 @@ fn linkify(text: &str) -> String {
 
 /// The room above and below a row's own widgets.
 const ROW_PADDING: f32 = 2.0;
+/// This close to the end, scrolling down to it follows it again.
+const FOLLOW_SLACK: f32 = 8.0;
+/// Closer to the end than this there is nothing to jump to.
+const JUMP_SLACK: f32 = 48.0;
+/// How much of a message the line naming it shows.
+const ASKED_CHARS: usize = 72;
+/// The space over a pinned message.
+const PIN_GAP: f32 = 8.0;
 /// The least the transcript is taken to be tall, before it is laid out.
 const LEAST_VIEW: f32 = 600.0;
 
@@ -1402,8 +1410,27 @@ pub struct Transcript {
     viewport: (f32, f32),
     /// The column's width left free where the scrollbar would stand.
     scrollbar_room: f32,
+    /// The view stays at the end. Only the reader's own movement changes it.
     following: bool,
+    /// Stay at the end while a reply grows, instead of holding the sent message.
+    follow_output: bool,
     anchor: Option<(Line, f32)>,
+    /// The sent message held at the top while its reply fills in under it.
+    pinned: Option<String>,
+    /// The reader scrolled, or opened something, since it was pinned.
+    moved: bool,
+    /// The empty space under the end that lets the pinned message reach the top.
+    room: f32,
+    room_space: Rid,
+    /// The message the reader is under, once it has scrolled off the top.
+    asked_above: Rid,
+    asked_shown: Option<String>,
+    asked_click: Rc<RefCell<String>>,
+    /// The last message you sent, how many are on their way, and whether one
+    /// of those has yet to show as a row.
+    last_sent: Option<String>,
+    sends: usize,
+    awaiting: bool,
     last_offset: f32,
     textures: HashMap<String, Rid>,
     pending: HashSet<String>,
@@ -1485,6 +1512,8 @@ impl Transcript {
             Rslot_set_valign(working_label, R_VALIGN_CENTER);
         }
         visible(working_row, false);
+        let room_space = add(content, unsafe { Rwidget_create(R_WIDGET_SPACER) });
+        visible(room_space, false);
         let jump = add(
             overlay,
             button(
@@ -1511,6 +1540,31 @@ impl Transcript {
             );
         }
         visible(jump, false);
+        let asked_click = Rc::new(RefCell::new(String::new()));
+        let clicked = Rc::clone(&asked_click);
+        let asked_above = add(
+            overlay,
+            action_button("", R_BUTTON_DEFAULT, actions, move |_| Action::RevealMessage {
+                id: clicked.borrow().clone(),
+                side,
+            }),
+        );
+        class(asked_above, "btn-secondary btn-pill");
+        unsafe {
+            Rslot_set_halign(asked_above, R_HALIGN_CENTER);
+            Rslot_set_valign(asked_above, R_VALIGN_TOP);
+            Rslot_set_padding(asked_above, 0.0, 6.0, 0.0, 0.0);
+            Rwidget_set_name(
+                asked_above,
+                if side {
+                    c"side-pinned-question"
+                } else {
+                    c"pinned-question"
+                }
+                .as_ptr(),
+            );
+        }
+        visible(asked_above, false);
 
         Self {
             root: overlay,
@@ -1552,7 +1606,18 @@ impl Transcript {
             viewport: (0.0, 0.0),
             scrollbar_room: 0.0,
             following: true,
+            follow_output: false,
             anchor: None,
+            pinned: None,
+            moved: false,
+            room: 0.0,
+            room_space,
+            asked_above,
+            asked_shown: None,
+            asked_click,
+            last_sent: None,
+            sends: 0,
+            awaiting: false,
             last_offset: 0.0,
             textures: HashMap::new(),
             pending: HashSet::new(),
@@ -1701,15 +1766,17 @@ impl Transcript {
             }
             return;
         };
-        self.following = false;
+        self.hold();
         self.realize(Position::Kept(line, 0.0));
         self.remember_position();
     }
 
     pub fn jump_to_latest(&mut self) {
+        self.unpin();
         self.realize(Position::End);
         self.following = true;
         self.anchor = None;
+        self.last_offset = offset(self.scroll);
         visible(self.jump, false);
     }
 
@@ -1723,7 +1790,14 @@ impl Transcript {
         })
     }
 
+    /// The reader is looking at something here.
+    fn hold(&mut self) {
+        self.following = false;
+        self.moved = true;
+    }
+
     pub fn toggle_group(&mut self, id: String) {
+        self.hold();
         if !self.open_groups.remove(&id) {
             self.open_groups.insert(id);
         }
@@ -1731,10 +1805,15 @@ impl Transcript {
     }
 
     pub fn toggle_files(&mut self, id: String) {
+        self.hold();
         if !self.open_files.remove(&id) {
             self.open_files.insert(id);
         }
         self.refresh = true;
+    }
+
+    pub fn set_follow_output(&mut self, follow: bool) {
+        self.follow_output = follow;
     }
 
     pub fn set_keep_work_open(&mut self, keep: bool) {
@@ -1745,6 +1824,7 @@ impl Transcript {
     }
 
     pub fn toggle_gallery(&mut self, id: String) {
+        self.hold();
         if !self.expanded_galleries.remove(&id) {
             self.expanded_galleries.insert(id);
         }
@@ -1797,13 +1877,114 @@ impl Transcript {
             }
         }
         if changed {
+            self.hold();
             self.refresh = true;
         }
         request.then_some(id)
     }
 
-    fn at_end(&self) -> bool {
-        rect(self.content).1 - rect(self.scroll).1 - offset(self.scroll) < 48.0
+    /// How far the end is below the view.
+    fn to_end(&self) -> f32 {
+        (rect(self.content).1 - rect(self.scroll).1 - offset(self.scroll)).max(0.0)
+    }
+
+    /// Any movement up leaves the end; coming down to it takes it again. A
+    /// view clamped to a shorter page does neither.
+    fn reader_moved(&mut self) {
+        // `last_offset` is where the view was last drawn; drawing it moves it on.
+        let delta = offset(self.scroll) - self.last_offset;
+        if delta < -0.5 && self.to_end() > FOLLOW_SLACK {
+            self.hold();
+        } else if delta > 0.5 {
+            self.moved = true;
+            // With room left under a pinned message the end is where the view
+            // already stands: following would move it as the reply grows.
+            if self.to_end() <= FOLLOW_SLACK && self.room <= 0.5 {
+                self.following = true;
+                self.unpin();
+            }
+        }
+    }
+
+    fn set_room(&mut self, room: f32) {
+        if (self.room - room).abs() > 0.5 {
+            self.room = room;
+            unsafe { Rwidget_set_size(self.room_space, 0.0, room) };
+        }
+    }
+
+    fn unpin(&mut self) {
+        self.pinned = None;
+        self.set_room(0.0);
+        visible(self.room_space, false);
+    }
+
+    /// Holds the message `id` at the top of the view.
+    fn pin(&mut self, id: String) -> Position {
+        self.following = false;
+        self.moved = false;
+        self.pinned = Some(id.clone());
+        visible(self.room_space, true);
+        // Enough to get there; measured once it is drawn.
+        self.set_room(self.viewport.1);
+        Position::Kept(Line::Row(id), PIN_GAP)
+    }
+
+    /// The room the pinned message needs under the end, as drawn now. Out of
+    /// sight, it keeps what it had.
+    fn fit_room(&mut self) {
+        let Some(root) = self
+            .pinned
+            .as_ref()
+            .and_then(|id| self.rows.get(id))
+            .map(|row| row.root)
+        else {
+            return;
+        };
+        let below = rect(self.content).0 + rect(self.content).1 - (rect(root).0 - PIN_GAP);
+        self.set_room((self.room + rect(self.scroll).1 - below).max(0.0));
+    }
+
+    /// Draws and scrolls to a position, then sizes the room under a pinned
+    /// message to what was drawn.
+    fn settle(&mut self, position: Position) {
+        self.realize(position.clone());
+        if self.pinned.is_some() {
+            self.fit_room();
+            self.scroll_to(&position);
+        }
+    }
+
+    /// The message to hold at the top, if one was just sent: the reader's own,
+    /// or one from elsewhere while they are at the end.
+    fn sent(&mut self, thread: Option<&ThreadPageView>, switched: bool) -> Option<String> {
+        let last = thread.and_then(|page| {
+            page.items
+                .iter()
+                .rev()
+                .find(|item| item.kind == "user")
+                .map(|item| item.id.clone())
+        });
+        let sends = thread.map_or(0, |page| page.pending_sends.len());
+        if switched {
+            self.last_sent = last;
+            self.sends = sends;
+            self.awaiting = false;
+            return None;
+        }
+        self.awaiting |= sends > self.sends;
+        self.sends = sends;
+        let new = last.is_some()
+            && last != self.last_sent
+            && (self.awaiting || (self.following && self.last_sent.is_some()));
+        if last.is_some() {
+            self.last_sent.clone_from(&last);
+        }
+        if !new {
+            return None;
+        }
+        self.awaiting = false;
+        last
     }
 
     fn root_of(&self, line: &Line) -> Option<Rid> {
@@ -2236,14 +2417,51 @@ impl Transcript {
     }
 
     fn remember_position(&mut self) {
-        self.following = self.at_end();
         self.last_offset = offset(self.scroll);
         self.anchor = if self.following {
             None
         } else {
             self.top_anchor()
         };
-        visible(self.jump, !self.following);
+        visible(self.jump, !self.following && self.to_end() > JUMP_SLACK);
+        self.show_asked_above();
+    }
+
+    /// Names the message the lines at the top of the view answer.
+    fn show_asked_above(&mut self) {
+        // Past the gap a held message leaves over itself.
+        let y = offset(self.scroll) - self.lines_top() + PIN_GAP + 1.0;
+        let asked = self.lines.at(y).and_then(|top| {
+            (0..=top)
+                .rev()
+                .find_map(|at| match self.lines.key(at) {
+                    Some(Line::Row(id)) => self
+                        .places
+                        .get(id)
+                        .and_then(|&place| self.items.get(place))
+                        .filter(|item| item.kind == "user" && !item.text.trim().is_empty())
+                        .map(|item| (at, item)),
+                    _ => None,
+                })
+                // The message itself in view names nothing.
+                .filter(|(at, _)| *at != top)
+                .map(|(_, item)| item)
+        });
+        let id = asked.map(|item| item.id.clone());
+        if id == self.asked_shown {
+            return;
+        }
+        if let Some(item) = asked {
+            let first = item.text.trim().lines().next().unwrap_or_default();
+            let mut short: String = first.chars().take(ASKED_CHARS).collect();
+            if short.len() < first.len() {
+                short.push('…');
+            }
+            unsafe { Rbutton_set_text(self.asked_above, string(&short).as_ptr()) };
+            self.asked_click.borrow_mut().clone_from(&item.id);
+        }
+        visible(self.asked_above, id.is_some());
+        self.asked_shown = id;
     }
 
     /// Brings a group's heading in step with the row that gives it.
@@ -2394,6 +2612,10 @@ impl Transcript {
             (0.0, 0.0)
         };
         let resized = self.viewport != viewport;
+        // A scroll that has not been seen yet is still the reader's.
+        if !resized && viewport.1 > 0.0 {
+            self.reader_moved();
+        }
         self.viewport = viewport;
         let switched =
             view_changed || self.thread.as_deref() != thread.map(|thread| thread.id.as_str());
@@ -2439,22 +2661,16 @@ impl Transcript {
             if visible_viewport && self.last_offset != offset(self.scroll) {
                 if !self.covered() {
                     let position = match self.top_anchor() {
-                        Some((line, distance)) if !self.at_end() => Position::Kept(line, distance),
+                        Some((line, distance)) if !self.following => Position::Kept(line, distance),
                         _ => Position::End,
                     };
-                    self.realize(position);
+                    self.settle(position);
                 }
                 self.remember_position();
             }
             return;
         }
-        let at_end = if resized || !visible_viewport {
-            self.following
-        } else {
-            self.at_end()
-        };
-
-        let anchor = if switched || at_end {
+        let anchor = if switched || self.following {
             None
         } else if resized || !visible_viewport {
             self.anchor.clone()
@@ -2467,7 +2683,7 @@ impl Transcript {
         };
         if !changed {
             self.lines.set_width(viewport.0);
-            self.realize(position);
+            self.settle(position);
             if visible_viewport {
                 self.remember_position();
             }
@@ -2494,6 +2710,8 @@ impl Transcript {
             self.active_match = None;
             self.revealing = None;
             self.thread = thread.map(|page| page.id.clone());
+            self.following = true;
+            self.unpin();
         }
         self.bot = thread
             .and_then(|page| page.bot.as_ref())
@@ -2641,19 +2859,35 @@ impl Transcript {
                 visible(self.working_row, false);
             }
         }
+        if let Some(id) = self.sent(thread, switched) {
+            if self.follow_output {
+                self.following = true;
+                self.unpin();
+                position = Position::End;
+            } else {
+                position = self.pin(id);
+            }
+        } else if let Some(id) = self.pinned.clone() {
+            if !self.places.contains_key(&id) {
+                self.unpin();
+            } else if !self.moved {
+                position = Position::Kept(Line::Row(id), PIN_GAP);
+            }
+        }
         if visible_viewport {
             if let Some(item) = revealed {
                 position = Position::Shown(Line::Row(item.id.clone()));
                 self.revealing = None;
+                self.hold();
             } else if reveal_match && let Some((id, _)) = &self.active_match {
                 position = Position::Shown(Line::Row(id.clone()));
+                self.hold();
             }
-            self.realize(position);
+            self.settle(position);
             self.remember_position();
         } else {
-            self.realize(position);
+            self.settle(position);
             if switched {
-                self.following = true;
                 self.anchor = None;
             }
         }

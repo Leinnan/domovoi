@@ -392,6 +392,16 @@ struct PreparedStepGroup: @unchecked Sendable {
     /// It has the turn's room above it.
     let startsTurn: Bool
 
+    /// From what the group shows, so that a rebuild of the lines redraws only
+    /// the groups that changed.
+    static func version(id: String, summary: String, items: [PreparedItem]) -> UInt64 {
+        var hasher = Hasher()
+        hasher.combine(id)
+        hasher.combine(summary)
+        for item in items { hasher.combine(item.renderVersion) }
+        return UInt64(bitPattern: Int64(hasher.finalize()))
+    }
+
     init(id: String, summary: String, items: [PreparedItem], renderVersion: UInt64) {
         self.id = id
         self.summary = summary
@@ -465,9 +475,25 @@ struct PreparedTurnEnd: @unchecked Sendable {
     let time: String
     /// The turn's reply, as Markdown, to copy.
     let reply: String
+    /// The turn's rows, from the message that asked for it.
+    let rows: ArraySlice<PreparedItem>
     fileprivate let version: UInt64
     /// Nothing comes after it: its buttons stay in view.
     var latest = false
+
+    /// What was asked, quoted, and everything the agent answered, as Markdown.
+    var markdown: String {
+        rows.compactMap { row in
+            let item = row.item
+            switch item.kind {
+            case .user: return item.text.split(separator: "\n", omittingEmptySubsequences: false).map { "> \($0)" }.joined(separator: "\n")
+            case .assistant: return item.text
+            default: return nil
+            }
+        }
+        .filter { !$0.isEmpty }
+        .joined(separator: "\n\n")
+    }
 
     var id: String { "turn-end-\(rowId)" }
     var renderVersion: UInt64 { version << 1 | (latest ? 1 : 0) }
@@ -579,7 +605,7 @@ enum PreparedTranscriptLine: Identifiable, @unchecked Sendable {
         return out
     }
 
-    static func lines(_ items: [PreparedItem], nextVersion: () -> UInt64) -> ([PreparedTranscriptLine], [String: Int]) {
+    static func lines(_ items: [PreparedItem]) -> ([PreparedTranscriptLine], [String: Int]) {
         var out: [PreparedTranscriptLine] = []
         var itemToLine: [String: Int] = [:]
         itemToLine.reserveCapacity(items.count)
@@ -593,6 +619,7 @@ enum PreparedTranscriptLine: Identifiable, @unchecked Sendable {
                 end: end,
                 time: TurnTime.text(started: end.startedMs, duration: end.durationMs),
                 reply: reply?.item.text ?? "",
+                rows: items[(items[...at].lastIndex { $0.item.kind == "user" } ?? at)...at],
                 version: last.renderVersion
             )))
         }
@@ -633,7 +660,7 @@ enum PreparedTranscriptLine: Identifiable, @unchecked Sendable {
                 i += 1
             }
             let summary = members.first?.item.groupSummary ?? ""
-            let group = PreparedStepGroup(id: groupId, summary: summary, items: members, renderVersion: nextVersion())
+            let group = PreparedStepGroup(id: groupId, summary: summary, items: members, renderVersion: PreparedStepGroup.version(id: groupId, summary: summary, items: members))
             out.append(.group(group))
             closeTurn(i - 1)
         }

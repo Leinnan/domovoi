@@ -57,9 +57,34 @@ Each client keeps these numbers in one file and draws the transcript, the side c
 - The latest turn always shows its buttons. With a pointer, older turns show them on hover and on keyboard focus; on a touch screen they are in the ⋯ menu.
 - The buttons of a user's message stand beside the bubble, not under it.
 
-**Finished work folds** (`ItemView.fold`) under "Worked for 5m 4s" when a completed turn took three steps or more. The user's messages, the final reply and cards stay outside. A setting keeps it open, and a search that finds something inside opens it.
+**Finished work folds** (`ItemView.fold`) under "Worked for 5m 4s" when a completed turn took three steps or more, once the next message is sent: the latest turn stays as it was watched. The user's messages, the final reply and cards stay outside. A setting keeps it open, and a search that finds something inside opens it.
 
 **A bot's chat** ([Bots](bots.md)) uses the same rows with marks the core adds (`RowMarkView`): the day, the bot's picture and name above what it says in a turn, and for a message nobody typed one centred line that names its automation or thread and opens to the text. Runs that found nothing fold into "3 quiet runs". In lists and replies the picture never moves.
+
+## Holding still
+
+Nothing moves unless you move it.
+
+- A thread opens at its end, or where you left it (Raven always opens at the end).
+- Only your own scrolling leaves or takes the end: any movement up leaves it, coming down to it follows it again.
+- A message you send is held at the top and the reply fills in under it. The view stays there however long the reply gets; Jump to End, or scrolling there, follows it. The "Follow output" setting (off) keeps the end on a send instead.
+- New output, a turn folding and earlier messages loading leave what you are reading where it is.
+- Steps are one line per run, live or finished. The line opens only when you open it, or a find match is inside. What you opened stays open after it scrolls away.
+
+The Mac checks these by replaying a turn into the app (`tools/apple/transcript-check.sh`, with `--ios` for a booted simulator), Android in `TranscriptScrollTest`, Raven in its UI fixture.
+
+## Reading
+
+| | Mac | iPhone, iPad | Android | Raven |
+|---|---|---|---|---|
+| The message a reply answers, named once it scrolls off | yes | yes, not in a side chat | yes, not in a side chat | yes |
+| Copy Turn: what was asked and answered, as Markdown | ⋯ menu | turn menu | ⋯ menu | turn button |
+| Wrap long code lines | yes | yes | yes | no |
+| Find marks the words, not only the row | yes | yes | prose, code and your messages | no |
+| A command's output in the transcript | last 12 lines, the rest in the side panel | last 12 lines, the rest in a sheet | last 12 lines, the rest full screen | as its row opens it |
+| A diff in the transcript | first 20 lines, the rest in the side panel | first 20 lines, the rest in a sheet | as its row opens it | as its row opens it |
+
+No preview scrolls up and down inside the transcript on Apple or Android. The Mac also scrolls it with Page Up, Page Down, Home and End.
 
 ## The composer
 

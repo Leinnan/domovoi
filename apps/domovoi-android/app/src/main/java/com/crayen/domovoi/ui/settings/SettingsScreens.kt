@@ -286,6 +286,7 @@ fun SettingsScreen(core: Core, nav: Navigator) {
     val appearance by AppPreferences.appearance.collectAsState()
     val dynamicColor by AppPreferences.dynamicColor.collectAsState()
     val keepWorkOpen by AppPreferences.keepWorkOpen.collectAsState()
+    val followOutput by AppPreferences.followOutput.collectAsState()
 
     var renamingEnv by remember { mutableStateOf<com.crayen.domovoi.app.EnvironmentView?>(null) }
     var forgetting by remember { mutableStateOf<com.crayen.domovoi.app.EnvironmentView?>(null) }
@@ -406,6 +407,17 @@ fun SettingsScreen(core: Core, nav: Navigator) {
                     },
                     colors = ListItemDefaults.colors(containerColor = clear),
                     modifier = Modifier.switchRow(keepWorkOpen) { AppPreferences.setKeepWorkOpen(context, it) },
+                )
+            }
+            item("follow-output") {
+                ListItem(
+                    headlineContent = { Text("Follow output") },
+                    supportingContent = { Text("Stay at the end while a reply is written. Off, your message stays at the top and the reply fills in under it.") },
+                    trailingContent = {
+                        Switch(checked = followOutput, onCheckedChange = { AppPreferences.setFollowOutput(context, it) }, modifier = Modifier.clearAndSetSemantics {})
+                    },
+                    colors = ListItemDefaults.colors(containerColor = clear),
+                    modifier = Modifier.switchRow(followOutput) { AppPreferences.setFollowOutput(context, it) },
                 )
             }
             item("notifications") {

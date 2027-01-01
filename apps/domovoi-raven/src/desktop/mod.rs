@@ -1286,6 +1286,11 @@ impl Shell {
                 let prefs = ui.prefs().clone();
                 ui.workspace.update_appearance(&prefs, glass_enabled());
             }
+            Action::SetFollowOutput(follow) => {
+                ui.set_follow_output(follow);
+                let prefs = ui.prefs().clone();
+                ui.workspace.update_appearance(&prefs, glass_enabled());
+            }
             Action::SetSettingText { key, value } => {
                 self.send(ui, Event::SetSettingText { key, value });
             }
@@ -1567,6 +1572,18 @@ impl Shell {
                     unsafe { raven::Rclipboard_set_text(string(&item.text).as_ptr()) };
                 }
             }
+            Action::CopyTurn { id, side } => {
+                let items = if side {
+                    self.view.side_chat.as_ref().map(|chat| &chat.items)
+                } else {
+                    self.view.thread.as_ref().map(|thread| &thread.items)
+                };
+                if let Some(items) = items {
+                    let text = turn_markdown(items, &id);
+                    unsafe { raven::Rclipboard_set_text(string(&text).as_ptr()) };
+                }
+            }
+            Action::RevealMessage { id, side } => ui.transcript(side).reveal(id),
             Action::QuoteMenu { id, quote } => {
                 let mut entries = vec![("Copy selection".into(), Action::CopyQuote(quote.clone()))];
                 if self
@@ -3387,5 +3404,60 @@ impl Shell {
         };
         self.link_registration = None;
         ui.notice(&message, false);
+    }
+}
+
+/// The turn that ends at the row `id`: what was asked, quoted, and what was
+/// answered.
+fn turn_markdown(items: &[std::sync::Arc<domovoi_core::view::ItemView>], id: &str) -> String {
+    let Some(end) = items.iter().position(|item| item.id == id) else {
+        return String::new();
+    };
+    let start = items[..end]
+        .iter()
+        .rposition(|item| item.turn_end.is_some())
+        .map_or(0, |last| last + 1);
+    items[start..=end]
+        .iter()
+        .filter(|item| !item.text.is_empty())
+        .filter_map(|item| match item.kind.as_str() {
+            "user" => Some(
+                item.text
+                    .lines()
+                    .map(|line| format!("> {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            "assistant" => Some(item.text.to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_turn_is_what_was_asked_and_answered() {
+        use domovoi_core::view::{ItemView, TurnEndView};
+        let item = |id: &str, kind: &str, text: &str, ends: bool| {
+            std::sync::Arc::new(ItemView {
+                id: id.into(),
+                kind: kind.into(),
+                text: text.into(),
+                turn_end: ends.then(Box::<TurnEndView>::default),
+                ..Default::default()
+            })
+        };
+        let items = [
+            item("u1", "user", "First", false),
+            item("a1", "assistant", "Done.", true),
+            item("u2", "user", "Two\nlines", false),
+            item("c", "command", "cargo test", false),
+            item("a2", "assistant", "Passed.", true),
+        ];
+        assert_eq!(super::turn_markdown(&items, "a2"), "> Two\n> lines\n\nPassed.");
+        assert_eq!(super::turn_markdown(&items, "a1"), "> First\n\nDone.");
+        assert_eq!(super::turn_markdown(&items, "gone"), "");
     }
 }

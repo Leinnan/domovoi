@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -141,6 +141,16 @@ pub enum Action {
         id: String,
         side: bool,
     },
+    /// A turn's question and replies, by its last row, as Markdown.
+    CopyTurn {
+        id: String,
+        side: bool,
+    },
+    /// Brings a message into view.
+    RevealMessage {
+        id: String,
+        side: bool,
+    },
     AskSideChat {
         id: String,
         quote: Option<String>,
@@ -279,6 +289,7 @@ pub enum Action {
     SetGlassBackdrop(GlassBackdrop),
     /// Whether a finished turn's work stays open.
     SetKeepWorkOpen(bool),
+    SetFollowOutput(bool),
     SetWideColumn(bool),
     /// To your previous (-1) or next (1) message.
     StepMessage(i32),
@@ -388,8 +399,7 @@ pub struct Ui {
     bot_note: BotNote,
     detected_ws: Rid,
     detected_ws_label: Rid,
-    detected_ws_switch: Rid,
-    detected_ws_dismiss: Rid,
+    detected_target: Rc<RefCell<(String, String)>>,
     pub bot_dialogs: BotDialogs,
     retry_store: Rid,
     toast: Rid,
@@ -782,8 +792,26 @@ impl Ui {
         outline_from_theme(detected_ws, 1.0);
         let detected_row = add(detected_ws, panel(R_WIDGET_HBOX, 8.0));
         let detected_ws_label = fill(detected_row, note(detected_row, "", "row-title"));
-        let detected_ws_switch = button(detected_row, "Switch", "btn btn-primary");
-        let detected_ws_dismiss = button(detected_row, "Dismiss", "btn");
+        // The thread and folder the strip is about, as last drawn: its buttons read them when clicked.
+        let detected_target = Rc::new(RefCell::new((String::new(), String::new())));
+        let target = Rc::clone(&detected_target);
+        let detected_ws_switch = add(
+            detected_row,
+            action_button("Switch", R_BUTTON_PRIMARY, &actions, move |_| {
+                let (thread_id, path) = target.borrow().clone();
+                Action::core(Event::SwitchToDetectedWorkspace { thread_id, path })
+            }),
+        );
+        class(detected_ws_switch, "btn-primary");
+        let target = Rc::clone(&detected_target);
+        let detected_ws_dismiss = add(
+            detected_row,
+            action_button("Dismiss", R_BUTTON_DEFAULT, &actions, move |_| {
+                let thread_id = target.borrow().0.clone();
+                Action::core(Event::DismissDetectedWorkspace { thread_id })
+            }),
+        );
+        class(detected_ws_dismiss, "btn-secondary");
         unsafe {
             Rslot_set_valign(detected_ws_label, R_VALIGN_CENTER);
             Rslot_set_valign(detected_ws_switch, R_VALIGN_CENTER);
@@ -917,8 +945,7 @@ impl Ui {
             bot_note,
             detected_ws,
             detected_ws_label,
-            detected_ws_switch,
-            detected_ws_dismiss,
+            detected_target,
             bot_dialogs: BotDialogs::default(),
             retry_store: retry,
             toast,
@@ -1061,6 +1088,12 @@ impl Ui {
         self.apply_reading_prefs();
     }
 
+    pub fn set_follow_output(&mut self, follow: bool) {
+        self.prefs.follow_output = follow;
+        self.prefs.save(super::IDENTITY);
+        self.apply_reading_prefs();
+    }
+
     pub fn set_wide_column(&mut self, wide: bool) {
         self.prefs.wide_column = wide;
         self.prefs.save(super::IDENTITY);
@@ -1077,6 +1110,9 @@ impl Ui {
         let keep = self.prefs.keep_work_open;
         self.transcript.set_keep_work_open(keep);
         self.side_chat.transcript.set_keep_work_open(keep);
+        let follow = self.prefs.follow_output;
+        self.transcript.set_follow_output(follow);
+        self.side_chat.transcript.set_follow_output(follow);
     }
 
     pub fn set_glass_backdrop(&mut self, backdrop: GlassBackdrop) {
@@ -1739,22 +1775,7 @@ impl Ui {
                 self.detected_ws_label,
                 &format!("Working in {}", detected.label),
             );
-            let tid = thread.id.clone();
-            let path = detected.path.clone();
-            let actions = &self.actions;
-            bind_click(
-                self.detected_ws_switch,
-                actions,
-                Action::core(Event::SwitchToDetectedWorkspace {
-                    thread_id: tid.clone(),
-                    path,
-                }),
-            );
-            bind_click(
-                self.detected_ws_dismiss,
-                actions,
-                Action::core(Event::DismissDetectedWorkspace { thread_id: tid }),
-            );
+            *self.detected_target.borrow_mut() = (thread.id.clone(), detected.path.clone());
             visible(self.detected_ws, true);
         } else {
             visible(self.detected_ws, false);
